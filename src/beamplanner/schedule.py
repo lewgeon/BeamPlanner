@@ -1,0 +1,277 @@
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timedelta
+from typing import Any
+
+from .storage import (
+    audit,
+    find_schedule_by_idempotency,
+    get_preview,
+    get_proposal,
+    insert_decision,
+    insert_preview,
+    insert_schedule_version,
+    latest_schedule,
+    update_preview_status,
+)
+from .utils import iso, parse_iso, stable_id, utcnow
+
+
+def _interval(item: dict[str, Any]) -> tuple[datetime, datetime]:
+    return parse_iso(item["start_utc"]), parse_iso(item["end_utc"])
+
+
+def _overlap(first: dict[str, Any], second: dict[str, Any]) -> bool:
+    a_start, a_end = _interval(first)
+    b_start, b_end = _interval(second)
+    return a_start < b_end and a_end > b_start
+
+
+def validate_items(items: list[dict[str, Any]], profile: dict[str, Any]) -> dict[str, Any]:
+    violations: list[dict[str, Any]] = []
+    max_continuous_s = int(profile.get("constraints", {}).get("max_continuous_seconds", 3600))
+    locked = [item for item in items if item.get("locked")]
+    active = [item for item in items if item.get("kind") in {"task", "proposal"}]
+    for index, item in enumerate(active):
+        start, end = _interval(item)
+        duration = (end - start).total_seconds()
+        if duration <= 0:
+            violations.append({"code": "non_positive_duration", "item_id": item["id"], "message": "计划项时长非正"})
+        if duration > max_continuous_s:
+            violations.append(
+                {"code": "continuous_limit", "item_id": item["id"], "message": "超过连续运行上限"}
+            )
+        for reservation in [value for value in locked if value.get("kind") in {"reservation", "outage"}]:
+            if _overlap(item, reservation):
+                violations.append(
+                    {
+                        "code": "locked_conflict",
+                        "item_id": item["id"],
+                        "message": f"与锁定/停机项“{reservation['label']}”冲突",
+                    }
+                )
+        for other in active[index + 1 :]:
+            if _overlap(item, other):
+                violations.append(
+                    {
+                        "code": "resource_overlap",
+                        "item_id": item["id"],
+                        "message": f"与计划项 {other['id']} 资源重叠",
+                    }
+                )
+    return {
+        "ok": not violations,
+        "checked": len(items),
+        "violations": violations,
+        "validator": "independent_schedule_validator_v0.2",
+    }
+
+
+def seed_schedule(connection: Any, workspace_id: str, profile: dict[str, Any]) -> dict[str, Any]:
+    latest = latest_schedule(connection, workspace_id)
+    if latest:
+        return latest
+    now = utcnow()
+    items = [
+        {
+            "id": "base-reservation-1",
+            "kind": "reservation",
+            "label": "既有合作观测（锁定）",
+            "start_utc": "2027-01-15T09:00:00+00:00",
+            "end_utc": "2027-01-15T13:00:00+00:00",
+            "locked": True,
+            "source": "simulation",
+        },
+        {
+            "id": "base-outage-1",
+            "kind": "outage",
+            "label": "设备维护（停机）",
+            "start_utc": "2027-02-01T08:00:00+00:00",
+            "end_utc": "2027-02-01T10:00:00+00:00",
+            "locked": True,
+            "source": "simulation",
+        },
+        {
+            "id": "base-task-1",
+            "kind": "task",
+            "label": "既有机会任务（可调整）",
+            "start_utc": "2027-01-20T18:00:00+00:00",
+            "end_utc": "2027-01-20T18:30:00+00:00",
+            "locked": False,
+            "source": "simulation",
+        },
+    ]
+    validation = validate_items(items, profile)
+    version = {
+        "id": stable_id("sch", workspace_id, "baseline", iso(now)),
+        "workspace_id": workspace_id,
+        "base_version_id": None,
+        "status": "published",
+        "actor": "seed",
+        "idempotency_key": None,
+        "items": items,
+        "validation": validation,
+        "diff": {"added": [], "removed": [], "kept": [], "moved": [], "unschedulable": []},
+        "created_at": iso(now),
+    }
+    insert_schedule_version(connection, version)
+    audit(connection, workspace_id, "schedule", version["id"], "baseline_created", "seed", "合成工作区")
+    return version
+
+
+def preview_proposal(
+    connection: Any,
+    *,
+    workspace_id: str,
+    profile: dict[str, Any],
+    proposal: dict[str, Any],
+    base_version: dict[str, Any],
+    actor: str,
+) -> dict[str, Any]:
+    base_items = list(base_version.get("items", []))
+    candidate = {
+        "id": "cand-" + proposal["id"],
+        "kind": "proposal",
+        "label": f"{proposal['target_id']} · {proposal['duration_s']}s",
+        "start_utc": proposal["start_utc"],
+        "end_utc": proposal["end_utc"],
+        "locked": False,
+        "proposal_id": proposal["id"],
+        "source": "proposal",
+    }
+    locked = [item for item in base_items if item.get("kind") in {"reservation", "outage"}]
+    unschedulable = []
+    blocked = None
+    for item in locked:
+        if _overlap(candidate, item):
+            blocked = f"与“{item['label']}”冲突；保留待处理方案并等待替代时段"
+            break
+    removed: list[dict[str, Any]] = []
+    if blocked is None:
+        for item in base_items:
+            if item.get("kind") == "task" and not item.get("locked") and _overlap(candidate, item):
+                removed.append(
+                    {
+                        "item": item,
+                        "reason": "与候选方案冲突；确认后将移除该可调整任务",
+                    }
+                )
+    if blocked:
+        unschedulable.append({"proposal_id": proposal["id"], "reason": blocked})
+    removed_ids = {item["item"]["id"] for item in removed}
+    items_after = [item for item in base_items if item["id"] not in removed_ids]
+    if blocked is None:
+        items_after.append(candidate)
+    validation = validate_items(items_after, profile)
+    if blocked:
+        validation["ok"] = False
+        validation["violations"].append(
+            {"code": "unschedulable", "item_id": candidate["id"], "message": blocked}
+        )
+    diff = {
+        "added": [candidate] if blocked is None else [],
+        "removed": removed,
+        "kept": [item for item in base_items if item["id"] not in removed_ids],
+        "moved": [],
+        "unschedulable": unschedulable,
+        "warnings": (
+            ["科学评分低或被标记未知，不影响用户最终科学决定"] if proposal.get("u_value") is None else []
+        ),
+    }
+    preview_id = stable_id("prev", workspace_id, proposal["id"], base_version["id"], iso(utcnow()), uuid.uuid4().hex[:8])
+    preview = {
+        "id": preview_id,
+        "workspace_id": workspace_id,
+        "base_version_id": base_version["id"],
+        "proposal_id": proposal["id"],
+        "diff": diff,
+        "validation": validation,
+        "status": "ready" if (blocked is None and validation["ok"]) else "blocked",
+        "created_at": iso(utcnow()),
+        "expires_at": iso(utcnow() + timedelta(minutes=10)),
+    }
+    insert_preview(connection, preview)
+    audit(connection, workspace_id, "preview", preview_id, "preview_created", actor, proposal["id"])
+    return preview
+
+
+def confirm_preview(
+    connection: Any,
+    *,
+    workspace_id: str,
+    profile: dict[str, Any],
+    preview_id: str,
+    idempotency_key: str,
+    actor: str,
+    note: str = "",
+) -> dict[str, Any]:
+    existing = find_schedule_by_idempotency(connection, workspace_id, idempotency_key)
+    if existing:
+        return {"status": "idempotent", "version": existing}
+    preview = get_preview(connection, workspace_id, preview_id)
+    if not preview:
+        raise ValueError("预览不存在或不属于当前工作区")
+    if preview["status"] != "ready" or not preview["validation"].get("ok"):
+        raise ValueError("预览未通过独立校验，不能发布")
+    if parse_iso(preview["expires_at"]) < utcnow():
+        raise ValueError("预览已过期，请重新预览")
+    latest = latest_schedule(connection, workspace_id)
+    if latest and latest["id"] != preview["base_version_id"]:
+        raise ValueError("基准日程版本已变化，必须重新预览")
+    if latest is None:
+        raise ValueError("没有基准日程版本")
+    removed_ids = {item["item"]["id"] for item in preview["diff"].get("removed", [])}
+    items = [item for item in latest["items"] if item["id"] not in removed_ids]
+    items.extend(preview["diff"].get("added", []))
+    validation = validate_items(items, profile)
+    if not validation["ok"]:
+        raise ValueError("最终计划未通过独立校验：" + validation["violations"][0]["message"])
+    version = {
+        "id": stable_id("sch", workspace_id, preview_id, idempotency_key),
+        "workspace_id": workspace_id,
+        "base_version_id": latest["id"],
+        "status": "published",
+        "actor": actor,
+        "idempotency_key": idempotency_key,
+        "items": items,
+        "validation": validation,
+        "diff": preview["diff"],
+        "created_at": iso(utcnow()),
+    }
+    insert_schedule_version(connection, version)
+    insert_decision(
+        connection,
+        workspace_id=workspace_id,
+        proposal_id=preview["proposal_id"],
+        action="accepted",
+        actor=actor,
+        note=note,
+    )
+    update_preview_status(connection, workspace_id, preview_id, "confirmed")
+    audit(connection, workspace_id, "schedule", version["id"], "schedule_published", actor, preview["proposal_id"])
+    return {"status": "published", "version": version}
+
+
+def reject_proposal(
+    connection: Any,
+    *,
+    workspace_id: str,
+    preview_id: str,
+    actor: str,
+    note: str = "",
+) -> dict[str, Any]:
+    preview = get_preview(connection, workspace_id, preview_id)
+    if not preview:
+        raise ValueError("预览不存在或不属于当前工作区")
+    insert_decision(
+        connection,
+        workspace_id=workspace_id,
+        proposal_id=preview["proposal_id"],
+        action="rejected",
+        actor=actor,
+        note=note,
+    )
+    update_preview_status(connection, workspace_id, preview_id, "rejected")
+    audit(connection, workspace_id, "preview", preview_id, "user_rejected", actor, note)
+    return {"status": "rejected", "schedule_changed": False}

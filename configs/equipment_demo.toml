@@ -1,0 +1,61 @@
+schema_version = 2
+
+[profile]
+id = "eq-demo-1"
+version = "2026.11-demo"
+name = "DEMO-1 合成地基雷达"
+is_real_facility = false
+upload_allowed = true
+provenance = "合成设备配置，不对应真实台站"
+data_nature = "simulation"
+
+[station]
+latitude_deg = 40.0
+longitude_deg = 116.0
+altitude_m = 100.0
+min_elevation_deg = 15.0
+max_range_au = 0.6
+reference = "合成站址；UTC；简化二体几何，未做真实时标/参考系转换"
+
+[radar]
+frequency_hz = 8560000000.0
+tx_power_w = 1000000.0
+tx_gain_db = 78.0
+rx_gain_db = 78.0
+system_temperature_k = 150.0
+loss_db = 3.0
+bandwidth_hz = 1000000.0
+min_snr_db = 10.0
+site_power_kw = 900.0
+electricity_price_per_kwh = 0.65
+power_note = "site_power_kw 是整机仿真用电假设，不是 tx_power_w 射频功率；电费项默认未启用"
+
+[constraints]
+setup_seconds = 480
+switch_seconds = 300
+max_continuous_seconds = 1800
+supported_methods = ["range_rate"]
+unsupported_methods = ["imaging", "speckle", "period"]
+
+[policy]
+version = "policy-demo-v1"
+[policy.weights]
+w_g = 0.5
+w_u = 0.2
+w_t = 0.3
+w_e = 0.0
+w_c = 0.0
+[policy.refs]
+g_ref_nats = 1.0
+t_ref_seconds = 3600.0
+e_ref_kwh = 1000.0
+c_ref_money = 1000.0
+policy_note = "合成演示只计时间成本"
+
+[survey]
+annual_start = "2027-01-01T00:00:00+00:00"
+annual_end = "2028-01-01T00:00:00+00:00"
+coarse_step_s = 3600
+refine_step_s = 60
+max_targets = 100
+max_proposals = 220

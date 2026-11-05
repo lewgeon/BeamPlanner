@@ -1,0 +1,5 @@
+# 本地运行、演示与测试不需要第三方依赖（Python 3.11+ 标准库）。
+#
+# psycopg[binary]>=3.2
+# redis>=5.0
+# gunicorn>=21.2

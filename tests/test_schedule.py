@@ -1,0 +1,125 @@
+from __future__ import annotations
+
+import unittest
+
+from tests.support import TempV2
+
+from beamplanner.schedule import (
+    confirm_preview,
+    preview_proposal,
+    reject_proposal,
+    validate_items,
+)
+from beamplanner.storage import (
+    get_preview,
+    latest_profile,
+    latest_schedule,
+    list_proposals,
+    list_schedules,
+    session,
+)
+
+
+class ScheduleTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = TempV2(target_count=8)
+
+    def tearDown(self) -> None:
+        self.temp.cleanup()
+
+    def _ready_proposal(self, connection):
+        workspace = self.temp.settings.default_workspace
+        proposals = list_proposals(connection, workspace)
+        profile = latest_profile(connection, workspace)
+        for proposal in proposals:
+            preview = preview_proposal(
+                connection,
+                workspace_id=workspace,
+                profile=profile,
+                proposal=proposal,
+                base_version=latest_schedule(connection, workspace),
+                actor="test",
+            )
+            if preview["status"] == "ready":
+                return proposal, preview
+        return None, None
+
+    def test_preview_and_confirm_create_new_version(self) -> None:
+        with session(self.temp.settings.db_path) as connection:
+            workspace = self.temp.settings.default_workspace
+            profile = latest_profile(connection, workspace)
+            proposal, preview = self._ready_proposal(connection)
+            self.assertIsNotNone(proposal)
+            self.assertIsNotNone(preview)
+            before = latest_schedule(connection, workspace)
+            result = confirm_preview(
+                connection,
+                workspace_id=workspace,
+                profile=profile,
+                preview_id=preview["id"],
+                idempotency_key="test-key",
+                actor="test",
+            )
+            self.assertEqual(result["status"], "published")
+            after = latest_schedule(connection, workspace)
+            self.assertNotEqual(before["id"], after["id"])
+            self.assertEqual(after["base_version_id"], before["id"])
+            again = confirm_preview(
+                connection,
+                workspace_id=workspace,
+                profile=profile,
+                preview_id=preview["id"],
+                idempotency_key="test-key",
+                actor="test",
+            )
+            self.assertEqual(again["status"], "idempotent")
+            self.assertEqual(len(list_schedules(connection, workspace)), 2)
+
+    def test_reject_does_not_change_schedule(self) -> None:
+        with session(self.temp.settings.db_path) as connection:
+            workspace = self.temp.settings.default_workspace
+            _proposal, preview = self._ready_proposal(connection)
+            self.assertIsNotNone(preview)
+            before = latest_schedule(connection, workspace)
+            result = reject_proposal(
+                connection, workspace_id=workspace, preview_id=preview["id"], actor="test"
+            )
+            self.assertFalse(result["schedule_changed"])
+            self.assertEqual(before["id"], latest_schedule(connection, workspace)["id"])
+
+    def test_locked_conflict_blocks_preview(self) -> None:
+        profile = {
+            "constraints": {"max_continuous_seconds": 3600},
+        }
+        items = [
+            {
+                "id": "locked-1",
+                "kind": "reservation",
+                "label": "锁定预约",
+                "start_utc": "2027-01-01T00:00:00+00:00",
+                "end_utc": "2027-01-01T01:00:00+00:00",
+                "locked": True,
+            },
+            {
+                "id": "candidate",
+                "kind": "proposal",
+                "label": "候选",
+                "start_utc": "2027-01-01T00:30:00+00:00",
+                "end_utc": "2027-01-01T00:45:00+00:00",
+                "locked": False,
+            },
+        ]
+        validation = validate_items(items, profile)
+        self.assertFalse(validation["ok"])
+        self.assertIn("locked_conflict", {item["code"] for item in validation["violations"]})
+
+    def test_cross_tenant_preview_denied(self) -> None:
+        with session(self.temp.settings.db_path) as connection:
+            workspace = self.temp.settings.default_workspace
+            _proposal, preview = self._ready_proposal(connection)
+            self.assertIsNotNone(preview)
+            self.assertIsNone(get_preview(connection, "ws-other", preview["id"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

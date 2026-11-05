@@ -1,0 +1,72 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any
+
+
+@dataclass
+class Window:
+    start: datetime
+    end: datetime
+    max_elevation_deg: float
+    min_range_au: float
+    coarse_step_s: int
+    refined_step_s: int | None = None
+    method: str = "range_rate"
+    quality: dict[str, Any] = field(default_factory=dict)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "start_utc": self.start.isoformat(),
+            "end_utc": self.end.isoformat(),
+            "max_elevation_deg": round(self.max_elevation_deg, 3),
+            "min_range_au": round(self.min_range_au, 6),
+            "coarse_step_s": self.coarse_step_s,
+            "refined_step_s": self.refined_step_s,
+            "method": self.method,
+            "quality": self.quality,
+        }
+
+
+@dataclass
+class GainResult:
+    g_nats: float | None
+    status: str
+    dimension: int
+    reason: str
+    area_ratio: float | None = None
+
+
+@dataclass
+class UtilityResult:
+    value: float | None
+    status: str
+    components: dict[str, float]
+    unknown: list[str] = field(default_factory=list)
+    policy_version: str = ""
+
+
+@dataclass
+class EvaluateResult:
+    proposal: dict[str, Any]
+    gain: GainResult
+    utility: UtilityResult
+
+
+MODE_LABELS = {
+    "range_rate": "测距/测速定轨",
+}
+
+RANKING_LABELS = {
+    "utility": "收益量化轨",
+    "feasibility_urgency": "可行性—紧迫性轨",
+    "information_needed": "待补信息",
+}
+
+FEASIBILITY_LABELS = {
+    "qualified": "有依据满足能力条件",
+    "nominal": "仅名义/假设下可能适配",
+    "unknown": "几何或关键参数不足",
+    "unsupported": "不支持",
+}
