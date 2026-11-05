@@ -14,6 +14,7 @@ from beamplanner import __version__
 from beamplanner.catalog import build_catalog, diff_catalogs
 from beamplanner.config import Settings, load_settings
 from beamplanner.events import ingest_fixture_events
+from beamplanner.models import FEASIBILITY_LABELS, MODE_LABELS, RANKING_LABELS
 from beamplanner.schedule import confirm_preview, preview_proposal, reject_proposal
 from beamplanner.storage import (
     get_catalog,
@@ -44,6 +45,7 @@ from beamplanner.storage import (
 from beamplanner.utils import parse_iso
 
 from .render import render_page
+from .ui.tokens import DEFAULT_THEME, resolve_theme
 
 STATIC = Path(__file__).resolve().parent / "static"
 CSRF_TOKEN = secrets.token_urlsafe(32)
@@ -70,7 +72,7 @@ class BeamHandler(BaseHTTPRequestHandler):
                 }
             )
             return
-        if parsed.path in {"/static/style.css", "/static/app.js"}:
+        if parsed.path in {"/static/style.css", "/static/theme.css", "/static/app.js"}:
             name = parsed.path.rsplit("/", 1)[-1]
             self._send_bytes((STATIC / name).read_bytes(), "text/css; charset=utf-8" if name.endswith(".css") else "application/javascript; charset=utf-8")
             return
@@ -287,6 +289,7 @@ class BeamHandler(BaseHTTPRequestHandler):
         else:
             message = ""
             level = "info"
+        theme = resolve_theme((query.get("theme") or [""])[0])
         return {
             "settings": self.settings,
             "csrf": CSRF_TOKEN,
@@ -316,6 +319,12 @@ class BeamHandler(BaseHTTPRequestHandler):
             "audit": audit,
             "llm_enabled": self.settings.llm_enabled,
             "cloud_configured": self.settings.cloud_configured,
+            "theme": theme or DEFAULT_THEME,
+            "labels": {
+                "ranking": RANKING_LABELS,
+                "feasibility": FEASIBILITY_LABELS,
+                "mode": MODE_LABELS,
+            },
         }
 
     def _api_notifications(self, query: dict[str, list[str]]) -> None:
