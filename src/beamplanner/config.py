@@ -44,7 +44,7 @@ class Settings:
     host: str
     port: int
     db_path: Path
-    auto_seed: bool
+
     environment: str
     release_id: str
     default_workspace: str
@@ -76,7 +76,7 @@ def load_settings() -> Settings:
         host=_env("BEAM_HOST", "127.0.0.1"),
         port=int(_env("BEAM_PORT", "8000")),
         db_path=_resolve(_env("BEAM_DB_PATH"), "data/beamplanner.db"),
-        auto_seed=_env_bool("BEAM_AUTO_SEED", True),
+
         environment=_env("BEAM_ENV", "local"),
         release_id=_env("BEAM_RELEASE_ID", "local-dev"),
         default_workspace=_env("BEAM_DEFAULT_WORKSPACE", "ws-demo"),

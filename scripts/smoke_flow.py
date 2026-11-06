@@ -25,7 +25,7 @@ from beamplanner.storage import (  # noqa: E402
 
 
 def main() -> None:
-    settings = replace(load_settings(), db_path=ROOT / "data" / "test_v2.db", auto_seed=False)
+    settings = replace(load_settings(), db_path=ROOT / "data" / "test_v2.db")
     if settings.db_path.exists():
         settings.db_path.unlink()
     init_db(settings.db_path)

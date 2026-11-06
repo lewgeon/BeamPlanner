@@ -121,14 +121,20 @@ def seed_workspace(
     save_profile(connection, "ws-other", profile)
     seed_targets(connection, target_count)
     baseline = seed_schedule(connection, settings.default_workspace, profile)
-    events = ingest_fixture_events(
-        connection,
-        workspace_id=settings.default_workspace,
-        profile=profile,
-        path=settings.fixture_dir / "events.json",
-        backfill=True,
-        actor="seed/backfill",
-    )
+    event_fixture = settings.fixture_dir / "events.json"
+    event_fixture_status = "loaded"
+    if event_fixture.is_file():
+        events = ingest_fixture_events(
+            connection,
+            workspace_id=settings.default_workspace,
+            profile=profile,
+            path=event_fixture,
+            backfill=True,
+            actor="seed/backfill",
+        )
+    else:
+        events = {"inserted": 0, "attempted": 0, "notifications": 0}
+        event_fixture_status = "missing"
     catalog = None
     proposals = 0
     if with_catalog and latest_catalog(connection, settings.default_workspace) is None:
@@ -155,20 +161,13 @@ def seed_workspace(
         "workspace": settings.default_workspace,
         "targets": len(list_targets(connection, target_count)),
         "backfill_events": events["inserted"],
+        "event_fixture": event_fixture_status,
         "catalog": catalog["id"] if catalog else None,
         "opportunities": catalog["opportunity_count"] if catalog else 0,
         "proposals": proposals,
         "schedule": schedule["id"],
     }
 
-
-def ensure_seeded(connection: sqlite3.Connection, settings: Settings) -> dict[str, Any] | None:
-    row = connection.execute(
-        "SELECT COUNT(*) AS n FROM workspaces WHERE id = ?", (settings.default_workspace,)
-    ).fetchone()
-    if row["n"]:
-        return None
-    return seed_workspace(connection, settings)
 
 
 def main() -> None:

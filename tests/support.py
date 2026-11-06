@@ -22,7 +22,7 @@ class TempV2:
         self.settings: Settings = replace(
             base,
             db_path=self.directory / "test.db",
-            auto_seed=False,
+
             llm_endpoint="",
             llm_api_key="",
             llm_model="",

@@ -31,12 +31,15 @@ python run.py
 ## 开发与资料
 
 ```powershell
-python scripts/seed_demo.py --targets 8
+python scripts/seed_demo.py --db data/demo.db --targets 8
+$env:BEAM_DB_PATH = "data/demo.db"
+python run.py
 python -m unittest discover -s tests -v
 ```
 
-在空演示库中运行 seed 可建立较小的目标集。设置 `BEAM_DB_PATH` 可以指定独立演示数据库。
+启动不再自动灌入演示数据。`seed_demo.py` 默认写入 `data/demo.db`，用 `BEAM_DB_PATH` 指向它启动；产品库 `data/beamplanner.db` 不受影响。
 
+- [用户使用手册](docs/用户使用手册.md)
 - [架构、对象与公式](docs/架构与对象.md)
 - [数据、许可与假设](docs/数据与假设.md)
 

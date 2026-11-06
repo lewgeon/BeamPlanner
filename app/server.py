@@ -503,15 +503,15 @@ class BeamHandler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
 
-def serve(host: str = "127.0.0.1", port: int = 8000, settings: Settings | None = None) -> None:
-    settings = settings or load_settings()
-    from beamplanner.demo import ensure_seeded
+def prepare_database(settings: Settings) -> None:
     from beamplanner.storage import init_db
 
     init_db(settings.db_path)
-    with session(settings.db_path) as connection:
-        if settings.auto_seed:
-            ensure_seeded(connection, settings)
+
+
+def serve(host: str = "127.0.0.1", port: int = 8000, settings: Settings | None = None) -> None:
+    settings = settings or load_settings()
+    prepare_database(settings)
     BeamHandler.settings = settings
     httpd = ThreadingHTTPServer((host, port), BeamHandler)
     try:

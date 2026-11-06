@@ -31,7 +31,9 @@ The demo uses SQLite, synthetic two-body ephemerides and a synthetic schedule. T
 ## Development
 
 ```powershell
-python scripts/seed_demo.py --targets 8
+python scripts/seed_demo.py --db data/demo.db --targets 8
+$env:BEAM_DB_PATH = "data/demo.db"
+python run.py
 python -m unittest discover -s tests -v
 ```
 
