@@ -1,21 +1,12 @@
-/* beamplanner 前端行为（契约：C-JS@1）。
- *
- * 单文件、无依赖、IIFE；在 CSP `script-src 'self'` 下可直接执行。
- * 职责：通知轮询（30 秒）、系统通知授权、侧栏折叠/窄屏抽屉、主题本地存储。
- * 本脚本不读取业务数据，只请求 `/api/notifications`。
- */
+/* 工作台布局、主题、通知轮询及表单交互。 */
 (() => {
   "use strict";
 
-  // 本地存储键（契约：C-JS@1 只允许这两个键）。
-  const SIDEBAR_KEY = "beamplanner.sidebar";
+  const LAYOUT_KEY = "beamplanner.navLayout";
   const THEME_KEY = "beamplanner.theme";
 
   // 显式清除主题的取值（C-THEME-MECH@1）。
   const CLEAR_THEME_VALUES = ["", "default", "reset"];
-
-  // 与 style.css / C-RESPONSIVE@1 的抽屉断点保持一致（避免 1px 缝隙）。
-  const NARROW_QUERY = "(max-width: 999.98px)";
 
   // 密度映射：C-THEME-MECH@1 允许“body 属性或 JS 内置映射”二选一。
   // 这里以内置映射兜底，同时在 body 提供 data-theme-density-map 时优先使用它，
@@ -138,159 +129,32 @@
     // 未知主题键：服务端已回退默认主题，前端不改写也不写入本地存储。
   }
 
-  // ---------------------------------------------------------------------------
-  // 侧栏折叠（宽屏）与抽屉（窄屏）
-  //
-  //   宽屏：点击 #sidebar-toggle 在 body[data-sidebar] 的 expanded/collapsed 间切换，
-  //         并写入 localStorage["beamplanner.sidebar"]。
-  //   窄屏：点击 #sidebar-toggle 切换 body[data-drawer] 的 open/closed 与遮罩；
-  //         点击遮罩或按 Escape 关闭，焦点归还 toggle。
-  // ---------------------------------------------------------------------------
-  const sidebarToggle = document.getElementById("sidebar-toggle");
-  const sidebar = document.getElementById("app-sidebar");
-  const scrim = document.getElementById("sidebar-scrim");
+  function initLayout() {
+    const toggle = document.getElementById("layout-toggle");
+    if (!toggle) return;
 
-  const narrowMedia =
-    typeof window.matchMedia === "function" ? window.matchMedia(NARROW_QUERY) : null;
-
-  function isNarrow() {
-    return Boolean(narrowMedia && narrowMedia.matches);
-  }
-
-  function syncToggleAria(expanded) {
-    if (sidebarToggle) {
-      sidebarToggle.setAttribute("aria-expanded", expanded ? "true" : "false");
+    function show(layout) {
+      const side = layout === "side";
+      root.dataset.navLayout = side ? "side" : "top";
+      const label = side ? "切换为顶部导航" : "切换为侧栏导航";
+      toggle.setAttribute("aria-pressed", String(side));
+      toggle.setAttribute("aria-label", label);
+      toggle.title = label;
     }
-  }
 
-  function setSidebar(state, persist) {
-    const next = state === "collapsed" ? "collapsed" : "expanded";
-    body.dataset.sidebar = next;
-    if (persist) {
-      storageSet(SIDEBAR_KEY, next);
-    }
-    // 窄屏下 aria-expanded 表示抽屉开合，不能与宽屏折叠态混用。
-    if (!isNarrow()) {
-      syncToggleAria(next === "expanded");
-    }
-  }
-
-  function setDrawer(open) {
-    body.dataset.drawer = open ? "open" : "closed";
-    const main = document.querySelector(".app__main");
-    if (main) main.inert = open;
-    if (scrim) {
-      scrim.hidden = !open;
-    }
-    if (isNarrow()) {
-      syncToggleAria(open);
-    }
-  }
-
-  function returnFocusToToggle() {
-    if (sidebarToggle && typeof sidebarToggle.focus === "function") {
-      sidebarToggle.focus({ preventScroll: true });
-    }
-  }
-
-  function focusSidebar() {
-    if (!sidebar) return;
-    const target = sidebar.querySelector("a, button, [tabindex], input, select, textarea");
-    if (target && typeof target.focus === "function") {
-      target.focus({ preventScroll: true });
-    } else if (typeof sidebar.focus === "function") {
-      sidebar.setAttribute("tabindex", "-1");
-      sidebar.focus({ preventScroll: true });
-    }
-  }
-
-  function initSidebar() {
-    const stored = storageGet(SIDEBAR_KEY);
-    const initialState =
-      stored === "collapsed" || stored === "expanded"
-        ? stored
-        : body.dataset.sidebar === "collapsed"
-          ? "collapsed"
-          : "expanded";
-
-    setSidebar(initialState, false);
-
-    if (isNarrow()) {
-      // 窄屏初始为关闭抽屉；遮罩保持 hidden。
-      setDrawer(false);
-    } else {
-      body.dataset.drawer = "closed";
-      if (scrim) scrim.hidden = true;
-      syncToggleAria(initialState === "expanded");
-    }
-  }
-
-  if (sidebarToggle) {
-    sidebarToggle.addEventListener("click", () => {
-      if (isNarrow()) {
-        const open = body.dataset.drawer !== "open";
-        setDrawer(open);
-        if (open) {
-          focusSidebar();
-        }
-      } else {
-        const collapsed = body.dataset.sidebar === "collapsed";
-        setSidebar(collapsed ? "expanded" : "collapsed", true);
-      }
+    show(root.dataset.navLayout);
+    toggle.hidden = false;
+    toggle.addEventListener("click", () => {
+      const next = root.dataset.navLayout === "side" ? "top" : "side";
+      show(next);
+      storageSet(LAYOUT_KEY, next);
     });
-  }
-
-  if (scrim) {
-    scrim.addEventListener("click", () => {
-      setDrawer(false);
-      returnFocusToToggle();
+    window.addEventListener("storage", event => {
+      if (event.key === LAYOUT_KEY || event.key === null) show(event.newValue);
     });
-  }
-  const dismiss = document.getElementById("drawer-close");
-  if (dismiss) dismiss.addEventListener("click", () => {
-    setDrawer(false);
-    returnFocusToToggle();
-  });
-
-  document.addEventListener("keydown", (event) => {
-    if (isNarrow() && body.dataset.drawer === "open" && event.key === "Tab") {
-      const links = sidebar.querySelectorAll("a[href],button:not([disabled])");
-      const first = links[0];
-      const last = links[links.length - 1];
-      if (event.shiftKey && document.activeElement === first) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault();
-        first.focus();
-      }
-    }
-    const key = event.key;
-    if (key !== "Escape" && key !== "Esc") return;
-    // 仅窄屏抽屉打开时拦截；宽屏折叠态不需要关闭动作。
-    if (!isNarrow() || body.dataset.drawer !== "open") return;
-    setDrawer(false);
-    returnFocusToToggle();
-  });
-
-  function handleViewportChange() {
-    if (isNarrow()) {
-      // 进入窄屏时抽屉一律关闭，避免宽屏状态“泄漏”。
-      setDrawer(false);
-    } else {
-      // 回到宽屏时重置抽屉，并把 aria-expanded 恢复到侧栏折叠态。
-      setDrawer(false);
-      syncToggleAria(body.dataset.sidebar === "expanded");
-    }
-  }
-
-  if (narrowMedia) {
-    if (typeof narrowMedia.addEventListener === "function") {
-      narrowMedia.addEventListener("change", handleViewportChange);
-    } else if (typeof narrowMedia.addListener === "function") {
-      // 兼容旧版 Safari / 旧 Chromium。
-      narrowMedia.addListener(handleViewportChange);
-    }
+    window.addEventListener("pageshow", event => {
+      if (event.persisted) show(storageGet(LAYOUT_KEY));
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -494,17 +358,6 @@
     });
   }
 
-  // 初始化顺序：先同步视觉状态（主题/侧栏），再启动轮询与授权按钮。
-  const clock = document.getElementById("utc-clock");
-  function updateClock() {
-    const now = new Date().toISOString();
-    clock.dateTime = now;
-    clock.textContent = now.slice(0, 10) + "   " + now.slice(11, 16) + " UTC";
-  }
-  if (clock) {
-    updateClock();
-    window.setInterval(updateClock, 15000);
-  }
   const survey = document.querySelector('form[action="/actions/survey"]');
   const versionLink = document.querySelector('a[href="#catalog-versions"]');
   if (versionLink) versionLink.addEventListener("click", () => {
@@ -524,7 +377,7 @@
     });
   }
   initTheme();
-  initSidebar();
+  initLayout();
   initNotificationsButton();
   poll();
   window.setInterval(poll, 30000);

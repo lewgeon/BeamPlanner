@@ -22,7 +22,7 @@ THEMES: dict[str, ThemeSpec] = {
         "console",
         "观测工作台",
         "comfortable",
-        "暖白工作区，全年窗口图与铜橙色选中标记",
+        "灰蓝导航与白色工作区，铜橙色标记选中项",
     ),
     "dense": ThemeSpec(
         "dense",

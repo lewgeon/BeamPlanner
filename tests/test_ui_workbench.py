@@ -198,18 +198,15 @@ class UIWorkbenchTests(unittest.TestCase):
                 page = self._representative_page(tab)
                 doc = _Doc(page)
 
-                sidebars = doc.by_id("app-sidebar")
-                self.assertEqual(
-                    len(sidebars), 1, f"{tab} 页必须恰好有 1 个 #app-sidebar"
-                )
-
                 topbars = doc.by_class("topbar")
                 self.assertEqual(len(topbars), 1, f"{tab} 页必须恰好有 1 个 .topbar")
-
-                toggles = doc.by_id("sidebar-toggle")
-                self.assertEqual(
-                    len(toggles), 1, f"{tab} 页必须恰好有 1 个 #sidebar-toggle"
-                )
+                nav = doc.by_id("primary-nav")
+                self.assertEqual(len(nav), 1)
+                self.assertIn(nav[0], topbars[0].walk())
+                toggles = doc.by_id("layout-toggle")
+                self.assertEqual(len(toggles), 1)
+                self.assertEqual(toggles[0].attrs.get("aria-controls"), "primary-nav")
+                self.assertFalse(doc.by_id("utc-clock"))
 
                 html_nodes = doc.tags("html")
                 self.assertEqual(len(html_nodes), 1, "整页必须恰好有 1 个 <html>")
@@ -231,39 +228,19 @@ class UIWorkbenchTests(unittest.TestCase):
                     len(doc.tags("h1")), 1, f"{tab} 页只能有 1 个 <h1>（R1.8）"
                 )
 
-                tab_links = [
-                    node
-                    for node in topbars[0].walk()
-                    if node.tag == "a" and "tab=" in (node.attrs.get("href") or "")
-                ]
-                self.assertEqual(
-                    tab_links,
-                    [],
-                    "C-NAV@1 规定顶栏不得承载五个页面的跳转链接",
-                )
+                brand, = doc.by_class("brand")
+                self.assertFalse(any(node.tag == "a" for node in brand.walk()))
+                self.assertEqual(len([n for n in topbars[0].walk() if n.tag == "a"]), 4)
 
     # ② 导航分组与未读角标
-    def test_nav_groups_and_unread(self) -> None:
+    def test_primary_navigation_and_unread(self) -> None:
         for tab in TABS:
             with self.subTest(tab=tab):
                 ctx = self._context(tab)
                 doc = _Doc(render_page(ctx))
 
-                sidebars = doc.by_id("app-sidebar")
-                self.assertEqual(len(sidebars), 1, "缺少 #app-sidebar（C-SHELL@1）")
-                sidebar = sidebars[0]
-
-                group_titles = [
-                    node
-                    for node in sidebar.walk()
-                    if "nav-group__title" in node.classes
-                ]
-                self.assertEqual(
-                    [_squash(node.deep_text()) for node in group_titles],
-                    ["观测工作区", "台站管理"],
-                )
-
-                nav_items = [node for node in sidebar.walk() if "data-tab" in node.attrs]
+                primary, = doc.by_id("primary-nav")
+                nav_items = [node for node in primary.walk() if "data-tab" in node.attrs]
                 self.assertEqual(
                     [node.attrs["data-tab"] for node in nav_items],
                     ["catalog", "schedule", "events", "equipment"],

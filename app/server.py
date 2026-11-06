@@ -48,20 +48,29 @@ from beamplanner.utils import parse_iso
 
 from .render import render_page
 from .equipment_edit import save_equipment_edit
+from .ui.pages.catalog import render_results
 from .ui.tokens import DEFAULT_THEME, resolve_theme
+from .ui.pages.events import render_inbox, render_inspector
+from .ui.pages.schedule import render_calendar, render_schedule_view
 
 STATIC = Path(__file__).resolve().parent / "static"
 STATIC_TYPES = {
     **{f"/static/{name}.css": "text/css; charset=utf-8" for name in ("theme", "style", "catalog", "operations", "equipment")},
-    "/static/app.js": "application/javascript; charset=utf-8",
+    **{f"/static/{name}.js": "application/javascript; charset=utf-8"
+       for name in ("app", "layout", "local-nav", "catalog", "operations")},
     "/static/desktop.webmanifest": "application/manifest+json",
     "/static/mark.svg": "image/svg+xml",
-    "/static/station.svg": "image/svg+xml",
     "/static/icon-192.png": "image/png",
     "/static/icon-512.png": "image/png",
 }
 CSRF_TOKEN = secrets.token_urlsafe(32)
 MAX_BODY = 1_048_576
+CATALOG_FILTERS = ("month", "track", "page", "view", "q")
+
+
+def _catalog_proposals(connection: Any, workspace_id: str, catalog_id: str) -> list[dict[str, Any]]:
+    proposals = list_proposals(connection, workspace_id, catalog_id)
+    return [item for group in rank_proposals(proposals).values() for item in group]
 
 
 class BeamHandler(BaseHTTPRequestHandler):
@@ -90,6 +99,20 @@ class BeamHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/api/notifications":
             self._api_notifications(query)
+            return
+        if parsed.path in {"/api/operations/events", "/api/operations/schedule"}:
+            try:
+                self._api_operations(parsed.path.rsplit("/", 1)[-1], query)
+            except Exception:
+                traceback.print_exc()
+                self._send_json({"error": "视图读取失败"}, status=500)
+            return
+        if parsed.path == "/api/catalog/results":
+            try:
+                self._api_catalog_results(query)
+            except Exception:
+                traceback.print_exc()
+                self._send_json({"error": "目录读取失败"}, status=500)
             return
         if parsed.path not in {"/", "/index.html"}:
             self._send_html("<h1>404</h1>", status=404)
@@ -295,8 +318,7 @@ class BeamHandler(BaseHTTPRequestHandler):
             if catalog is None:
                 catalog = catalogs[0] if catalogs else None
             previous = previous_catalog(connection, workspace_id, catalog) if catalog else None
-            catalogue_proposals = list_proposals(connection, workspace_id, catalog["id"]) if catalog else []
-            proposals = [item for group in rank_proposals(catalogue_proposals).values() for item in group]
+            proposals = _catalog_proposals(connection, workspace_id, catalog["id"]) if catalog else []
             events = list_events(connection, workspace_id)
             notifications = list_notifications(connection, workspace_id, limit=50, latest=True)
             schedules = list_schedules(connection, workspace_id)
@@ -347,7 +369,7 @@ class BeamHandler(BaseHTTPRequestHandler):
             "workspace": workspace,
             "tab": tab,
             "edit_equipment": query.get("edit", [""])[0] == "1",
-            **{key: query.get(key, [""])[0] for key in ("month", "track", "page", "view", "q", "agenda_month")},
+            **{key: query.get(key, [""])[0] for key in (*CATALOG_FILTERS, "agenda_month")},
             "msg": message,
             "msg_level": level,
             "profile": profile,
@@ -379,6 +401,68 @@ class BeamHandler(BaseHTTPRequestHandler):
                 "mode": MODE_LABELS,
             },
         }
+
+    def _api_catalog_results(self, query: dict[str, list[str]]) -> None:
+        """A filter operation reads only the requested workspace and immutable catalogue."""
+        workspace_id = query.get("workspace", [""])[0]
+        catalog_id = query.get("catalog", [""])[0]
+        if not workspace_id or not catalog_id:
+            self._send_json({"error": "需要指定工作区与目录版本"}, status=400)
+            return
+        with session(self.settings.db_path) as connection:
+            if not is_member(connection, workspace_id, self.settings.demo_user):
+                self._send_json({"error": "forbidden"}, status=403)
+                return
+            catalog = get_catalog(connection, workspace_id, catalog_id)
+            if not catalog:
+                self._send_json({"error": "目录版本不可用"}, status=404)
+                return
+            proposals = _catalog_proposals(connection, workspace_id, catalog_id)
+        self._send_html(render_results({
+            "workspace": {"id": workspace_id}, "catalog": catalog, "proposals": proposals,
+            "labels": {"feasibility": FEASIBILITY_LABELS},
+            **{key: query.get(key, [""])[0] for key in CATALOG_FILTERS},
+        }))
+
+    def _api_operations(self, tab: str, query: dict[str, list[str]]) -> None:
+        workspace = query.get("workspace", [""])[0]
+        if not workspace:
+            self._send_json({"error": "需要指定工作区"}, status=400)
+            return
+        with session(self.settings.db_path) as db:
+            if not is_member(db, workspace, self.settings.demo_user):
+                self._send_json({"error": "forbidden"}, status=403)
+                return
+            ctx = {"workspace": {"id": workspace}}
+            if tab == "events":
+                event_id = query.get("event", [""])[0]
+                inspector_only = bool(event_id) and query.get("region", [""])[0] == "inspector"
+                events = [] if inspector_only else list_events(db, workspace)
+                selected = get_event(db, workspace, event_id) if event_id else next(iter(events), None)
+                if event_id and not selected:
+                    self._send_json({"error": "事件不可用"}, status=404)
+                    return
+                proposals = list_proposals(db, workspace, event_id=selected["id"]) if selected else []
+                ordered = [p for group in rank_proposals(proposals).values() for p in group]
+                ctx.update(events=events, selected_event=selected,
+                           event_proposals={selected["id"]: ordered} if selected else {},
+                           labels={"feasibility": FEASIBILITY_LABELS, "ranking": RANKING_LABELS})
+                content = render_inspector(ctx) if inspector_only else render_inbox(ctx)
+            else:
+                version = query.get("version", [""])[0]
+                preview_id = query.get("preview", [""])[0]
+                schedule = get_schedule(db, workspace, version) if version else latest_schedule(db, workspace)
+                preview = get_preview(db, workspace, preview_id) if preview_id else None
+                if (version and not schedule) or (preview_id and not preview):
+                    self._send_json({"error": "日程或预览不可用"}, status=404)
+                    return
+                ctx.update(schedule=schedule, preview=preview, agenda_month=query.get("agenda_month", [""])[0])
+                if query.get("region", [""])[0] == "calendar":
+                    content = render_calendar(ctx)
+                else:
+                    ctx["schedules"] = list_schedules(db, workspace)
+                    content = render_schedule_view(ctx)
+        self._send_html(content)
 
     def _api_notifications(self, query: dict[str, list[str]]) -> None:
         workspace_id = (query.get("workspace", [self.settings.default_workspace])[0] or "").strip()

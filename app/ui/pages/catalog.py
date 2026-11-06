@@ -77,7 +77,7 @@ def _calendar_month(month: date, span: tuple[date, date], counts: Counter[date],
     year = f'<small class="cat-month-year">{month.year}</small>' if span[0].year != span[1].year else ""
     # 日期格只表达密度，点击整个月份。可访问名称同时给出年份和精确数量。
     href = _catalog_link(params, month=key)
-    return (f'<a class="cat-month" href="{href}#window-year" aria-label="{month.year} 年 '
+    return (f'<a class="cat-month" data-month="{key}" href="{href}#window-year" aria-label="{month.year} 年 '
             f'{month.month} 月，{total} 个窗口，按月筛选"{current}>'
             f'<span class="cat-month-label">{year}{month.month:02d}<small>月</small></span>'
             f'<span class="cat-days" aria-hidden="true">{"".join(cells)}</span>'
@@ -163,9 +163,9 @@ def _page_number(raw: Any, n_pages: int) -> int:
 
 
 def _pager(params: Mapping[str, Any], page: int, n_pages: int, size: int) -> str:
-    prev_link = (f'<a href="{_catalog_link(params, page=page-1)}#catalog-results">上一页</a>'
+    prev_link = (f'<a data-focus-key="previous" href="{_catalog_link(params, page=page-1)}#catalog-results">上一页</a>'
                  if page > 1 else '<span aria-disabled="true">上一页</span>')
-    next_link = (f'<a href="{_catalog_link(params, page=page+1)}#catalog-results">下一页</a>'
+    next_link = (f'<a data-focus-key="next" href="{_catalog_link(params, page=page+1)}#catalog-results">下一页</a>'
                  if page < n_pages else '<span aria-disabled="true">下一页</span>')
     return (f'<footer class="cat-pager"><span>共 {size} 条</span><nav aria-label="结果翻页">'
             f'{prev_link}<b>{page} / {n_pages}</b>{next_link}</nav></footer>')
@@ -186,6 +186,8 @@ def _chronological(value: Any) -> float:
 
 
 def _results(ctx: Mapping[str, Any], proposals: list, windows: list, params: dict[str, Any]) -> str:
+    # Month links preserve the requested track, including automatic track choice.
+    month_link = _catalog_link(params, month=None)
     names = {item.get("target_id"): item.get("target_name") for item in windows}
     q = params["q"]
     month = params["month"]
@@ -195,18 +197,18 @@ def _results(ctx: Mapping[str, Any], proposals: list, windows: list, params: dic
     requested = ctx.get("track")
     track = requested if requested in _TRACKS else next((k for k, v in tracks.items() if v), "utility")
     viewing_windows = params["view"] == "windows"
-    params["track"] = track
+    params = {**params, "track": track}
     tabs = []
     for key, label, count in (("proposals", "候选方案", len(filtered)),
                               ("windows", "机会窗口", len(filtered_windows))):
         current = ' aria-current="true"' if key == params["view"] else ""
-        tabs.append(f'<a href="{_catalog_link(params, view=key)}#catalog-results"{current}>'
+        tabs.append(f'<a data-focus-key="view-{key}" href="{_catalog_link(params, view=key)}#catalog-results"{current}>'
                     f'{label} <span>{count}</span></a>')
     search_fields = {"workspace": params["workspace"], "tab": "catalog", "catalog": params["catalog"],
                      "month": month, "view": params["view"], "track": track}
     search = (f'<form class="cat-search" action="/#catalog-results" method="get">'
               f'{hidden_fields(search_fields)}<input type="search" name="q" value="{esc(q)}" '
-              'placeholder="目标名称或编号" aria-label="目标名称或编号"><button type="submit">'
+              'placeholder="目标名称或编号" aria-label="目标名称或编号"><button data-focus-key="search" type="submit">'
               '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">'
               '<circle cx="8.5" cy="8.5" r="5.5"/><path d="m13 13 4 4"/></svg>'
               '<span class="visually-hidden">搜索目标</span></button></form>')
@@ -215,7 +217,7 @@ def _results(ctx: Mapping[str, Any], proposals: list, windows: list, params: dic
         choices = []
         for key, label in _TRACKS.items():
             current = ' aria-current="true"' if track == key else ""
-            choices.append(f'<a href="{_catalog_link(params, track=key)}#catalog-results"{current}>'
+            choices.append(f'<a data-focus-key="track-{key}" href="{_catalog_link(params, track=key)}#catalog-results"{current}>'
                            f'{label} <span>{len(tracks[key])}</span></a>')
         filters = f'<nav class="cat-tracks" aria-label="方案分轨">{"".join(choices)}</nav>'
     clear = ""
@@ -242,7 +244,8 @@ def _results(ctx: Mapping[str, Any], proposals: list, windows: list, params: dic
     body = table(headers, rows, empty_title="没有符合条件的记录",
                  empty_hint="可更换月份、目标名称或查看其他分类。")
     return (
-        '<section class="cat-results" id="catalog-results" aria-label="目录记录">'
+        f'<section class="cat-results" id="catalog-results" tabindex="-1" aria-label="目录记录" '
+        f'data-catalog="{esc(params["catalog"])}" data-month-link="{month_link}" data-month="{esc(month)}">'
         '<div class="cat-result-head"><nav class="cat-views" aria-label="记录类别">'
         + "".join(tabs) + f'</nav>{search}</div><div class="cat-filters">{filters}{clear}</div>'
         + body + _pager(params, page, n_pages, len(items)) + '</section>'
@@ -285,6 +288,20 @@ def _records(ctx: Mapping[str, Any], current: Mapping[str, Any]) -> str:
     )
 
 
+def _filter_params(ctx: Mapping[str, Any], months: Sequence[date]) -> dict[str, Any]:
+    month = ctx.get("month")
+    return {"workspace": (ctx.get("workspace") or {}).get("id", ""), "catalog": ctx["catalog"]["id"], "track": ctx.get("track") or "",
+            "month": month if month in {m.strftime("%Y-%m") for m in months} else "",
+            "view": "windows" if ctx.get("view") == "windows" else "proposals", "q": str(ctx.get("q") or "").strip()}
+
+
+def render_results(ctx: Mapping[str, Any]) -> str:
+    """Render only the mutable region of a versioned catalogue."""
+    catalog = ctx["catalog"]
+    months = _months(_calendar_span(catalog.get("coverage") or {}))
+    return _results(ctx, ctx.get("proposals") or [], catalog.get("opportunities") or [], _filter_params(ctx, months))
+
+
 def render(ctx: Mapping[str, Any]) -> str:
     catalog = ctx.get("catalog") or {}
     workspace = (ctx.get("workspace") or {}).get("id")
@@ -313,9 +330,6 @@ def render(ctx: Mapping[str, Any]) -> str:
     proposals = list(ctx.get("proposals") or [])
     span = _calendar_span(catalog.get("coverage") or {})
     months = _months(span)
-    month = ctx.get("month")
-    params = {"workspace": workspace, "catalog": catalog.get("id"), "track": ctx.get("track") or "",
-              "month": month if month in {m.strftime("%Y-%m") for m in months} else "",
-              "view": "windows" if ctx.get("view") == "windows" else "proposals", "q": str(ctx.get("q") or "").strip()}
+    params = _filter_params(ctx, months)
     return (head + snapshot_note + _year_panel(catalog, span, months, windows, proposals, params)
             + _results(ctx, proposals, windows, params) + _records(ctx, catalog))

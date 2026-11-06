@@ -78,7 +78,9 @@ def _month(requested: Any, starts: Sequence[date]) -> date | None:
     return min(starts).replace(day=1) if starts else None
 
 
-def _calendar(ctx: Mapping[str, Any], schedule: Mapping[str, Any], workspace: str) -> str:
+def render_calendar(ctx: Mapping[str, Any]) -> str:
+    schedule = mapping_value(ctx.get("schedule"))
+    workspace = str((ctx.get("workspace") or {}).get("id") or "")
     intervals = []
     for item in record_list(schedule.get("items")):
         start = _utc(item.get("start_utc"))
@@ -103,7 +105,8 @@ def _calendar(ctx: Mapping[str, Any], schedule: Mapping[str, Any], workspace: st
             workspace, "schedule", version=schedule.get("id"), preview=mapping_value(ctx.get("preview")).get("id"),
             agenda_month=f"{adjacent.year:04d}-{adjacent.month:02d}",
         )
-        navigation.append(f'<a class="op-month-step" href="{href}#sec-calendar" aria-label="{label}">{arrow}</a>')
+        navigation.append(f'<a class="op-month-step" data-focus-key="month-{"prev" if previous else "next"}" '
+                          f'href="{href}#sec-calendar" aria-label="{label}">{arrow}</a>')
     cells = [f'<span class="op-weekday">{day}</span>' for day in "一二三四五六日"]
     cells.extend('<span></span>' for _ in range(month.weekday()))
     has_tasks = False
@@ -236,7 +239,7 @@ def _preview(preview: Mapping[str, Any], ctx: Mapping[str, Any], latest: Mapping
     )
 
 
-def render(ctx: Mapping[str, Any]) -> str:
+def render_schedule_view(ctx: Mapping[str, Any]) -> str:
     workspace = str((ctx.get("workspace") or {}).get("id") or "")
     schedule = mapping_value(ctx.get("schedule"))
     versions = record_list(ctx.get("schedules"))
@@ -244,7 +247,6 @@ def render(ctx: Mapping[str, Any]) -> str:
     chosen_id = schedule.get("id") or ""
     historical = bool(latest and chosen_id and chosen_id != latest.get("id"))
     items = record_list(schedule.get("items"))
-    head = page_head(kicker="", title="设备日程", lede="按观测开始时间查看任务、锁定预约和维护时段。")
     if schedule:
         title = "历史日程" if historical else "已发布日程"
         current_link = (
@@ -259,10 +261,18 @@ def render(ctx: Mapping[str, Any]) -> str:
         )
     else:
         agenda = empty_state("尚无已发布日程", "需要先为当前工作区建立基准日程。")
+    return (
+        f'<div class="op-runbook-grid" id="schedule-view" data-version="{esc(chosen_id)}">'
+        + agenda + render_calendar(ctx) + _history(versions, chosen_id, workspace) + '</div>'
+    )
+
+
+def render(ctx: Mapping[str, Any]) -> str:
+    head = page_head(kicker="", title="设备日程", lede="按观测开始时间查看任务、锁定预约和维护时段。")
     preview = mapping_value(ctx.get("preview"))
+    latest = next((item for item in record_list(ctx.get("schedules")) if item.get("status") == "published"), {})
     return (
         head + '<div class="ops op-schedule">'
         + (_preview(preview, ctx, latest) if preview else "")
-        + '<div class="op-runbook-grid">' + agenda + _calendar(ctx, schedule, workspace) + _history(versions, chosen_id, workspace)
-        + '</div></div>'
+        + render_schedule_view(ctx) + '</div>'
     )

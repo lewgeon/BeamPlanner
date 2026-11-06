@@ -16,6 +16,8 @@ Open the [local workspace](http://127.0.0.1:8000/). For a separate desktop windo
 
 ## Plan an observation
 
+The four workspace sections appear across the top by default. On desktop, use the navigation layout button at the upper right to move the same sections to the left. The browser remembers the preference and uses top navigation in narrow windows. Catalogue filters, event selection and schedule month changes update in place and support browser history.
+
 1. **Set equipment capability.** Open the equipment editor to enter synthetic station coordinates, radar parameters and operating constraints. Save and generate a catalogue for the new profile. Published schedules retain their versions. Administrators can set `BEAM_EQUIPMENT_CONFIG` to the initial TOML file. It defaults to `configs/equipment_demo.toml`.
 2. **Browse the annual catalogue.** The calendar counts stored windows by UTC start date. Select a month, search by target name or ID, and switch between candidate proposals and geometric windows. Inspect catalogue versions and survey records below the results. The survey interval comes from the equipment configuration. The bundled example covers 2027.
 3. **Compare proposals.** Open a target row to review the observation interval, integration time, estimated quality, information gain and cost assumptions. Quantitative proposals are ranked by utility. Proposals with uncertain gain have a separate feasibility and urgency view.

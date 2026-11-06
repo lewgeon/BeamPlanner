@@ -36,7 +36,7 @@ def _message_list(events: Sequence[Mapping[str, Any]], selected_id: str, workspa
         current = ' aria-current="true"' if item.get("id") == selected_id else ""
         href = page_url(workspace, "events", event=item.get("id"))
         rows.append(
-            f'<a class="op-message" href="{href}#sec-selected"{current}>'
+            f'<a class="op-message" data-event="{esc(item.get("id"))}" href="{href}#sec-selected"{current}>'
             f'<span class="op-message-line"><strong>{esc(_target_name(item))}</strong>'
             f'<small>{fmt_utc(item.get("fetched_at"), "%m-%d")}</small></span>'
             f'<span class="op-message-line"><span>{esc(_event_type(item))}</span>'
@@ -78,7 +78,9 @@ def _proposal_table(proposals: Sequence[Mapping[str, Any]], workspace: str, even
     return result
 
 
-def _inspector(selected: Mapping[str, Any], ctx: Mapping[str, Any], workspace: str) -> str:
+def render_inspector(ctx: Mapping[str, Any]) -> str:
+    selected = mapping_value(ctx.get("selected_event"))
+    workspace = str((ctx.get("workspace") or {}).get("id") or "")
     if not selected:
         return '<section class="op-inspector" id="sec-selected">' + empty_state(
             "尚未选择事件", "事件到达后会显示对应目标的观测方案。"
@@ -142,9 +144,18 @@ def _notifications(items: Sequence[Mapping[str, Any]], workspace: str) -> str:
     return '<ul class="notification-list" id="notification-list" aria-live="polite">' + "".join(rows) + "</ul>"
 
 
-def render(ctx: Mapping[str, Any]) -> str:
+def render_inbox(ctx: Mapping[str, Any]) -> str:
     events = record_list(ctx.get("events"))
     selected = mapping_value(ctx.get("selected_event"))
+    workspace = str((ctx.get("workspace") or {}).get("id") or "")
+    return (
+        f'<div class="op-inbox" id="event-inbox" data-event="{esc(selected.get("id"))}">'
+        + _message_list(events, selected.get("id") or "", workspace)
+        + render_inspector(ctx) + '</div>'
+    )
+
+
+def render(ctx: Mapping[str, Any]) -> str:
     workspace = str((ctx.get("workspace") or {}).get("id") or "")
     enable = button(
         "开启桌面通知", variant="secondary", size="sm", type_="button", attrs='id="enable-notifications"',
@@ -153,8 +164,6 @@ def render(ctx: Mapping[str, Any]) -> str:
         kicker="", title="新目标中心", lede="查看巡天事件，评估新发现与轨道更新对本站观测计划的影响。",
         actions=enable,
     )
-    mailbox = _message_list(events, selected.get("id") or "", workspace)
-    inspector = _inspector(selected, ctx, workspace)
     inject = "".join(
         form(
             "/actions/inject_event", csrf_field(ctx.get("csrf") or "")
@@ -170,9 +179,8 @@ def render(ctx: Mapping[str, Any]) -> str:
         + button("全部标为已读", variant="secondary", size="sm", attrs='id="mark-read"', disabled=not ctx.get("unread")),
     )
     return (
-        head + '<div class="ops op-response">'
-        f'<div class="op-inbox">{mailbox}{inspector}</div>'
-        '<section class="op-feed" id="sec-notifications"><div class="op-section-head">'
+        head + '<div class="ops op-response">' + render_inbox(ctx)
+        + '<section class="op-feed" id="sec-notifications"><div class="op-section-head">'
         '<h2>站内通知</h2><div class="op-notification-tools"><span id="poll-status" class="op-poll-status">每 30 秒同步</span>'
         + read_form + '</div></div>'
         + _notifications(record_list(ctx.get("notifications")), workspace)
