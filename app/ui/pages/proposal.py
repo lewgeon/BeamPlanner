@@ -1,0 +1,156 @@
+"""候选观测方案：窗口、收益与成本，以及进入日程预览的操作。"""
+
+from __future__ import annotations
+
+from typing import Any, Mapping
+
+from ..components import button, csrf_field, empty_state, field_list, form, hidden_fields, page_head, rules, status_badge, table
+from ..format import esc, fmt_num, fmt_text, fmt_utc, label_of, mapping_value, record_list, sequence_value
+from ..nav import page_url
+
+
+def _origin(ctx: Mapping[str, Any], proposal: Mapping[str, Any]) -> str:
+    workspace = (ctx.get("workspace") or {}).get("id") or ""
+    if proposal.get("event_id"):
+        text, href = "返回巡天事件", page_url(workspace, "events", event=proposal["event_id"])
+    else:
+        filters = {key: ctx[key] for key in ("month", "track", "q", "page") if ctx.get(key)}
+        text = "返回年度目录"
+        href = page_url(workspace, "catalog", catalog=proposal.get("catalog_version_id"), **filters) + "#catalog-results"
+    return f'<a class="op-back" href="{href}"><span aria-hidden="true">←</span> {text}</a>'
+
+
+def _clock(value: Any, caption: str) -> str:
+    return (
+        f'<div class="op-clock"><small>{caption}</small><strong>{fmt_utc(value, "%H:%M:%S")}</strong>'
+        f'<span>{fmt_utc(value, "%Y-%m-%d")}</span></div>'
+    )
+
+
+def _window(proposal: Mapping[str, Any], target: Mapping[str, Any], method: str) -> str:
+    return (
+        '<section class="op-window"><div class="op-section-head"><h2>观测时段</h2><small>UTC</small></div>'
+        '<div class="op-clocks">'
+        + _clock(proposal.get("start_utc"), "开始")
+        + '<span class="op-window-arrow" aria-hidden="true">→</span>'
+        + _clock(proposal.get("end_utc"), "结束")
+        + '</div><div class="op-band">'
+        f'<span>{esc(method)}</span><span>积分 {fmt_text(proposal.get("duration_s"))} s</span></div>'
+        + '<details class="op-details"><summary>方案记录与目标档案</summary>'
+        + field_list((
+            ("方案标识", fmt_text(proposal.get("id"))),
+            ("方案版本", fmt_text(proposal.get("version"))),
+            ("目标标识", fmt_text(proposal.get("target_id"))),
+            ("规范标识", fmt_text(target.get("canonical_id"))),
+            ("档案轨道版本", fmt_text(target.get("orbit_version"))),
+            ("截止时间（UTC）", fmt_utc(proposal.get("expires_at"))),
+        ))
+        + '</details></section>'
+    )
+
+
+def _gain(proposal: Mapping[str, Any]) -> str:
+    components = mapping_value(proposal.get("components"))
+    parts = "".join(
+        f'<tr><td>{esc(key)}</td><td>{fmt_num(value, 4)}</td></tr>'
+        for key, value in components.items() if isinstance(value, (int, float))
+    )
+    reason = components.get("g_reason") if proposal.get("g_status") != "known" else ""
+    return (
+        '<section class="op-sheet"><div class="op-section-head"><h2>信息增益与效用分解</h2></div>'
+        '<p class="op-note">G 表示二维距离—距离率局部高斯信息增益。U 按本站策略综合收益、紧迫性与资源成本。</p>'
+        f'<div class="op-reading-pair"><div><span>信息增益 G</span><strong>{fmt_num(proposal.get("g_nats"), 4)}'
+        f' <small>nats</small></strong></div><div><span>效用 U</span><strong>{fmt_num(proposal.get("u_value"), 4)}</strong></div></div>'
+        + (f'<p class="op-note">{fmt_text(reason)}</p>' if reason else "")
+        + '<details class="op-details"><summary>查看计算分量</summary>'
+        + table((("分量", "left"), ("数值", "right")), parts, caption="信息增益与效用分量",
+                empty_title="没有可核算的数值分量")
+        + '</details></section>'
+    )
+
+
+def _quality(proposal: Mapping[str, Any], labels: Any) -> str:
+    quality = mapping_value(proposal.get("quality"))
+    cost = mapping_value(proposal.get("cost"))
+    evidence = [str(item.get("note") or item.get("kind") or "") if isinstance(item, Mapping) else str(item)
+                for item in sequence_value(proposal.get("evidence")) if item]
+    missing = sequence_value(quality.get("missing"))
+    assumptions = sequence_value(proposal.get("assumptions"))
+    cost_note = cost.get("assumption") or cost.get("reason")
+    if cost_note:
+        assumptions.append(cost_note)
+    return (
+        '<section class="op-sheet"><div class="op-section-head"><h2>质量与成本估算</h2></div>'
+        + field_list((
+            ("质量状态", status_badge(str(quality.get("status") or "unknown"), labels=labels)),
+            ("整机功率假设", f'{fmt_num(cost.get("power_kw"), 1)} kW'),
+            ("预测信噪比", f'{fmt_num(quality.get("snr_db"), 2)} dB'),
+            ("信噪比门限", f'{fmt_num(quality.get("min_snr_db"), 1)} dB'),
+            ("预计电费（合成）", fmt_num(cost.get("money"), 2)),
+            ("G 维度", fmt_text(proposal.get("g_dim"))),
+        ))
+        + '<details class="op-details"><summary>计算假设与来源</summary>'
+        + rules([*assumptions, *evidence])
+        + (f'<p class="op-note">缺失参数：{esc("、".join(str(item) for item in missing))}</p>' if missing else "")
+        + '</details></section>'
+    )
+
+
+def _decision(ctx: Mapping[str, Any], proposal: Mapping[str, Any]) -> str:
+    workspace = str((ctx.get("workspace") or {}).get("id") or "")
+    history = record_list(ctx.get("schedules"))
+    schedule = next((item for item in history if item.get("status") == "published"), None)
+    status = proposal.get("status")
+    outdated = status in {"superseded", "profile_changed"}
+    if status == "superseded":
+        help_text = "该方案已被轨道更新替代。请前往新目标中心选取最新方案。"
+    elif status == "profile_changed":
+        help_text = "设备参数已更新，该方案保留作历史参考。请使用当前配置重新规划。"
+    elif not schedule:
+        help_text = "生成预览需要已发布的基准日程。"
+    else:
+        help_text = "先查看将新增、移除的任务及资源冲突，再决定是否发布。"
+    preview_form = form(
+        "/actions/preview", csrf_field(ctx.get("csrf") or "")
+        + hidden_fields({"workspace": workspace, "proposal_id": proposal.get("id")})
+        + button("生成日程变更预览", disabled=outdated or not schedule),
+    )
+    schedule_link = page_url(workspace, "schedule")
+    cost = mapping_value(proposal.get("cost"))
+    return (
+        '<aside class="op-decision"><h2>加入设备日程</h2>'
+        '<dl class="op-decision-cost"><dt>预计设备能耗</dt>'
+        f'<dd>{fmt_num(cost.get("energy_kwh"), 3)} <small>kWh</small></dd></dl>'
+        f'<p>{help_text}</p>{preview_form}'
+        f'<a class="op-text-link" href="{schedule_link}">查看设备日程 <span aria-hidden="true">→</span></a>'
+        '</aside>'
+    )
+
+
+def render(ctx: Mapping[str, Any]) -> str:
+    workspace = str((ctx.get("workspace") or {}).get("id") or "")
+    proposal = mapping_value(ctx.get("proposal"))
+    if not proposal:
+        action = (
+            f'<a class="btn btn--primary" href="{page_url(workspace, "catalog")}">浏览年度目录</a> '
+            f'<a class="btn btn--secondary" href="{page_url(workspace, "events")}">查看巡天事件</a>'
+        )
+        return page_head(kicker="", title="观测方案") + empty_state(
+            "选择一个观测方案", "从年度目录或巡天事件中选择目标，查看其窗口、收益与设备成本。", action=action,
+        )
+    target = mapping_value(ctx.get("proposal_target"))
+    labels = ctx.get("labels")
+    method = label_of(labels, "mode", proposal.get("method")) or "观测方式未知"
+    name = str(target.get("name") or proposal.get("target_id") or "观测方案")
+    title = page_head(kicker="", title=name, lede=f"{method} · 观测方案")
+    tags = (
+        status_badge(proposal.get("ranking_mode") or "", kind="ranking", labels=labels)
+        + status_badge(proposal.get("feasibility_status") or "", labels=labels)
+    )
+    return (
+        '<div class="ops op-proposal">' + _origin(ctx, proposal)
+        + f'<div class="op-decision-head">{title}<div class="op-tags">{tags}</div></div>'
+        + '<div class="op-decision-grid"><div class="op-analysis">'
+        + _window(proposal, target, method) + _gain(proposal) + _quality(proposal, labels)
+        + '</div>' + _decision(ctx, proposal) + '</div></div>'
+    )

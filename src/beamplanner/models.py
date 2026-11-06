@@ -56,6 +56,9 @@ class EvaluateResult:
 
 MODE_LABELS = {
     "range_rate": "测距/测速定轨",
+    "imaging": "雷达成像",
+    "speckle": "散斑观测",
+    "period": "自转周期测量",
 }
 
 RANKING_LABELS = {

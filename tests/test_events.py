@@ -5,21 +5,58 @@ import unittest
 from tests.support import TempV2
 
 from beamplanner.events import ingest_fixture_events
+from beamplanner.proposals import rank_proposals
 from beamplanner.storage import (
+    insert_notification,
     latest_profile,
     list_events,
     list_notifications,
+    mark_notifications_read,
+    unread_notifications,
     list_proposals,
     session,
 )
 
 
 class EventTests(unittest.TestCase):
+    def test_event_order_matches_notification_policy(self) -> None:
+        def option(id_, mode, duration, u):
+            return dict(id=id_, target_id="A", ranking_mode=mode, duration_s=duration,
+                        expires_at="2027-01-01T00:00:00Z", u_value=u)
+        groups = rank_proposals([
+            option("negative", "utility", 300, -0.2), option("zero", "utility", 300, 0),
+            option("unknown", "utility", 300, None),
+            option("short", "feasibility_urgency", 300, None),
+            option("long", "feasibility_urgency", 1800, None),
+        ])
+        self.assertEqual([p["id"] for p in groups["utility"]], ["zero", "negative", "unknown"])
+        self.assertEqual([p["id"] for p in groups["feasibility_urgency"]], ["long", "short"])
+        options = [
+            {**option("later", "feasibility_urgency", 900, None), "expires_at": "2027-01-31T23:00Z"},
+            {**option("unknown", "feasibility_urgency", 900, None), "expires_at": None},
+            {**option("earlier", "feasibility_urgency", 900, None), "expires_at": "2027-02-01T00:30+08:00"},
+        ]
+        self.assertEqual([p["id"] for p in rank_proposals(options)["feasibility_urgency"]], ["earlier", "later", "unknown"])
     def setUp(self) -> None:
         self.temp = TempV2(target_count=8)
 
     def tearDown(self) -> None:
         self.temp.cleanup()
+
+    def test_recent_inbox_and_poll_cursor_do_not_consume_newer_unread(self) -> None:
+        workspace = self.temp.settings.default_workspace
+        with session(self.temp.settings.db_path) as db:
+            ids = [insert_notification(db, workspace_id=workspace, event_id=None,
+                                       proposal_id=None, type="test", dedupe_key=str(i),
+                                       title=str(i), body="") for i in range(52)]
+            recent = list_notifications(db, workspace, limit=50, latest=True)
+            self.assertEqual([n["id"] for n in recent], ids[-50:])
+            cursor = recent[-1]["id"]
+            new = insert_notification(db, workspace_id=workspace, event_id=None, proposal_id=None,
+                                      type="test", dedupe_key="new", title="new", body="")
+            mark_notifications_read(db, workspace, cursor)
+            self.assertEqual(unread_notifications(db, workspace), 1)
+            self.assertEqual([n["id"] for n in list_notifications(db, workspace, cursor)], [new])
 
     def test_backfill_does_not_create_notifications(self) -> None:
         with session(self.temp.settings.db_path) as connection:

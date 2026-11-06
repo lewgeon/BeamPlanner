@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import math
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from .gain import compute_gain, covariance_from_prior
 from .models import Window
 from .quality import estimate_energy, evaluate_quality, measurement_covariance
-from .utils import iso, stable_id
+from .utils import iso, parse_iso, stable_id
 from .utility import compute_utility
 
 
@@ -35,6 +35,8 @@ def build_proposal(
     now: datetime | None = None,
     nominal: bool = False,
 ) -> dict[str, Any] | None:
+    if duration_s > int(profile.get("constraints", {}).get("max_continuous_seconds", 3600)):
+        return None
     setup_s = _setup_seconds(profile)
     if (window.end - window.start).total_seconds() < duration_s + setup_s:
         return None
@@ -144,6 +146,12 @@ def build_proposal(
 
 
 def rank_proposals(proposals: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    def deadline(item: dict[str, Any]) -> datetime:
+        try:
+            return parse_iso(item.get("expires_at") or "")
+        except (TypeError, ValueError, AttributeError, OverflowError):
+            return datetime.max.replace(tzinfo=timezone.utc)
+
     utility = [item for item in proposals if item.get("ranking_mode") == "utility"]
     feasibility = [
         item for item in proposals if item.get("ranking_mode") == "feasibility_urgency"
@@ -151,14 +159,15 @@ def rank_proposals(proposals: list[dict[str, Any]]) -> dict[str, list[dict[str, 
     info = [
         item for item in proposals if item.get("ranking_mode") == "information_needed"
     ]
-    utility.sort(key=lambda item: (-(item.get("u_value") or -999.0), item["target_id"], item["duration_s"]))
+    utility.sort(key=lambda item: (item.get("u_value") is None, -(item.get("u_value") or 0),
+                                   item["target_id"], item["duration_s"], item["id"]))
     feasibility.sort(
         key=lambda item: (
-            item.get("expires_at") or "",
+            deadline(item),
             -int(item.get("duration_s", 0)),
             item["target_id"],
             item["id"],
         )
     )
-    info.sort(key=lambda item: (item.get("expires_at") or "", item["target_id"]))
+    info.sort(key=lambda item: (deadline(item), item["target_id"], item["id"]))
     return {"utility": utility, "feasibility_urgency": feasibility, "information_needed": info}

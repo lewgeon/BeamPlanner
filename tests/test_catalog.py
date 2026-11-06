@@ -57,11 +57,15 @@ class CatalogTests(unittest.TestCase):
                 change_reason="test refresh",
                 max_targets=8,
             )
+            # Concurrent versions may share the same timestamp.
+            child["generated_at"] = parent["generated_at"]
             insert_catalog(connection, child)
             insert_proposals(connection, proposals)
             self.assertNotEqual(child["id"], parent["id"])
             self.assertEqual(child["parent_id"], parent["id"])
             self.assertEqual(len(list_catalogs(connection, workspace)), 2)
+            self.assertEqual(latest_catalog(connection, workspace)["id"], child["id"])
+            self.assertEqual(list_catalogs(connection, workspace)[0]["id"], child["id"])
             self.assertEqual(previous_catalog(connection, workspace, child)["id"], parent["id"])
             self.assertEqual(diff["added"], [])
             self.assertEqual(diff["removed"], [])
