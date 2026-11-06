@@ -13,6 +13,20 @@ from typing import Any, Mapping
 MISSING = "—"
 
 
+def mapping_value(value: Any) -> Mapping[str, Any]:
+    """只使用 JSON 对象的键值；旧记录中的标量按缺项展示。"""
+    return value if isinstance(value, Mapping) else {}
+
+
+def sequence_value(value: Any) -> list[Any]:
+    """只使用 JSON 列表，不把字符串拆成单个字符。"""
+    return list(value) if isinstance(value, (list, tuple)) else []
+
+
+def record_list(value: Any) -> list[Mapping[str, Any]]:
+    return [item for item in sequence_value(value) if isinstance(item, Mapping)]
+
+
 def esc(value: Any) -> str:
     """HTML 转义；``None`` 归一为空串，与原渲染入口语义一致。"""
     return html.escape("" if value is None else str(value), quote=True)
@@ -35,13 +49,18 @@ def parse_iso_utc(value: str | None) -> datetime:
 
 def fmt_dt(value: str | None) -> str:
     """时间显示：``%m-%d %H:%M``；缺值显示占位符，解析失败回退原文。"""
+    return fmt_utc(value, "%m-%d %H:%M")
+
+
+def fmt_utc(value: str | None, pattern: str = "%Y-%m-%d %H:%M") -> str:
+    """显示 UTC 日期或时刻；格式由页面指定，异常值作为原文转义。"""
     if not value:
         return MISSING
     try:
         parsed = parse_iso_utc(value)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, AttributeError):
         return esc(value)
-    return parsed.strftime("%m-%d %H:%M")
+    return parsed.strftime(pattern)
 
 
 def fmt_num(value: Any, digits: int = 3) -> str:
@@ -91,6 +110,10 @@ __all__ = [
     "fmt_dt",
     "fmt_num",
     "fmt_text",
+    "fmt_utc",
     "label_of",
+    "mapping_value",
     "parse_iso_utc",
+    "record_list",
+    "sequence_value",
 ]

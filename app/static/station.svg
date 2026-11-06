@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 190 92" fill="none">
+<title>雷达天线示意</title>
+<g stroke="#acb3ad" stroke-width=".6">
+<path d="M8 81.5h174M17 85h26m83 0h29M40 12v4m-2-2h4m114 25v4m-2-2h4"/>
+</g>
+<g transform="rotate(25 91 43)" stroke="#5d6c6b" stroke-linejoin="round">
+<path d="M46 28q45 70 90 0M46 28q45 10 90 0M46 28q45-9 90 0"/>
+<path d="M56 29q33 53 70 0M67 30q24 40 48 0M78 31q13 32 26 0M91 31v31M49 28 91 8l42 20M91 8v22" stroke-width=".75"/>
+<circle cx="91" cy="8" r="2.2" fill="#b85830" stroke="none"/>
+</g>
+<g stroke="#5d6c6b" stroke-width="1.15" stroke-linejoin="round">
+<path d="m73 46 12 13 12-3M83 58l-8 21h29l-9-22m-11 4 15 15M92 60 80 77M70 81v-3h39v3"/>
+<circle cx="88" cy="58" r="3.5"/>
+</g></svg>

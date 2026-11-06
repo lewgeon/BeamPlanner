@@ -1,31 +1,36 @@
-# beamplanner: Annual Radar Opportunity Catalogue and New-Target Response
+[中文](README.md)
 
-A decision-support prototype for research radar facilities. The demo uses one evidence-based synthetic equipment profile, asteroid targets, and one verifiable observation method (range/range-rate). Both core workflows are implemented:
+# Beamplanner radar observation workspace
 
-1. Generate a one-year catalogue of opportunities and proposals from equipment capability, stored as immutable `CatalogVersion` records.
-2. Respond to new-target / orbit-update events with equipment-adapted proposals, in-site notifications, user preview, confirmation, and a new schedule version.
+Beamplanner helps an observatory scheduler select annual observation opportunities, evaluate new targets and approve changes to the equipment schedule. The demo covers one synthetic ground-based radar, asteroid targets and range/range-rate observations.
 
-## Quick start
+## Run and install
 
-Python 3.11+; no third-party runtime dependency for local use.
+The local server requires Python 3.11 or newer and uses the standard library. Its first launch seeds an empty workspace with synthetic equipment, targets and a baseline schedule.
 
-```bash
-python scripts/seed_demo.py --targets 100
-python -m unittest discover -s tests -v
+```powershell
 python run.py
 ```
 
-Open <http://127.0.0.1:8000>. Five sections: equipment, annual catalogue, new-target centre, proposal detail, schedule workspace.
+Open the [local workspace](http://127.0.0.1:8000/). For a separate desktop window, open the workspace in Microsoft Edge on Windows and use the app installation entry in the address bar or browser menu. The installed app connects to the original service address and needs a running server.
 
-## Honest scope
+## Plan an observation
 
-- Catalog windows are coarse (3600 s) with limited 60 s refinement; synthetic two-body geometry, not JPL Horizons.
-- G is a 2-D range/range-rate local Gaussian information gain, not detection probability, impact risk, or cross-purpose science value.
-- The demo policy uses time cost only; electricity fields exist but are not enabled.
-- The old v1 prototype is archived under `legacy/v1/` for reference only.
+1. **Set equipment capability.** Open the equipment editor to enter synthetic station coordinates, radar parameters and operating constraints. Save and generate a catalogue for the new profile. Published schedules retain their versions. Administrators can set `BEAM_EQUIPMENT_CONFIG` to the initial TOML file. It defaults to `configs/equipment_demo.toml`.
+2. **Browse the annual catalogue.** The calendar counts stored windows by UTC start date. Select a month, search by target name or ID, and switch between candidate proposals and geometric windows. Inspect catalogue versions and survey records below the results. The survey interval comes from the equipment configuration. The bundled example covers 2027.
+3. **Compare proposals.** Open a target row to review the observation interval, integration time, estimated quality, information gain and cost assumptions. Quantitative proposals are ranked by utility. Proposals with uncertain gain have a separate feasibility and urgency view.
+4. **Preview and publish.** Review additions, removals, locked reservations and conflicts before confirming a new schedule version. Use the monthly navigator to find tasks in the published agenda and inspect earlier versions.
+5. **Respond to a discovery.** The event inbox connects discoveries and orbit updates to their proposals. Load synthetic examples from the demo section. The foreground app polls the platform every 30 seconds. Notifications link to their events, and users can enable desktop notifications in a supported browser.
 
-See the [architecture](docs/架构与对象.md) and [data assumptions](docs/数据与假设.md).
+## Data and services
 
-## Licence
+The demo uses SQLite, synthetic two-body ephemerides and a synthetic schedule. The calendar shows the windows stored in the catalogue, limited to four coarse windows per target. Fixture event windows use the DEMO-1 site as their reference. Equipment edits trigger a new assessment of current events. Other sites need their own event ephemerides, and the inbox shows the reason when such data are missing. G represents local Gaussian range/range-rate information gain. Energy and monetary estimates rely on the demo equipment power assumptions.
 
-Code: [MIT](LICENSE). Synthetic fixtures are redistributable; external papers, official pages and model weights are not redistributed.
+## Development
+
+```powershell
+python scripts/seed_demo.py --targets 8
+python -m unittest discover -s tests -v
+```
+
+Code is available under the [MIT licence](LICENSE).

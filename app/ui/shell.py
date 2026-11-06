@@ -1,8 +1,4 @@
-"""整站骨架（契约：C-SHELL@1）。
-
-``document()`` 是唯一输出 ``<html>`` / ``<head>`` / ``<body>`` 的地方，
-页面函数只输出内容片段。
-"""
+"""工作台共用的 HTML 文档与静态资源入口。"""
 
 from __future__ import annotations
 
@@ -10,64 +6,41 @@ from typing import Any, Mapping
 
 from .components import flash
 from .format import esc
-from .nav import BRAND_NAME, render_sidebar, render_topbar
+from .nav import BRAND_NAME, DEFAULT_TAB, PAGE_LABELS, render_sidebar, render_topbar
 from .tokens import DEFAULT_THEME, THEMES
 
 
-def _theme_key(ctx: Mapping[str, Any]) -> str:
-    raw = ctx.get("theme")
-    if isinstance(raw, str) and raw in THEMES:
-        return raw
-    return DEFAULT_THEME
-
-
 def document(ctx: Mapping[str, Any], body: str) -> str:
-    """把页面内容片段包裹为目标骨架：侧栏 + 顶栏 + 内容 + 页脚。"""
-    theme_key = _theme_key(ctx)
-    spec = THEMES[theme_key]
-
+    tab = str(ctx.get("tab") or DEFAULT_TAB)
+    theme = str(ctx.get("theme") or DEFAULT_THEME)
+    spec = THEMES.get(theme, THEMES[DEFAULT_THEME])
     workspace = ctx.get("workspace") or {}
-    workspace_id = esc(workspace.get("id"))
-    cursor = ctx.get("notification_cursor")
-    cursor_value = esc(0 if cursor is None else cursor)
-
-    settings = ctx.get("settings")
-    release_id = esc(getattr(settings, "release_id", "") or "")
-
-    message = ctx.get("msg") or ""
-    flash_html = ""
-    if message:
-        level = str(ctx.get("msg_level") or "info")
-        flash_html = flash(str(message), level)
-
-    themes = " ".join(THEMES)
+    message = flash(str(ctx["msg"]), str(ctx.get("msg_level") or "info")) if ctx.get("msg") else ""
+    page_css = {"catalog": "catalog", "equipment": "equipment"}.get(tab, "operations")
+    release = esc(getattr(ctx.get("settings"), "release_id", ""))
     return f"""<!doctype html>
-<html lang="zh-CN" data-theme="{esc(theme_key)}" data-density="{esc(spec.density)}">
+<html lang="zh-CN" data-theme="{spec.key}" data-density="{spec.density}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light dark">
-<title>{esc(BRAND_NAME)} · 雷达观测规划与目标响应</title>
+<meta name="theme-color" content="#f5f4ef">
+<title>{esc(PAGE_LABELS.get(tab, PAGE_LABELS[DEFAULT_TAB]))} · {BRAND_NAME}</title>
+<link rel="icon" href="/static/mark.svg" type="image/svg+xml">
+<link rel="manifest" href="/static/desktop.webmanifest">
 <link rel="stylesheet" href="/static/theme.css">
 <link rel="stylesheet" href="/static/style.css">
+<link rel="stylesheet" href="/static/{page_css}.css">
 </head>
-<body class="app" data-workspace="{workspace_id}" data-notification-cursor="{cursor_value}" data-themes="{esc(themes)}" data-theme-default="{esc(DEFAULT_THEME)}" data-sidebar="expanded">
+<body class="app" data-workspace="{esc(workspace.get("id"))}" data-notification-cursor="{esc(ctx.get("notification_cursor") or 0)}" data-themes="{' '.join(THEMES)}" data-theme-default="{DEFAULT_THEME}" data-sidebar="expanded" data-page="{esc(tab)}">
+<a class="skip-link" href="#content">跳到主要内容</a>
 {render_sidebar(ctx)}
 <div class="scrim" id="sidebar-scrim" hidden></div>
 <div class="app__main">
 {render_topbar(ctx)}
-<main class="content"><div class="content__inner">
-{flash_html}
-{body}
+<main class="content" id="content" tabindex="-1"><div class="content__inner">
+{message}{body}
 </div></main>
-<footer class="footer">
-<span>{esc(BRAND_NAME)} v0.2 · release {release_id}</span>
-<span>当前为合成工作区；年度目录仅为生成时已知目标，不代表设备空闲或获准使用。</span>
-</footer>
+<footer class="footer"><span>合成观测数据 · SQLite · 规则解释</span><span>{release}</span></footer>
 </div>
 <script src="/static/app.js"></script>
-</body>
-</html>"""
-
-
-__all__ = ["document"]
+</body></html>"""

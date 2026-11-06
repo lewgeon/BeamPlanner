@@ -330,7 +330,7 @@ def save_profile(
 
 def latest_profile(connection: sqlite3.Connection, workspace_id: str) -> dict[str, Any] | None:
     row = connection.execute(
-        "SELECT * FROM equipment_profiles WHERE workspace_id = ? ORDER BY created_at DESC, version DESC LIMIT 1",
+        "SELECT * FROM equipment_profiles WHERE workspace_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
         (workspace_id,),
     ).fetchone()
     return json_loads(row["payload"], None) if row else None
@@ -338,7 +338,7 @@ def latest_profile(connection: sqlite3.Connection, workspace_id: str) -> dict[st
 
 def list_profiles(connection: sqlite3.Connection, workspace_id: str) -> list[dict[str, Any]]:
     rows = connection.execute(
-        "SELECT * FROM equipment_profiles WHERE workspace_id = ? ORDER BY created_at DESC",
+        "SELECT * FROM equipment_profiles WHERE workspace_id = ? ORDER BY created_at DESC, rowid DESC",
         (workspace_id,),
     ).fetchall()
     return [json_loads(row["payload"], {}) for row in rows]
@@ -540,7 +540,7 @@ def get_catalog(connection: sqlite3.Connection, workspace_id: str, catalog_id: s
 
 def latest_catalog(connection: sqlite3.Connection, workspace_id: str) -> dict[str, Any] | None:
     row = connection.execute(
-        "SELECT * FROM catalog_versions WHERE workspace_id = ? ORDER BY generated_at DESC LIMIT 1",
+        "SELECT * FROM catalog_versions WHERE workspace_id = ? ORDER BY generated_at DESC, rowid DESC LIMIT 1",
         (workspace_id,),
     ).fetchone()
     return _catalog_row(row) if row else None
@@ -549,17 +549,13 @@ def latest_catalog(connection: sqlite3.Connection, workspace_id: str) -> dict[st
 def previous_catalog(
     connection: sqlite3.Connection, workspace_id: str, catalog: dict[str, Any]
 ) -> dict[str, Any] | None:
-    row = connection.execute(
-        "SELECT * FROM catalog_versions WHERE workspace_id = ? AND generated_at < ? "
-        "ORDER BY generated_at DESC LIMIT 1",
-        (workspace_id, catalog["generated_at"]),
-    ).fetchone()
-    return _catalog_row(row) if row else None
+    parent = catalog.get("parent_id")
+    return get_catalog(connection, workspace_id, parent) if parent else None
 
 
 def list_catalogs(connection: sqlite3.Connection, workspace_id: str, limit: int = 20) -> list[dict[str, Any]]:
     rows = connection.execute(
-        "SELECT * FROM catalog_versions WHERE workspace_id = ? ORDER BY generated_at DESC LIMIT ?",
+        "SELECT * FROM catalog_versions WHERE workspace_id = ? ORDER BY generated_at DESC, rowid DESC LIMIT ?",
         (workspace_id, limit),
     ).fetchall()
     return [_catalog_row(row) for row in rows]
@@ -680,13 +676,16 @@ def insert_notification(
 
 
 def list_notifications(
-    connection: sqlite3.Connection, workspace_id: str, since_id: int = 0, limit: int = 30
+    connection: sqlite3.Connection, workspace_id: str, since_id: int = 0, limit: int = 30,
+    *, latest: bool = False,
 ) -> list[dict[str, Any]]:
+    # The inbox starts with recent messages. Polling consumes older-to-newer pages by cursor.
+    order = "DESC" if latest else "ASC"
     rows = connection.execute(
-        "SELECT * FROM notifications WHERE workspace_id = ? AND id > ? ORDER BY id ASC LIMIT ?",
+        f"SELECT * FROM notifications WHERE workspace_id = ? AND id > ? ORDER BY id {order} LIMIT ?",
         (workspace_id, since_id, limit),
     ).fetchall()
-    return [dict(row) for row in rows]
+    return [dict(row) for row in (reversed(rows) if latest else rows)]
 
 
 def unread_notifications(connection: sqlite3.Connection, workspace_id: str) -> int:
@@ -787,7 +786,7 @@ def get_schedule(connection: sqlite3.Connection, workspace_id: str, version_id: 
 def latest_schedule(connection: sqlite3.Connection, workspace_id: str) -> dict[str, Any] | None:
     row = connection.execute(
         "SELECT * FROM schedule_versions WHERE workspace_id = ? AND status = 'published' "
-        "ORDER BY created_at DESC LIMIT 1",
+        "ORDER BY created_at DESC, rowid DESC LIMIT 1",
         (workspace_id,),
     ).fetchone()
     return _schedule_row(row) if row else None
@@ -795,7 +794,7 @@ def latest_schedule(connection: sqlite3.Connection, workspace_id: str) -> dict[s
 
 def list_schedules(connection: sqlite3.Connection, workspace_id: str, limit: int = 20) -> list[dict[str, Any]]:
     rows = connection.execute(
-        "SELECT * FROM schedule_versions WHERE workspace_id = ? ORDER BY created_at DESC LIMIT ?",
+        "SELECT * FROM schedule_versions WHERE workspace_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
         (workspace_id, limit),
     ).fetchall()
     return [_schedule_row(row) for row in rows]

@@ -15,7 +15,7 @@
   const CLEAR_THEME_VALUES = ["", "default", "reset"];
 
   // 与 style.css / C-RESPONSIVE@1 的抽屉断点保持一致（避免 1px 缝隙）。
-  const NARROW_QUERY = "(max-width: 1023.98px)";
+  const NARROW_QUERY = "(max-width: 999.98px)";
 
   // 密度映射：C-THEME-MECH@1 允许“body 属性或 JS 内置映射”二选一。
   // 这里以内置映射兜底，同时在 body 提供 data-theme-density-map 时优先使用它，
@@ -177,6 +177,8 @@
 
   function setDrawer(open) {
     body.dataset.drawer = open ? "open" : "closed";
+    const main = document.querySelector(".app__main");
+    if (main) main.inert = open;
     if (scrim) {
       scrim.hidden = !open;
     }
@@ -244,8 +246,25 @@
       returnFocusToToggle();
     });
   }
+  const dismiss = document.getElementById("drawer-close");
+  if (dismiss) dismiss.addEventListener("click", () => {
+    setDrawer(false);
+    returnFocusToToggle();
+  });
 
   document.addEventListener("keydown", (event) => {
+    if (isNarrow() && body.dataset.drawer === "open" && event.key === "Tab") {
+      const links = sidebar.querySelectorAll("a[href],button:not([disabled])");
+      const first = links[0];
+      const last = links[links.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    }
     const key = event.key;
     if (key !== "Escape" && key !== "Esc") return;
     // 仅窄屏抽屉打开时拦截；宽屏折叠态不需要关闭动作。
@@ -260,8 +279,7 @@
       setDrawer(false);
     } else {
       // 回到宽屏时重置抽屉，并把 aria-expanded 恢复到侧栏折叠态。
-      body.dataset.drawer = "closed";
-      if (scrim) scrim.hidden = true;
+      setDrawer(false);
       syncToggleAria(body.dataset.sidebar === "expanded");
     }
   }
@@ -304,6 +322,10 @@
     if (!Number.isFinite(numeric) || numeric < 0) return;
 
     const count = Math.floor(numeric);
+    const readButton = document.getElementById("mark-read");
+    const readThrough = document.getElementById("read-through");
+    if (readButton) readButton.disabled = count === 0;
+    if (readThrough) readThrough.value = String(cursor);
     let badge = document.getElementById("unread-count");
     if (!badge && count > 0) {
       badge = ensureBadge();
@@ -339,13 +361,23 @@
 
     const title = document.createElement("strong");
     title.className = "notification-item__title";
-    title.textContent = item.title ? String(item.title) : "—";
+    const titleText = item.title ? String(item.title) : "—";
+    if (item.event_id) {
+      const link = document.createElement("a");
+      const query = new URLSearchParams({workspace: body.dataset.workspace, tab: "events", event: item.event_id});
+      link.href = "/?" + query + "#sec-selected";
+      link.textContent = titleText;
+      title.appendChild(link);
+    } else {
+      title.textContent = titleText;
+    }
     row.appendChild(title);
 
     if (item.created_at) {
       const meta = document.createElement("span");
       meta.className = "notification-item__meta muted";
-      meta.textContent = " · " + String(item.created_at);
+      const created = new Date(item.created_at);
+      meta.textContent = Number.isNaN(created.valueOf()) ? item.created_at : created.toISOString().slice(0, 16).replace("T", " ") + " UTC";
       row.appendChild(meta);
     }
 
@@ -372,7 +404,10 @@
     }
   }
 
+  let polling = false;
   async function poll() {
+    if (polling) return;
+    polling = true;
     try {
       const workspace = body.dataset.workspace || "";
       const response = await fetch(
@@ -416,9 +451,11 @@
         }
       }
 
-      setPollStatus("最近轮询成功 " + new Date().toLocaleTimeString());
+      setPollStatus("上次同步 " + new Date().toISOString().slice(11, 19) + " UTC");
     } catch (error) {
-      setPollStatus("轮询失败/退避：" + (error && error.message ? error.message : "未知错误"));
+      setPollStatus("同步失败，30 秒后重试");
+    } finally {
+      polling = false;
     }
   }
 
@@ -436,6 +473,13 @@
       return;
     }
 
+    function updatePermission(permission) {
+      if (permission === "granted" || permission === "denied") {
+        enable.disabled = true;
+        enable.textContent = permission === "granted" ? "桌面通知已开启" : "桌面通知已被浏览器阻止";
+      }
+    }
+    updatePermission(window.Notification.permission);
     enable.addEventListener("click", async () => {
       try {
         const result = window.Notification.requestPermission();
@@ -443,13 +487,7 @@
         const permission =
           result && typeof result.then === "function" ? await result : result;
 
-        if (permission === "granted") {
-          enable.textContent = "系统通知已开启";
-        } else if (permission === "denied") {
-          enable.textContent = "系统通知已被拒绝（站内提示仍可用）";
-        } else if (permission) {
-          enable.textContent = "未获得系统通知授权";
-        }
+        updatePermission(permission);
       } catch (error) {
         enable.textContent = "系统通知授权失败（站内提示仍可用）";
       }
@@ -457,6 +495,34 @@
   }
 
   // 初始化顺序：先同步视觉状态（主题/侧栏），再启动轮询与授权按钮。
+  const clock = document.getElementById("utc-clock");
+  function updateClock() {
+    const now = new Date().toISOString();
+    clock.dateTime = now;
+    clock.textContent = now.slice(0, 10) + "   " + now.slice(11, 16) + " UTC";
+  }
+  if (clock) {
+    updateClock();
+    window.setInterval(updateClock, 15000);
+  }
+  const survey = document.querySelector('form[action="/actions/survey"]');
+  const versionLink = document.querySelector('a[href="#catalog-versions"]');
+  if (versionLink) versionLink.addEventListener("click", () => {
+    document.getElementById("catalog-versions").open = true;
+  });
+  if (survey) {
+    const submit = survey.querySelector('button[type="submit"]');
+    const label = submit.textContent;
+    const initiallyDisabled = submit.disabled;
+    survey.addEventListener("submit", () => {
+      submit.disabled = true;
+      submit.textContent = "正在生成目录…";
+    });
+    window.addEventListener("pageshow", () => {
+      submit.disabled = initiallyDisabled;
+      submit.textContent = label;
+    });
+  }
   initTheme();
   initSidebar();
   initNotificationsButton();

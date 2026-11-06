@@ -17,10 +17,12 @@ PAGE_RENDERERS: dict[str, Callable[[Mapping[str, Any]], str]] = {
 
 
 def render_page(ctx: Mapping[str, Any]) -> str:
-    """按 ``ctx["tab"]`` 分发页面并包裹整站骨架；未知 tab 回退设备能力页。"""
-    tab = str(ctx.get("tab") or "equipment")
-    renderer = PAGE_RENDERERS.get(tab, PAGE_RENDERERS["equipment"])
-    return document(ctx, renderer(ctx))
+    """按工作区页面分发，默认打开年度机会目录。"""
+    tab = ctx.get("tab") or "catalog"
+    if tab not in PAGE_RENDERERS:
+        tab = "catalog"
+    context = {**ctx, "tab": tab}
+    return document(context, PAGE_RENDERERS[tab](context))
 
 
 __all__ = ["PAGE_RENDERERS", "render_page"]

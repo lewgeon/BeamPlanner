@@ -1,6 +1,7 @@
 {
   "meta": {
     "kind": "synthetic_event_fixture",
+    "reference_station": {"latitude_deg": 40.0, "longitude_deg": 116.0, "altitude_m": 100.0},
     "is_real_source": false,
     "note": "团队构造的新目标事件夹具，用于联调双轨通知与日程更新；不是真实发现或真实轨道。"
   },

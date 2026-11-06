@@ -1,0 +1,125 @@
+from __future__ import annotations
+
+import unittest
+import json
+from html.parser import HTMLParser
+from urllib.parse import parse_qs, urlsplit
+
+from tests.support import TempV2
+from app.ui.pages import events, proposal, schedule
+from app.server import BeamHandler
+from app.render import render_page
+from beamplanner.storage import session
+
+
+class Markup(HTMLParser):
+    def __init__(self, source):
+        super().__init__()
+        self.nodes = []
+        self.feed(source)
+
+    def handle_starttag(self, tag, attrs):
+        self.nodes.append((tag, dict(attrs)))
+
+    def with_attr(self, tag, key, value):
+        return [attrs for name, attrs in self.nodes if name == tag and attrs.get(key) == value]
+
+
+class OperationsUITests(unittest.TestCase):
+    def test_historical_json_shapes_keep_pages_readable(self):
+        temp = TempV2(target_count=8)
+        self.addCleanup(temp.cleanup)
+        workspace = temp.settings.default_workspace
+        with session(temp.settings.db_path) as db:
+            entry = db.execute("SELECT id, event_id FROM proposals WHERE workspace_id=? AND event_id IS NOT NULL LIMIT 1",
+                               (workspace,)).fetchone()
+            fields = ["historical note", "unknown", 42, "legacy evidence", {"revision": 1}]
+            db.execute("UPDATE proposals SET components=?, quality=?, cost=?, evidence=?, assumptions=? WHERE id=?",
+                       (*map(json.dumps, fields), entry["id"]))
+            db.execute("UPDATE events SET payload=? WHERE id=?", (json.dumps("archived"), entry["event_id"]))
+            db.execute("UPDATE schedule_versions SET items=? WHERE workspace_id=?",
+                       (json.dumps(["bad entry", {"label": "readable task"}]), workspace))
+        handler = object.__new__(BeamHandler)
+        handler.settings = temp.settings
+        for tab, params, expected in [
+            ("proposal", {"proposal": [entry["id"]]}, "没有可核算的数值分量"),
+            ("events", {"event": [entry["event_id"]]}, "候选观测方案"),
+            ("schedule", {}, "readable task"),
+        ]:
+            with self.subTest(tab=tab):
+                source = render_page(handler._context({"workspace": [workspace], "tab": [tab], **params}))
+                self.assertIn(expected, source)
+                self.assertNotIn("<li>l</li>", source)
+                self.assertNotIn("<li>revision</li>", source)
+
+    def test_unreadable_preview_diff_cannot_offer_publish(self):
+        ctx = {"preview": {"id": "historical", "status": "ready", "validation": {"ok": True}, "diff": "old note"}}
+        source = schedule.render(ctx)
+        self.assertIn("变更明细无法读取", source)
+        self.assertIn("disabled", Markup(source).with_attr("button", "class", "btn btn--primary")[0])
+
+    def test_ready_preview_disables_publish_after_orbit_update(self):
+        preview = {"id": "ready", "status": "ready", "diff": {}, "validation": {"ok": True}}
+        for state in ["active", "superseded"]:
+            with self.subTest(state=state):
+                source = schedule.render({"preview": preview, "preview_proposal_status": state})
+                self.assertEqual("轨道更新已替代" in source, state == "superseded")
+                primary = Markup(source).with_attr("button", "class", "btn btn--primary")[0]
+                self.assertEqual("disabled" in primary, state == "superseded")
+
+    def test_month_navigation_preserves_version_preview_and_cross_year(self):
+        entries = [
+            {"label": "跨年任务", "start_utc": "2027-01-01T07:00:00+08:00", "end_utc": "2027-01-02T00:00:00Z"},
+            {"label": "日期未解析", "start_utc": "日期缺失", "end_utc": None},
+        ]
+        old = {"id": "historical", "status": "published", "items": entries}
+        ctx = {
+            "workspace": {"id": "station A"}, "schedule": old, "schedules": [{"id": "current", "status": "published"}, old],
+            "preview": {"id": "pending", "status": "blocked"}, "agenda_month": "2027-01",
+        }
+        source = schedule.render(ctx)
+        self.assertIn("历史日程", source)
+        doc = Markup(source)
+        # UTC start is December 31. The interval ends at midnight; Jan 2 is free.
+        occupied = doc.with_attr("a", "class", "op-booked")
+        self.assertEqual([(link["aria-label"], link["href"]) for link in occupied],
+                         [("2027-01-01，1 项日程", "#day-2026-12-31")])
+        self.assertTrue(doc.with_attr("div", "id", "day-2026-12-31"))
+        self.assertIn("日期未知", source)
+        for label, expected in [("上个月", "2026-12"), ("下个月", "2027-02")]:
+            url = urlsplit(doc.with_attr("a", "aria-label", label)[0]["href"])
+            self.assertEqual(parse_qs(url.query), {
+                "workspace": ["station A"], "tab": ["schedule"], "version": ["historical"],
+                "preview": ["pending"], "agenda_month": [expected],
+            })
+        self.assertEqual(Markup(schedule.render({**ctx, "agenda_month": "2027-02"})).with_attr("a", "class", "op-booked"), [])
+        self.assertIn("2026 年 12 月", schedule.render({**ctx, "agenda_month": "bad"}))
+
+    def test_decision_preserves_catalog_search_and_blocks_superseded(self):
+        current = {"id": "sch-A", "status": "published"}
+        ctx = {"workspace": {"id": "org"}, "schedules": [current], "month": "2027-01", "q": "α & β", "page": "2",
+               "proposal": {"id": "P", "status": "active", "catalog_version_id": "V"}}
+        page = Markup(proposal.render(ctx))
+        back = urlsplit(page.with_attr("a", "class", "op-back")[0]["href"])
+        self.assertEqual(back.fragment, "catalog-results")
+        self.assertEqual(parse_qs(back.query), {"workspace": ["org"], "tab": ["catalog"], "catalog": ["V"],
+                                               "month": ["2027-01"], "q": ["α & β"], "page": ["2"]})
+        self.assertNotIn("disabled", page.with_attr("button", "type", "submit")[0])
+        outdated = {**ctx, "proposal": {**ctx["proposal"], "status": "superseded"}}
+        self.assertIn("disabled", Markup(proposal.render(outdated)).with_attr("button", "type", "submit")[0])
+
+    def test_notification_cursor_matches_displayed_batch(self):
+        ctx = {"workspace": {"id": "station"}, "selected_event": {"id": "evt-N"}, "unread": 2, "notification_cursor": 7,
+               "notifications": [{"id": 4, "title": "Earlier", "event_id": "evt-O"},
+                                 {"id": 7, "title": "Latest", "event_id": "evt-N"}]}
+        source = events.render(ctx)
+        self.assertLess(source.index("Latest"), source.index("Earlier"))
+        doc = Markup(source)
+        self.assertEqual(doc.with_attr("input", "name", "until_id")[0]["value"], "7")
+        self.assertNotIn("disabled", doc.with_attr("button", "id", "mark-read")[0])
+        self.assertIn("disabled", Markup(events.render({**ctx, "unread": 0})).with_attr("button", "id", "mark-read")[0])
+        self.assertTrue(doc.with_attr("a", "href", "/?workspace=station&tab=events&event=evt-N#sec-selected"))
+
+
+if __name__ == "__main__":
+    unittest.main()

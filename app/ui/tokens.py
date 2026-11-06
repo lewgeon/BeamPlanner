@@ -20,15 +20,15 @@ DEFAULT_THEME: str = "console"
 THEMES: dict[str, ThemeSpec] = {
     "console": ThemeSpec(
         "console",
-        "专业科研控制台",
+        "观测工作台",
         "comfortable",
-        "深色标题区 + 浅色内容，克制青绿主色，数据优先",
+        "暖白工作区，全年窗口图与铜橙色选中标记",
     ),
     "dense": ThemeSpec(
         "dense",
-        "高密度运维",
+        "紧凑工作台",
         "compact",
-        "同色系去装饰、行高与间距收紧，用于验证主题在密度/排版上的可替换性",
+        "收紧页面留白与表格行距",
     ),
 }
 

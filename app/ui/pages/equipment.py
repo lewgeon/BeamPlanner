@@ -1,360 +1,240 @@
-"""设备能力页（契约：C-PAGE-CONTENT@1 的 equipment 清单）。
-
-结构样板：``page_head`` → 5 项 ``subnav`` → 指标摘要（关键数字优先）→
-三组字段列表（配置/站址/雷达）+ 右栏演示策略与数据边界。
-
-只消费 ``ctx`` 与 ``app/ui`` 组件；不导入任何业务模块（C-CTX@1、C-A11Y@1）。
-"""
+"""设备档案：显示工作区已载入的配置与年度筛选使用的几何门限。"""
 
 from __future__ import annotations
 
-import json
+import math
 from typing import Any, Mapping, Sequence
 
-from ..components import (
-    badge,
-    empty_state,
-    field_list,
-    metric,
-    metrics,
-    page_head,
-    rules,
-    section,
-    subnav,
-)
-from ..format import MISSING, esc, fmt_num, fmt_text
-
-_SUBNAV = (
-    ("sec-summary", "配置摘要"),
-    ("sec-station", "站址与几何"),
-    ("sec-radar", "雷达与模式"),
-    ("sec-policy", "演示策略"),
-    ("sec-boundary", "数据边界"),
-)
-
-# 数据边界四条规则原文（R8.1、R8.2）：不得改写、不得删减。
-_BOUNDARY_RULES = (
-    "当前设备、目标轨道和日程均为合成数据。",
-    "年度目录只含生成时已知目标，不预测尚未发现天体。",
-    "公开可见窗口不代表设备空闲或获准使用。",
-    "演示日程使用合成数据。",
-)
-
-_POLICY_REF_KEYS = ("g_ref_nats", "t_ref_seconds", "e_ref_kwh", "c_ref_money")
-
-# 空/缺失配置的统一空状态文案：标题 + 下一步提示，避免输出裸“无”。
-_EMPTY_SUMMARY = (
-    "尚未生成设备能力配置",
-    "当前工作区没有可用的设备能力配置；导入配置后可查看摘要、站址与雷达参数。",
-)
-_EMPTY_STATION = (
-    "尚未配置站址与几何",
-    "站址、海拔与仰角限制将在设备能力配置导入后显示。",
-)
-_EMPTY_RADAR = (
-    "尚未配置雷达与模式",
-    "频率、功率、噪声与支持方式将在设备能力配置导入后显示。",
-)
-_EMPTY_POLICY = (
-    "尚未配置演示策略",
-    "权重与基准值将在策略配置导入后显示。",
-)
+from ...equipment_fields import FIELDS, EquipmentField, can_edit_equipment
+from ..components import button, csrf_field, empty_state, field_list, hidden_fields, page_head, subnav
+from ..format import MISSING, esc, fmt_text, label_of
+from ..nav import page_url
 
 
-def _catalog_badge(catalog: Mapping[str, Any] | None) -> str:
-    """当前目录标识 + 数据性质；无目录时显示“尚未生成”。"""
-    if not catalog:
-        return badge("尚未生成", "muted")
-    coverage = catalog.get("coverage") or {}
-    return (
-        badge(catalog.get("id") or MISSING, "ok")
-        + f' <span class="muted">{fmt_text(coverage.get("data_nature"))}</span>'
-    )
-
-
-def _is_missing(value: Any) -> bool:
-    """配置值是否缺失；``0`` / ``False`` 属于有效值，不能按缺失处理。"""
-    return value is None or value == ""
-
-
-def _quantity(
-    value: Any,
-    unit: str,
-    *,
-    divisor: float | None = None,
-    digits: int = 3,
-) -> tuple[str, str]:
-    """返回（显示文本, 单位）。
-
-    ``divisor`` 负责 Hz→GHz/MHz 一类换算，``digits`` 为既有精度口径；
-    缺值时文本为 ``—`` 且不附带单位，避免出现 “— GHz”。
-    """
-    if _is_missing(value):
-        return MISSING, ""
-    if divisor is None:
-        return fmt_text(value), unit
+def _quantity(value: Any, unit: str, *, divisor: float = 1) -> str:
+    if value is None or value == "":
+        return MISSING
     try:
-        scaled = float(value) / divisor
-    except (TypeError, ValueError):
-        return fmt_text(value), unit
-    return fmt_num(scaled, digits), unit
-
-
-def _quantity_text(
-    value: Any,
-    unit: str,
-    *,
-    divisor: float | None = None,
-    digits: int = 3,
-) -> str:
-    """字段列表用的“数值 + 单位”文本；缺值只输出占位符。
-
-    角度沿用既有无空格写法（``40.0°``），其余单位保留原有空格。
-    """
-    text, suffix = _quantity(value, unit, divisor=divisor, digits=digits)
-    if not suffix:
-        return text
-    return f"{text}{suffix}" if unit == "°" else f"{text} {suffix}"
-
-
-def _metric(
-    label: str,
-    value: Any,
-    unit: str,
-    *,
-    divisor: float | None = None,
-    digits: int = 3,
-) -> str:
-    """单个指标卡；沿用字段列表的单位与精度。"""
-    text, suffix = _quantity(value, unit, divisor=divisor, digits=digits)
-    return metric(label, text, unit=suffix)
-
-
-def _join_methods(values: Sequence[Any] | None) -> str:
-    """把观测方式列表拼成中文顿号文本；空列表回退占位符。"""
-    if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
-        return fmt_text(values)
-    items = [str(item) for item in values if not _is_missing(item)]
-    return esc("、".join(items)) if items else MISSING
-
-
-def _seconds_span(constraints: Mapping[str, Any]) -> str:
-    """准备 / 切换 / 连续上限：缺项回退占位符，全部缺失时只输出一个占位符。"""
-    parts = []
-    for key in ("setup_seconds", "switch_seconds", "max_continuous_seconds"):
-        value = constraints.get(key)
-        parts.append(MISSING if _is_missing(value) else f"{fmt_text(value)}s")
-    if all(part == MISSING for part in parts):
+        number = float(value) / divisor
+    except (TypeError, ValueError, OverflowError):
+        return fmt_text(value)
+    if not math.isfinite(number):
         return MISSING
-    return " / ".join(parts)
+    return f"{number:.8g}{'' if unit == '°' else ' '}{unit}"
 
 
-def _gain_pair(radar: Mapping[str, Any]) -> str:
-    """收发增益成对显示；两侧都缺失时只输出一个占位符。"""
-    tx = radar.get("tx_gain_db")
-    rx = radar.get("rx_gain_db")
-    if _is_missing(tx) and _is_missing(rx):
-        return MISSING
-    return f"{fmt_text(tx)} / {fmt_text(rx)} dB"
+def _mode_names(values: Sequence[Any] | None, labels: Any) -> str:
+    if isinstance(values, str):
+        values = [values]
+    return "、".join(esc(label_of(labels, "mode", item)) for item in values or []) or MISSING
 
 
-def _bandwidth_and_threshold(radar: Mapping[str, Any]) -> str:
-    """带宽（MHz，1 位）与门限（dB）同格显示，保持既有文案。"""
-    bandwidth = _quantity_text(radar.get("bandwidth_hz"), "MHz", divisor=1e6, digits=1)
-    threshold = fmt_text(radar.get("min_snr_db"))
-    if bandwidth == MISSING:
-        return f"{MISSING} / {threshold} dB"
-    return f"{bandwidth} / {threshold} dB"
+def _elevation_diagram(raw: Any) -> str:
+    try:
+        degrees = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        degrees = math.nan
+    if not 0 <= degrees <= 90:
+        return '<p class="eq-chart-empty">当前配置没有可绘制的 0° 至 90° 仰角门限。</p>'
+
+    # 正交剖面以站心为原点，SVG 的 y 轴朝下。门限两侧对称，半径只表示方向。
+    cx, cy, radius = 192, 150, 115
+    def on_arc(angle: float, r: float = radius) -> tuple[float, float]:
+        radians = math.radians(angle)
+        return cx + r * math.cos(radians), cy - r * math.sin(radians)
+
+    right_x, top_y = on_arc(degrees)
+    left_x = 2 * cx - right_x
+    rings = "".join(
+        f'<path d="M {cx-r} {cy} a {r} {r} 0 0 1 {2*r} 0"/>'
+        for r in (radius / 3, 2 * radius / 3, radius)
+    )
+    spokes = []
+    ticks = []
+    for angle in range(0, 181, 5):
+        outer_x, outer_y = on_arc(angle)
+        inner_x, inner_y = on_arc(angle, radius + (6 if angle % 15 == 0 else 3))
+        ticks.append(f"M{outer_x:.2f} {outer_y:.2f} L{inner_x:.2f} {inner_y:.2f}")
+        if angle % 30 == 0:
+            spokes.append(f"M{cx} {cy} L{outer_x:.2f} {outer_y:.2f}")
+
+    marker = f"{degrees:g}°"
+    return f"""<svg class="eq-plot" viewBox="0 0 384 178" role="img"
+      aria-label="站址垂直剖面，地平线以上 {marker} 为最低仰角">
+      <g class="eq-plot__grid">{rings}<path d="{' '.join(spokes)}"/></g>
+      <path class="eq-plot__sky" d="M{cx} {cy} L{left_x:.2f} {top_y:.2f}
+        A{radius} {radius} 0 0 1 {right_x:.2f} {top_y:.2f} Z"/>
+      <path class="eq-plot__ruler" d="{' '.join(ticks)}"/>
+      <path class="eq-plot__ground" d="M34 {cy} H350"/>
+      <path class="eq-plot__limit" d="M{left_x:.2f} {top_y:.2f} L{cx} {cy} L{right_x:.2f} {top_y:.2f}"/>
+      <circle class="eq-plot__origin" cx="{cx}" cy="{cy}" r="3"/>
+      <g class="eq-plot__labels"><text x="192" y="20" text-anchor="middle">天顶 90°</text>
+        <text x="346" y="166" text-anchor="end">地平线 0°</text></g></svg>"""
 
 
-def _site_power(radar: Mapping[str, Any]) -> str:
-    """整机用电假设 + 口径说明；两者缺失时只输出占位符。"""
-    power = _quantity_text(radar.get("site_power_kw"), "kW")
-    note = fmt_text(radar.get("power_note"))
-    if note == MISSING:
-        return power
-    if power == MISSING:
-        return note
-    return f"{power} · {note}"
+def _station_sheet(profile: Mapping[str, Any]) -> str:
+    station = profile.get("station") or {}
+    angle = station.get("min_elevation_deg")
+    coords = field_list([
+        ("纬度", _quantity(station.get("latitude_deg"), "°")),
+        ("经度", _quantity(station.get("longitude_deg"), "°")),
+        ("海拔", _quantity(station.get("altitude_m"), "m")),
+        ("名义距离上限", _quantity(station.get("max_range_au"), "AU")),
+    ])
+    nature = profile.get("data_nature")
+    profile_type = "合成设备配置" if nature == "simulation" else fmt_text(nature, "设备配置")
+    return f"""<section class="eq-station" id="sec-station">
+        <div class="eq-station__record"><p class="eq-record-label">{profile_type}</p>
+          <h2>{fmt_text(profile.get("name"), "设备档案")}</h2>
+          <p class="eq-ident">{fmt_text(profile.get("id"))} <span>/</span> {fmt_text(profile.get("version"))}</p>
+          {coords}
+        </div>
+        <figure class="eq-figure"><figcaption><span>站址仰角剖面</span>
+          <span class="eq-figure__limit">最低仰角 <b>{_quantity(angle, "°")}</b></span></figcaption>
+          {_elevation_diagram(angle)}</figure>
+        </section>"""
 
 
-def _summary_rows(profile: Mapping[str, Any]) -> list[tuple[str, str]]:
-    return [
-        (
-            "配置 ID / 版本",
-            f'{fmt_text(profile.get("id"))} / {fmt_text(profile.get("version"))}',
-        ),
-        ("名称", fmt_text(profile.get("name"))),
-        ("来源性质", fmt_text(profile.get("provenance"))),
-        ("数据性质", fmt_text(profile.get("data_nature"))),
-    ]
-
-
-def _station_rows(station: Mapping[str, Any]) -> list[tuple[str, str]]:
-    return [
-        ("纬度", _quantity_text(station.get("latitude_deg"), "°")),
-        ("经度", _quantity_text(station.get("longitude_deg"), "°")),
-        ("海拔", _quantity_text(station.get("altitude_m"), "m")),
-        ("最低仰角", _quantity_text(station.get("min_elevation_deg"), "°")),
-        ("名义距离上限", _quantity_text(station.get("max_range_au"), "AU")),
-        ("参考", fmt_text(station.get("reference"))),
-    ]
-
-
-def _radar_rows(
-    radar: Mapping[str, Any],
-    constraints: Mapping[str, Any],
-) -> list[tuple[str, str]]:
-    return [
-        (
-            "频率",
-            _quantity_text(radar.get("frequency_hz"), "GHz", divisor=1e9, digits=3),
-        ),
-        (
-            "发射功率",
-            _quantity_text(radar.get("tx_power_w"), "kW", divisor=1000, digits=0),
-        ),
-        ("收发增益", _gain_pair(radar)),
-        ("系统噪声", _quantity_text(radar.get("system_temperature_k"), "K")),
-        ("带宽 / 门限", _bandwidth_and_threshold(radar)),
-        ("整机用电假设", _site_power(radar)),
-        ("支持方式", _join_methods(constraints.get("supported_methods"))),
-        ("不支持方式", _join_methods(constraints.get("unsupported_methods"))),
-        ("准备 / 切换 / 连续上限", _seconds_span(constraints)),
-    ]
-
-
-def _metrics_strip(station: Mapping[str, Any], radar: Mapping[str, Any]) -> str:
-    """关键数字优先：形成页面顶部的指标摘要带。"""
-    return metrics(
-        [
-            _metric("频率", radar.get("frequency_hz"), "GHz", divisor=1e9, digits=3),
-            _metric("发射功率", radar.get("tx_power_w"), "kW", divisor=1000, digits=0),
-            _metric("带宽", radar.get("bandwidth_hz"), "MHz", divisor=1e6, digits=1),
-            _metric("系统噪声", radar.get("system_temperature_k"), "K"),
-            _metric("最低仰角", station.get("min_elevation_deg"), "°"),
-            _metric("名义距离上限", station.get("max_range_au"), "AU"),
-        ],
-        columns=6,
+def _spec_section(anchor: str, title: str, fields: Sequence[tuple[str, str]]) -> str:
+    return (
+        f'<section class="eq-spec" id="{anchor}"><h2>{esc(title)}</h2>'
+        f'{field_list(fields)}</section>'
     )
 
 
-def _policy_block(policy: Mapping[str, Any]) -> str:
-    """策略权重 JSON + 基准值字段列表；权重与基准值均原样保留。"""
-    payload = {
-        "weights": policy.get("weights"),
-        "refs": {key: policy.get(key) for key in _POLICY_REF_KEYS},
-    }
-    policy_json = json.dumps(payload, ensure_ascii=False, indent=2)
-    ref_rows = [(key, fmt_text(policy.get(key))) for key in _POLICY_REF_KEYS]
-    return (
-        field_list(ref_rows)
-        + f'<pre class="source">{esc(policy_json)}</pre>'
-    )
+def _radar(radar: Mapping[str, Any]) -> str:
+    return _spec_section("sec-radar", "雷达参数", [
+        ("工作频率", _quantity(radar.get("frequency_hz"), "GHz", divisor=1e9)),
+        ("发射功率", _quantity(radar.get("tx_power_w"), "kW", divisor=1e3)),
+        ("发射增益", _quantity(radar.get("tx_gain_db"), "dB")),
+        ("接收增益", _quantity(radar.get("rx_gain_db"), "dB")),
+        ("系统噪声温度", _quantity(radar.get("system_temperature_k"), "K")),
+        ("系统损耗", _quantity(radar.get("loss_db"), "dB")),
+        ("接收带宽", _quantity(radar.get("bandwidth_hz"), "MHz", divisor=1e6)),
+        ("信噪比门限", _quantity(radar.get("min_snr_db"), "dB")),
+    ])
 
 
-def _layout(main_col: str, side_col: str) -> str:
+def _constraints(constraints: Mapping[str, Any], labels: Any) -> str:
+    return _spec_section("sec-constraints", "观测约束", [
+        ("支持方式", _mode_names(constraints.get("supported_methods"), labels)),
+        ("准备时间", _quantity(constraints.get("setup_seconds"), "s")),
+        ("连续观测上限", _quantity(constraints.get("max_continuous_seconds"), "s")),
+        ("切换时间", _quantity(constraints.get("switch_seconds"), "s")),
+        ("不支持方式", _mode_names(constraints.get("unsupported_methods"), labels)),
+    ])
+
+
+def _references(profile: Mapping[str, Any]) -> str:
+    policy = profile.get("policy") or {}
+    weights = policy.get("weights") or {}
+    radar = profile.get("radar") or {}
+    station = profile.get("station") or {}
+    policy_weights = field_list([
+        (label, fmt_text(weights.get(key)))
+        for label, key in (("信息增益", "w_g"), ("紧迫性", "w_u"), ("时间成本", "w_t"),
+                           ("能耗成本", "w_e"), ("费用成本", "w_c"))
+    ])
+    references = field_list([
+        ("信息增益基准", _quantity(policy.get("g_ref_nats"), "nats")),
+        ("时间基准", _quantity(policy.get("t_ref_seconds"), "s")),
+        ("能耗基准", _quantity(policy.get("e_ref_kwh"), "kWh")),
+        ("费用基准", fmt_text(policy.get("c_ref_money"))),
+        ("整机用电假设", _quantity(radar.get("site_power_kw"), "kW")),
+    ])
+    sources = field_list([
+        ("设备来源", fmt_text(profile.get("provenance"))),
+        ("站址参考", fmt_text(station.get("reference"))),
+        ("用电口径", fmt_text(radar.get("power_note"))),
+    ], columns=1)
+    return f"""<section class="eq-spec eq-references" id="sec-source"><h2>策略与来源</h2>
+        <details><summary>效用权重与参考值 <small>{fmt_text(policy.get("version"))}</small></summary>
+          <div class="eq-disclosure">{policy_weights}{references}
+          <p>{fmt_text(policy.get("policy_note"), "当前配置未提供策略说明。")}</p></div></details>
+        <details><summary>参数来源与配置文件</summary><div class="eq-disclosure">{sources}
+        <p>演示工作区由管理员通过 <code>BEAM_EQUIPMENT_CONFIG</code> 指定 TOML 文件，在初始化工作区时运行 <code>python scripts/seed_demo.py</code> 载入配置。默认文件为 <code>configs/equipment_demo.toml</code>。</p>
+        </div></details></section>"""
+
+
+def _number_input(field: EquipmentField, value: str, *, error: str) -> str:
+    identifier = f"eq-{field.name}"
+    # Number inputs discard unparsable values on load. Keep rejected draft strings visible.
+    input_type = "text" if error else "number"
+    attributes = "" if error else f' min="{field.minimum}" max="{field.maximum}" step="{field.step}"'
+    if error.startswith((field.label, f"请填写{field.label}")):
+        attributes += ' aria-invalid="true"'
+    direction = "numeric" if field.integer else "decimal"
+    return f"""<div class="eq-edit-field">
+      <label for="{identifier}">{esc(field.label)}</label>
+      <div class="eq-edit-control"><input id="{identifier}" type="{input_type}" name="{esc(field.name)}"
+        value="{esc(value)}" inputmode="{direction}" required{attributes} aria-describedby="{identifier}-unit {identifier}-hint">
+        <span class="eq-edit-unit" id="{identifier}-unit">{esc(field.unit)}</span></div>
+      <small id="{identifier}-hint">{field.minimum:g} 至 {field.maximum:g}</small></div>"""
+
+
+def _edit_form(ctx: Mapping[str, Any], profile: Mapping[str, Any], workspace_id: str) -> str:
+    url = page_url(workspace_id, "equipment")
+    draft = ctx.get("equipment_draft") or {}
+    error = ctx.get("equipment_error") or ""
+    base = draft.get("base_version", "") if error else profile.get("version")
+    stale = str(base) != str(profile.get("version"))
+    original_name = profile.get("name") or "当前设备"
+    version = base or MISSING
+    header = page_head(kicker="", title="编辑设备参数", lede=f"{original_name} · 基于版本 {version}")
+    error_html = ""
+    if error or stale:
+        reload = ""
+        if stale:
+            edit_url = page_url(workspace_id, "equipment", edit=1)
+            reload = f' <a href="{edit_url}">重新载入当前配置</a>'
+        error_html = (
+            '<div class="flash flash--error eq-edit-error" role="alert">'
+            + esc(error or "设备配置已更新，请重新载入当前配置开始编辑。") + reload + '</div>'
+        )
+    groups = []
+    for key, title in (("station", "站址与几何"), ("radar", "雷达参数"), ("constraints", "观测约束")):
+        inputs = "".join(
+            _number_input(field, draft.get(field.name, "") if error else field.input_value(profile), error=error)
+            for field in FIELDS if field.group == key
+        )
+        groups.append(
+            f'<section class="eq-input-section" aria-labelledby="eq-group-{key}">'
+            f'<h2 id="eq-group-{key}">{title}</h2><div class="eq-input-grid">{inputs}</div></section>'
+        )
+    cancel = f'<a class="btn btn--secondary" href="{url}">取消</a>'
+    save = button("保存配置", disabled=stale)
+    fields = csrf_field(ctx.get("csrf") or "") + hidden_fields({"workspace": workspace_id, "base_version": base})
     return (
-        f'<div class="layout"><div class="main-col">{main_col}</div>'
-        f'<aside class="side-col">{side_col}</aside></div>'
+        f'<div class="equipment-file eq-editor">{header}{error_html}'
+        f'<form method="post" action="/actions/update_equipment">{fields}'
+        f'<div class="eq-edit-sheet">{"".join(groups)}</div>'
+        '<div class="eq-edit-bar"><p>保存后请生成新的年度目录，已有目录可按版本查看。</p>'
+        f'<div class="eq-edit-actions">{cancel}{save}</div></div></form></div>'
     )
 
 
 def render(ctx: Mapping[str, Any]) -> str:
     profile = ctx.get("profile") or {}
-    station = profile.get("station") or {}
-    radar = profile.get("radar") or {}
-    constraints = profile.get("constraints") or {}
-    policy = profile.get("policy") or {}
-    catalog = ctx.get("catalog")
-
-    page = page_head(
-        kicker="OBJECT 1",
-        title="设备能力与配置",
-        lede="演示使用合成设备配置。",
-        chips=_catalog_badge(catalog),
-    )
-
+    workspace = ctx.get("workspace") or {}
+    workspace_id = str(workspace.get("id") or "")
+    catalog_url = page_url(workspace_id, "catalog")
+    action = f'<a class="btn btn--secondary" href="{catalog_url}">查看年度目录 <span aria-hidden="true">→</span></a>'
+    if can_edit_equipment(workspace, profile):
+        if ctx.get("edit_equipment"):
+            return _edit_form(ctx, profile, workspace_id)
+        edit_url = page_url(workspace_id, "equipment", edit=1)
+        action += f'<a class="btn btn--primary" href="{edit_url}">编辑参数</a>'
+    header = page_head(kicker="", title="设备能力", actions=action,
+                       lede="用于观测窗口筛选和任务排班的设备配置。")
     if not profile:
-        # 无配置时仍保留五个锚点区块，用空状态说明“下一步”，不输出裸“无”。
-        main_col = "".join(
-            (
-                section(
-                    "sec-summary",
-                    title="配置摘要",
-                    body=empty_state(*_EMPTY_SUMMARY),
-                ),
-                section(
-                    "sec-station",
-                    title="站址与几何",
-                    body=empty_state(*_EMPTY_STATION),
-                ),
-                section(
-                    "sec-radar",
-                    title="雷达与模式",
-                    body=empty_state(*_EMPTY_RADAR),
-                ),
-            )
+        return header + empty_state(
+            "工作区尚未载入设备配置",
+            "请管理员通过 BEAM_EQUIPMENT_CONFIG 指定设备 TOML 文件，并在初始化演示工作区时载入。"
         )
-        side_col = "".join(
-            (
-                section(
-                    "sec-policy",
-                    title="演示策略",
-                    body=empty_state(*_EMPTY_POLICY),
-                ),
-                section(
-                    "sec-boundary",
-                    title="数据边界",
-                    body=rules(_BOUNDARY_RULES),
-                ),
-            )
-        )
-        return page + subnav(_SUBNAV) + _layout(main_col, side_col)
-
-    summary_body: str = field_list(_summary_rows(profile))
-    station_body: str = (
-        field_list(_station_rows(station))
-        if station
-        else empty_state(*_EMPTY_STATION)
-    )
-    radar_body: str = (
-        field_list(_radar_rows(radar, constraints))
-        if radar
-        else empty_state(*_EMPTY_RADAR)
-    )
-    policy_body: str = (
-        _policy_block(policy)
-        if policy
-        else empty_state(*_EMPTY_POLICY)
-    )
-
-    main_col = "".join(
-        (
-            section("sec-summary", title="配置摘要", body=summary_body),
-            section("sec-station", title="站址与几何", body=station_body),
-            section("sec-radar", title="雷达与模式", body=radar_body),
-        )
-    )
-    side_col = "".join(
-        (
-            section(
-                "sec-policy",
-                title="演示策略",
-                lead="权重展示的是团队策略，不是自然真理。合成演示只计时间成本；电费/能耗字段保留但不启用。",
-                body=policy_body,
-            ),
-            section(
-                "sec-boundary",
-                title="数据边界",
-                body=rules(_BOUNDARY_RULES),
-            ),
-        )
-    )
-
+    anchors = (("sec-radar", "雷达参数"), ("sec-constraints", "观测约束"), ("sec-source", "策略与来源"))
     return (
-        page
-        + subnav(_SUBNAV)
-        + _metrics_strip(station, radar)
-        + _layout(main_col, side_col)
+        '<div class="equipment-file">' + header + _station_sheet(profile) + subnav(anchors)
+        + '<div class="eq-specs">' + _radar(profile.get("radar") or {})
+        + _constraints(profile.get("constraints") or {}, ctx.get("labels"))
+        + _references(profile) + "</div></div>"
     )

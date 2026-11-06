@@ -129,6 +129,10 @@ def preview_proposal(
     base_version: dict[str, Any],
     actor: str,
 ) -> dict[str, Any]:
+    if proposal.get("status") == "superseded":
+        raise ValueError("轨道已更新，请选择最新事件中的方案")
+    if proposal.get("status") == "profile_changed":
+        raise ValueError("设备参数已更新，请使用当前配置重新规划")
     base_items = list(base_version.get("items", []))
     candidate = {
         "id": "cand-" + proposal["id"],
@@ -149,14 +153,18 @@ def preview_proposal(
             break
     removed: list[dict[str, Any]] = []
     if blocked is None:
+        max_duration = int(profile.get("constraints", {}).get("max_continuous_seconds", 3600))
         for item in base_items:
-            if item.get("kind") == "task" and not item.get("locked") and _overlap(candidate, item):
-                removed.append(
-                    {
-                        "item": item,
-                        "reason": "与候选方案冲突；确认后将移除该可调整任务",
-                    }
-                )
+            if item.get("locked") or item.get("kind") not in {"task", "proposal"}:
+                continue
+            start, end = _interval(item)
+            if (end - start).total_seconds() > max_duration:
+                reason = f"超过当前设备连续观测上限 {max_duration} 秒，确认后移除该可调整任务"
+            elif item.get("kind") == "task" and _overlap(candidate, item):
+                reason = "与候选方案冲突，确认后移除该可调整任务"
+            else:
+                continue
+            removed.append({"item": item, "reason": reason})
     if blocked:
         unschedulable.append({"proposal_id": proposal["id"], "reason": blocked})
     removed_ids = {item["item"]["id"] for item in removed}
@@ -206,6 +214,9 @@ def confirm_preview(
     actor: str,
     note: str = "",
 ) -> dict[str, Any]:
+    # Keep the proposal, preview and base-version checks in the publication transaction.
+    if not connection.in_transaction:
+        connection.execute("BEGIN IMMEDIATE")
     existing = find_schedule_by_idempotency(connection, workspace_id, idempotency_key)
     if existing:
         return {"status": "idempotent", "version": existing}
@@ -216,6 +227,11 @@ def confirm_preview(
         raise ValueError("预览未通过独立校验，不能发布")
     if parse_iso(preview["expires_at"]) < utcnow():
         raise ValueError("预览已过期，请重新预览")
+    current_proposal = get_proposal(connection, workspace_id, preview["proposal_id"])
+    if current_proposal and current_proposal.get("status") == "superseded":
+        raise ValueError("预览中的方案已被轨道更新替代，请打开最新方案重新预览")
+    if current_proposal and current_proposal.get("status") == "profile_changed":
+        raise ValueError("预览中的方案使用历史设备参数，请使用当前配置重新规划")
     latest = latest_schedule(connection, workspace_id)
     if latest and latest["id"] != preview["base_version_id"]:
         raise ValueError("基准日程版本已变化，必须重新预览")
@@ -261,9 +277,15 @@ def reject_proposal(
     actor: str,
     note: str = "",
 ) -> dict[str, Any]:
+    if not connection.in_transaction:
+        connection.execute("BEGIN IMMEDIATE")
     preview = get_preview(connection, workspace_id, preview_id)
     if not preview:
         raise ValueError("预览不存在或不属于当前工作区")
+    if preview["status"] == "rejected":
+        return {"status": "rejected", "schedule_changed": False}
+    if preview["status"] not in {"ready", "blocked"}:
+        raise ValueError("预览已结束，请查看已发布的日程")
     insert_decision(
         connection,
         workspace_id=workspace_id,

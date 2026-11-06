@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+import math
 from pathlib import Path
 from typing import Any
 
@@ -15,36 +15,88 @@ from .storage import (
     insert_proposals,
     insert_snapshot,
     update_event,
-    update_proposals_status,
     upsert_target,
 )
-from .utils import iso, json_dumps, parse_iso, sha256_text, stable_id, utcnow
+from .utils import json_dumps, json_loads, parse_iso, sha256_text, stable_id, utcnow
+
+
+_LEGACY_FIXTURE_SITE = {"latitude_deg": 40.0, "longitude_deg": 116.0, "altitude_m": 100.0}
 
 
 def load_fixture_events(path: Path) -> list[dict[str, Any]]:
     with path.open(encoding="utf-8") as handle:
         data = json.load(handle)
-    return data.get("events", [])
+    events = data.get("events", [])
+    reference = data.get("meta", {}).get("reference_station")
+    if reference is not None:
+        for event in events:
+            event.setdefault("reference_station", reference)
+    return events
 
 
-def _event_window(event: dict[str, Any]) -> Window | None:
+def _dedupe_key(event: dict[str, Any]) -> str:
+    return f"{event.get('source', 'fixture')}:{event['key']}:{event.get('event_version', 1)}"
+
+
+def _target_snapshot_is_newer(connection: Any, target_id: str, version: int, event_type: str) -> bool:
+    # targets 是项目共享的天体档案。另一台站晚收到的旧发现应只写自己的事件快照。
+    row = connection.execute(
+        "SELECT s.payload FROM targets t JOIN source_snapshots s ON s.id=t.source_snapshot_id WHERE t.id=?",
+        (target_id,),
+    ).fetchone()
+    if row is None:
+        return False
+    raw = json_loads(row["payload"], {})
+    previous = raw.get("event") if isinstance(raw, dict) else None
+    if not isinstance(previous, dict):
+        return False
+    try:
+        previous_version = int(previous.get("event_version", 1))
+    except (TypeError, ValueError):
+        return False
+    return (previous_version, previous.get("event_type") == "orbit_update") > (version, event_type == "orbit_update")
+
+
+def _finite(raw: Any) -> float:
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError("数值无效")
+    return value
+
+
+def _event_window(event: dict[str, Any], profile: dict[str, Any]) -> tuple[Window | None, str]:
     nominal = event.get("nominal_window")
-    if not nominal:
-        return None
-    return Window(
-        start=parse_iso(nominal["start_utc"]),
-        end=parse_iso(nominal["end_utc"]),
-        max_elevation_deg=float(nominal.get("max_elevation_deg", 0.0)),
-        min_range_au=float(nominal.get("distance_au", 0.0)),
-        coarse_step_s=int(nominal.get("step_s", 3600)),
-        method="range_rate",
-        quality={"source": "event_nominal", "is_nominal": True},
-    )
+    if not isinstance(nominal, dict):
+        return None, "缺少名义观测窗口。"
+    site = event.get("reference_station")
+    # 原始合成夹具的名义时段按 DEMO-1 编制，早期的快照未单列参考站址。
+    if "reference_station" not in event and event.get("source", "fixture") == "fixture":
+        site = _LEGACY_FIXTURE_SITE
+    station = profile.get("station") or {}
+    try:
+        if not site or any(_finite(site[k]) != _finite(station[k]) for k in _LEGACY_FIXTURE_SITE):
+            return None, "当前站址与名义窗口的参考站址不同，需要本站星历。"
+        distance = _finite(nominal["distance_au"])
+        elevation = _finite(nominal["max_elevation_deg"])
+        start, end = parse_iso(nominal["start_utc"]), parse_iso(nominal["end_utc"])
+        if end <= start or distance <= 0 or not -90 <= elevation <= 90:
+            raise ValueError("窗口取值无效")
+        if distance > _finite(station["max_range_au"]):
+            return None, "名义窗口的距离超过设备范围。"
+        if elevation < _finite(station["min_elevation_deg"]):
+            return None, "窗口最大仰角低于设备最低仰角。"
+        step = int(nominal.get("step_s", 3600))
+        if step <= 0:
+            raise ValueError("步长无效")
+    except (KeyError, ValueError, TypeError, OverflowError, AttributeError):
+        return None, "名义窗口的时段、几何或参考站址资料不足。"
+    return Window(start=start, end=end, max_elevation_deg=elevation, min_range_au=distance,
+                  coarse_step_s=step, method="range_rate", quality={"source": "event_nominal", "is_nominal": True}), ""
 
 
 def _event_target(event: dict[str, Any]) -> dict[str, Any] | None:
     raw = event.get("target")
-    if not raw:
+    if not isinstance(raw, dict) or not raw:
         return None
     target = dict(raw)
     target.setdefault("id", stable_id("tgt", target.get("canonical_id", event["key"])))
@@ -61,35 +113,119 @@ def _event_target(event: dict[str, Any]) -> dict[str, Any] | None:
     return target
 
 
-def _event_proposals(
-    *,
-    workspace_id: str,
-    profile: dict[str, Any],
-    event: dict[str, Any],
-    target: dict[str, Any],
-) -> list[dict[str, Any]]:
-    window = _event_window(event)
-    if window is None:
-        return []
+def _event_proposals(*, workspace_id: str, profile: dict[str, Any], event: dict[str, Any],
+                     event_id: str, target: dict[str, Any] | None) -> tuple[list[dict[str, Any]], str]:
+    if not target:
+        return [], "缺少目标资料。"
+    window, note = _event_window(event, profile)
+    if not window:
+        return [], note
+    constraints = profile.get("constraints") or {}
+    if window.method not in (constraints.get("supported_methods") or []):
+        return [], "设备未配置测距/测速方式。"
+    physical = target.get("physical") or {}
+    try:
+        if not (_finite(physical["diameter_km"]) > 0 and 0 < _finite(physical["albedo"]) <= 1):
+            raise ValueError("物理参数无效")
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return [], "缺少有效的直径或反照率，不能估计观测质量。"
+    max_continuous = constraints.get("max_continuous_seconds")
+    if max_continuous is None:
+        return [], "缺少连续观测时长上限。"
     proposals = []
     for duration in (300, 900, 1800):
-        proposal = build_proposal(
-            workspace_id=workspace_id,
-            profile=profile,
-            target=target,
-            window=window,
-            duration_s=duration,
-            catalog_version_id=None,
-            event_id=event["id"],
-            nominal=bool(event.get("nominal_only", False)),
-            now=utcnow(),
-        )
+        if duration > max_continuous:
+            continue
+        try:
+            proposal = build_proposal(
+                workspace_id=workspace_id, profile=profile, target=target, window=window,
+                duration_s=duration, catalog_version_id=None, event_id=event_id,
+                nominal=bool(event.get("nominal_only", False)), now=utcnow(),
+            )
+        except (ArithmeticError, AttributeError, KeyError, TypeError, ValueError):
+            return [], "事件资料或设备参数不足以计算质量与收益。"
         if proposal:
+            readings = (proposal["quality"]["snr_db"], proposal["g_nats"], proposal["u_value"])
+            if any(not math.isfinite(v) for v in readings if v is not None):
+                return [], "事件资料无法给出有限的质量或收益估计。"
+            # build_proposal 的原始 ID 刻画事件、窗口和时长；设备修订也参与新方案的身份。
+            proposal["id"] = stable_id("prop", proposal["id"], profile["id"], profile["version"])
             proposals.append(proposal)
-    return proposals
+    if not proposals:
+        return [], "准备时间、窗口长度或连续观测上限无法容纳候选时长。"
+    if any(p["quality"]["status"] == "insufficient" for p in proposals):
+        threshold = profile["radar"].get("min_snr_db", 12.0)
+        return proposals, f"部分积分时长的预测信噪比低于 {threshold:g} dB 门限，相关方案按名义可行性供人工评估。"
+    return proposals, "按本站参考站址的合成名义窗口评估。"
 
 
-def _notification_body(event: dict[str, Any], proposals: list[dict[str, Any]]) -> str:
+def _assess(connection: Any, workspace: str, profile: dict[str, Any], event_id: str,
+            target_id: str | None, event: dict[str, Any], snapshot_id: int | None) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    target = _event_target(event) if snapshot_id else None
+    if snapshot_id and target and target.get("id") != target_id:
+        proposals, note = [], "快照的目标标识与事件记录不符。"
+    elif snapshot_id:
+        proposals, note = _event_proposals(workspace_id=workspace, profile=profile, event=event,
+                                           event_id=event_id, target=target)
+    else:
+        proposals, note = [], "缺少可追溯的原始事件快照。"
+    grouped = rank_proposals(proposals)
+    preferred = (grouped["utility"] or grouped["feasibility_urgency"] or [None])[0]
+    if preferred:
+        state = {key: preferred[key] for key in ("ranking_mode", "g_status", "feasibility_status")}
+    else:
+        state = {"ranking_mode": "information_needed", "g_status": "unknown", "feasibility_status": "unknown"}
+    insert_proposals(connection, proposals)
+    update_event(connection, workspace, event_id, **state, payload={
+        **event, "source_snapshot_id": snapshot_id, "profile_version": profile["version"], "equipment_profile_id": profile["id"],
+        "proposal_ids": [p["id"] for p in proposals], "assessment_note": note,
+    })
+    return proposals, {**state, "assessment_note": note}
+
+
+def reassess_workspace_events(connection: Any, workspace_id: str, profile: dict[str, Any], actor: str) -> None:
+    """在设备修订事务内从租户原始快照重新生成当前事件的方案，不触发通知或写目标表。"""
+    rows = connection.execute(
+        "SELECT id, target_id, status, dedupe_key, payload FROM events WHERE workspace_id=? "
+        "ORDER BY event_version DESC, (event_type='orbit_update') DESC, rowid DESC", (workspace_id,)
+    ).fetchall()
+    if not rows:
+        return
+    # 部分历史事件未记录 snapshot_id，以工作区内的来源、事件键与版本回查原始快照。
+    snapshots_by_id = {}
+    legacy_by_key = {}
+    for snap in connection.execute("SELECT id, payload FROM source_snapshots WHERE workspace_id=? ORDER BY id",
+                                   (workspace_id,)):
+        raw = json_loads(snap["payload"], {})
+        event = raw.get("event") if isinstance(raw, dict) else None
+        if isinstance(event, dict) and event.get("key"):
+            snapshots_by_id[snap["id"]] = event
+            legacy_by_key.setdefault(_dedupe_key(event), snap["id"])
+    seen = set()
+    for row in rows:
+        target_id = row["target_id"]
+        if target_id and target_id in seen:
+            if row["status"] == "active":
+                update_event(connection, workspace_id, row["id"], status="superseded")
+            continue
+        seen.add(target_id)
+        if row["status"] != "active":
+            continue
+        payload = json_loads(row["payload"], {})
+        if not isinstance(payload, dict):
+            payload = {}
+        if (payload.get("profile_version"), payload.get("equipment_profile_id")) == (profile["version"], profile["id"]):
+            continue
+        snapshot_id = payload.get("source_snapshot_id", legacy_by_key.get(row["dedupe_key"]))
+        event = snapshots_by_id.get(snapshot_id) if isinstance(snapshot_id, int) else None
+        if not event or _dedupe_key(event) != row["dedupe_key"]:
+            snapshot_id, event = None, payload
+        assessed, _ = _assess(connection, workspace_id, profile, row["id"], target_id, event, snapshot_id)
+        audit(connection, workspace_id, "event", row["id"], "equipment_reassessed", actor,
+              f'{profile["version"]} · {len(assessed)} 个方案')
+
+
+def _notification_body(event: dict[str, Any], proposals: list[dict[str, Any]], note: str) -> str:
     grouped = rank_proposals(proposals)
     if grouped["utility"]:
         best = grouped["utility"][0]
@@ -100,12 +236,12 @@ def _notification_body(event: dict[str, Any], proposals: list[dict[str, Any]]) -
         )
     if grouped["feasibility_urgency"]:
         best = grouped["feasibility_urgency"][0]
+        gain = f"G 估计为 {best['g_nats']:.4f} nats" if best["g_status"] == "known" else "G 待补"
         return (
-            f"可行性—紧迫性轨：{event['target_name']}，G 不可用，"
-            f"机会截止 {best['expires_at']}，建议 {best['duration_s']} 秒；"
-            "不提供定量科学收益。"
+            f"可行性—紧迫性轨：{event['target_name']}，{gain}。"
+            f"机会截止 {best['expires_at']}，建议 {best['duration_s']} 秒。{note}"
         )
-    return f"待补信息：{event['target_name']} 的几何或关键参数不足，暂不能形成可执行方案。"
+    return f"{event['target_name']} 暂无可用方案。{note}"
 
 
 def ingest_event(
@@ -117,14 +253,25 @@ def ingest_event(
     backfill: bool = False,
     actor: str = "source-sync",
 ) -> dict[str, Any]:
-    dedupe_key = f"{event.get('source', 'fixture')}:{event['key']}:{event.get('event_version', 1)}"
+    dedupe_key = _dedupe_key(event)
+    if not connection.in_transaction:
+        connection.execute("BEGIN IMMEDIATE")
     existing = find_event(connection, workspace_id, dedupe_key)
     if existing:
         return {"status": "duplicate", "event_id": existing["id"], "notifications": 0, "proposals": 0}
 
     target = _event_target(event)
+    version = int(event.get("event_version", 1))
+    event_type = event.get("event_type", "new_discovery")
+    previous = None
     if target:
-        upsert_target(connection, target)
+        previous = connection.execute(
+            "SELECT event_version, event_type FROM events WHERE workspace_id=? AND target_id=? "
+            "ORDER BY event_version DESC, (event_type='orbit_update') DESC, rowid DESC LIMIT 1",
+            (workspace_id, target["id"]),
+        ).fetchone()
+    stale = bool(previous and (previous["event_version"], previous["event_type"] == "orbit_update")
+                 > (version, event_type == "orbit_update"))
     fetched_at = event.get("fetched_at") or utcnow().isoformat()
     snapshot_payload = {"event": event}
     snapshot_id = insert_snapshot(
@@ -139,7 +286,7 @@ def ingest_event(
         license_text=event.get("license", "团队合成测试事件"),
         notes=event.get("notes", ""),
     )
-    if target:
+    if target and not stale and not _target_snapshot_is_newer(connection, target["id"], version, event_type):
         target["source_snapshot_id"] = snapshot_id
         upsert_target(connection, target)
     event_id = "evt-" + stable_id("evt", workspace_id, dedupe_key).split("-", 1)[1]
@@ -163,52 +310,22 @@ def ingest_event(
     insert_event(connection, row)
     audit(connection, workspace_id, "event", event_id, "event_ingested", actor, event.get("key", ""))
 
-    proposals: list[dict[str, Any]] = []
-    if target:
-        proposals = _event_proposals(
-            workspace_id=workspace_id,
-            profile=profile,
-            event={**event, "id": event_id, "target_name": target["name"]},
-            target=target,
+    if stale:
+        update_event(connection, workspace_id, event_id, status="superseded",
+                     payload={**event, "source_snapshot_id": snapshot_id, "proposal_ids": [],
+                              "assessment_note": "已有更新的目标轨道，保留事件供追溯。"})
+        return {"status": "inserted", "event_id": event_id, "proposals": 0, "notifications": 0,
+                "ranking_mode": "information_needed", "g_status": "unknown", "feasibility_status": "unknown"}
+    if previous:
+        connection.execute("UPDATE events SET status='superseded' WHERE workspace_id=? AND target_id=? AND id<>?",
+                           (workspace_id, target["id"], event_id))
+    if target and (previous or event_type == "orbit_update"):
+        connection.execute(
+            "UPDATE proposals SET status='superseded' WHERE workspace_id=? AND target_id=? AND status='active' "
+            "AND (event_id IS NOT NULL OR ?='orbit_update')", (workspace_id, target["id"], event_type),
         )
-        if event.get("event_type") == "orbit_update":
-            update_proposals_status(
-                connection,
-                workspace_id,
-                [
-                    proposal["id"]
-                    for proposal in connection.execute(
-                        "SELECT id FROM proposals WHERE workspace_id = ? AND target_id = ? AND status = 'active'",
-                        (workspace_id, target["id"]),
-                    ).fetchall()
-                ],
-                "superseded",
-            )
-        insert_proposals(connection, proposals)
-
+    proposals, state = _assess(connection, workspace_id, profile, event_id, row["target_id"], event, snapshot_id)
     grouped = rank_proposals(proposals)
-    if grouped["utility"]:
-        ranking_mode = "utility"
-        g_status = "known"
-        feasibility = "qualified"
-    elif grouped["feasibility_urgency"]:
-        ranking_mode = "feasibility_urgency"
-        g_status = "unknown"
-        feasibility = "nominal"
-    else:
-        ranking_mode = "information_needed"
-        g_status = "unknown"
-        feasibility = "unknown"
-    update_event(
-        connection,
-        workspace_id,
-        event_id,
-        ranking_mode=ranking_mode,
-        g_status=g_status,
-        feasibility_status=feasibility,
-        payload={**event, "proposal_ids": [proposal["id"] for proposal in proposals]},
-    )
-
     notifications = 0
     if not backfill:
         target_name = target["name"] if target else event.get("key", "未知事件")
@@ -222,7 +339,7 @@ def ingest_event(
             type=event.get("event_type", "new_discovery"),
             dedupe_key=notif_key,
             title=f"新目标响应：{target_name}",
-            body=_notification_body({**event, "target_name": target_name}, proposals),
+            body=_notification_body({**event, "target_name": target_name}, proposals, state["assessment_note"]),
         )
         notifications = 1 if created is not None else 0
         audit(connection, workspace_id, "event", event_id, "notification_created", actor)
@@ -231,9 +348,7 @@ def ingest_event(
         "event_id": event_id,
         "proposals": len(proposals),
         "notifications": notifications,
-        "ranking_mode": ranking_mode,
-        "g_status": g_status,
-        "feasibility_status": feasibility,
+        **state,
     }
 
 

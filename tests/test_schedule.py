@@ -17,6 +17,7 @@ from beamplanner.storage import (
     list_proposals,
     list_schedules,
     session,
+    update_proposals_status,
 )
 
 
@@ -74,6 +75,9 @@ class ScheduleTests(unittest.TestCase):
             )
             self.assertEqual(again["status"], "idempotent")
             self.assertEqual(len(list_schedules(connection, workspace)), 2)
+            with self.assertRaisesRegex(ValueError, "已结束"):
+                reject_proposal(connection, workspace_id=workspace, preview_id=preview["id"], actor="test")
+            self.assertEqual(get_preview(connection, workspace, preview["id"])["status"], "confirmed")
 
     def test_reject_does_not_change_schedule(self) -> None:
         with session(self.temp.settings.db_path) as connection:
@@ -86,6 +90,26 @@ class ScheduleTests(unittest.TestCase):
             )
             self.assertFalse(result["schedule_changed"])
             self.assertEqual(before["id"], latest_schedule(connection, workspace)["id"])
+            count = connection.execute("SELECT COUNT(*) FROM decisions").fetchone()[0]
+            reject_proposal(connection, workspace_id=workspace, preview_id=preview["id"], actor="test")
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM decisions").fetchone()[0], count)
+
+    def test_orbit_update_invalidates_open_preview_and_historical_proposal(self) -> None:
+        with session(self.temp.settings.db_path) as connection:
+            workspace = self.temp.settings.default_workspace
+            profile = latest_profile(connection, workspace)
+            proposal, preview = self._ready_proposal(connection)
+            self.assertEqual(preview["status"], "ready")
+            base = latest_schedule(connection, workspace)
+            update_proposals_status(connection, workspace, [proposal["id"]], "superseded")
+            with self.assertRaisesRegex(ValueError, "替代"):
+                confirm_preview(connection, workspace_id=workspace, profile=profile,
+                                preview_id=preview["id"], idempotency_key="superseded", actor="test")
+            proposal["status"] = "superseded"
+            with self.assertRaisesRegex(ValueError, "轨道已更新"):
+                preview_proposal(connection, workspace_id=workspace, profile=profile,
+                                 proposal=proposal, base_version=base, actor="test")
+            self.assertEqual(base["id"], latest_schedule(connection, workspace)["id"])
 
     def test_locked_conflict_blocks_preview(self) -> None:
         profile = {

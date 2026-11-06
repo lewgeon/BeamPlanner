@@ -15,6 +15,7 @@ from beamplanner.catalog import build_catalog, diff_catalogs
 from beamplanner.config import Settings, load_settings
 from beamplanner.events import ingest_fixture_events
 from beamplanner.models import FEASIBILITY_LABELS, MODE_LABELS, RANKING_LABELS
+from beamplanner.proposals import rank_proposals
 from beamplanner.schedule import confirm_preview, preview_proposal, reject_proposal
 from beamplanner.storage import (
     get_catalog,
@@ -37,6 +38,7 @@ from beamplanner.storage import (
     list_schedules,
     list_targets,
     list_workspaces,
+    mark_notifications_read,
     previous_catalog,
     session,
     stats,
@@ -45,9 +47,19 @@ from beamplanner.storage import (
 from beamplanner.utils import parse_iso
 
 from .render import render_page
+from .equipment_edit import save_equipment_edit
 from .ui.tokens import DEFAULT_THEME, resolve_theme
 
 STATIC = Path(__file__).resolve().parent / "static"
+STATIC_TYPES = {
+    **{f"/static/{name}.css": "text/css; charset=utf-8" for name in ("theme", "style", "catalog", "operations", "equipment")},
+    "/static/app.js": "application/javascript; charset=utf-8",
+    "/static/desktop.webmanifest": "application/manifest+json",
+    "/static/mark.svg": "image/svg+xml",
+    "/static/station.svg": "image/svg+xml",
+    "/static/icon-192.png": "image/png",
+    "/static/icon-512.png": "image/png",
+}
 CSRF_TOKEN = secrets.token_urlsafe(32)
 MAX_BODY = 1_048_576
 
@@ -72,9 +84,9 @@ class BeamHandler(BaseHTTPRequestHandler):
                 }
             )
             return
-        if parsed.path in {"/static/style.css", "/static/theme.css", "/static/app.js"}:
+        if parsed.path in STATIC_TYPES:
             name = parsed.path.rsplit("/", 1)[-1]
-            self._send_bytes((STATIC / name).read_bytes(), "text/css; charset=utf-8" if name.endswith(".css") else "application/javascript; charset=utf-8")
+            self._send_bytes((STATIC / name).read_bytes(), STATIC_TYPES[parsed.path])
             return
         if parsed.path == "/api/notifications":
             self._api_notifications(query)
@@ -100,7 +112,7 @@ class BeamHandler(BaseHTTPRequestHandler):
             self._send_html("<h1>请求体为空或过大</h1>", status=400)
             return
         raw = self.rfile.read(length).decode("utf-8", errors="replace")
-        form = {key: values[0] for key, values in urllib.parse.parse_qs(raw).items()}
+        form = {key: values[0] for key, values in urllib.parse.parse_qs(raw, keep_blank_values=True).items()}
         if not hmac.compare_digest(str(form.get("csrf", "")), CSRF_TOKEN):
             self._send_html("<h1>CSRF 校验失败</h1>", status=403)
             return
@@ -114,20 +126,40 @@ class BeamHandler(BaseHTTPRequestHandler):
         except PermissionError as exc:
             tab, message, level = "equipment", str(exc), "error"
         except (ValueError, KeyError) as exc:
+            if action == "update_equipment":
+                ctx = self._context({"workspace": [workspace_id], "tab": ["equipment"], "edit": ["1"]})
+                ctx.update(equipment_draft=form, equipment_error=str(exc))
+                self._send_html(render_page(ctx), status=422)
+                return
             tab, message, level = self._fallback(action), str(exc), "error"
         except Exception as exc:
             traceback.print_exc()
             tab, message, level = self._fallback(action), f"操作失败：{type(exc).__name__}：{exc}", "error"
         query = {"workspace": workspace_id, "tab": tab, "msg": message[:500], "msg_level": level}
         preview_id = getattr(self, "_last_preview_id", None)
+        if level == "error" and action in {"confirm", "reject"}:
+            preview_id = form.get("preview_id")
+        if level == "error" and action == "preview" and form.get("proposal_id"):
+            query.update(tab="proposal", proposal=form["proposal_id"])
         if preview_id and tab == "schedule":
             query["preview"] = preview_id
+        if tab == "events" and getattr(self, "_last_event_id", None):
+            query["event"] = self._last_event_id
         self.send_response(303)
         self.send_header("Location", "/?" + urllib.parse.urlencode(query))
         self.send_header("Content-Length", "0")
         self.end_headers()
 
     def _dispatch(self, action: str, form: dict[str, str], connection: Any, workspace_id: str) -> tuple[str, str, str]:
+        if action == "update_equipment":
+            base_version = form.get("base_version", "")
+            profile = save_equipment_edit(connection, workspace_id, base_version, form, self.settings.demo_user)
+            if profile["version"] == base_version:
+                return "equipment", "参数与当前配置相同。", "info"
+            return "equipment", "已保存设备参数。请在年度机会目录中生成适用于新配置的目录。", "info"
+        if action == "read_notifications":
+            mark_notifications_read(connection, workspace_id, int(form["until_id"]))
+            return "events", "已将当前通知标为已读。", "info"
         if action == "survey":
             profile = latest_profile(connection, workspace_id)
             if not profile:
@@ -148,6 +180,10 @@ class BeamHandler(BaseHTTPRequestHandler):
                 refine_step_s=int(survey["refine_step_s"]),
                 max_proposals=int(survey["max_proposals"]),
             )
+            # An edit may finish while the annual geometry is being computed.
+            connection.execute("BEGIN IMMEDIATE")
+            if latest_profile(connection, workspace_id)["version"] != profile["version"]:
+                raise ValueError("计算期间设备参数已更新，请重新生成目录")
             insert_catalog(connection, built)
             insert_proposals(connection, proposals)
             return (
@@ -160,6 +196,7 @@ class BeamHandler(BaseHTTPRequestHandler):
             )
 
         if action == "inject_event":
+            connection.execute("BEGIN IMMEDIATE")
             profile = latest_profile(connection, workspace_id)
             if not profile:
                 raise ValueError("设备配置不存在")
@@ -174,6 +211,7 @@ class BeamHandler(BaseHTTPRequestHandler):
                 actor="ui/inject",
             )
             item = result["results"][0] if result["results"] else {"status": "missing"}
+            self._last_event_id = item.get("event_id")
             return (
                 "events",
                 f"事件注入 {key}：{item['status']}；生成方案 {item.get('proposals', 0)} 个，"
@@ -182,6 +220,7 @@ class BeamHandler(BaseHTTPRequestHandler):
             )
 
         if action == "preview":
+            connection.execute("BEGIN IMMEDIATE")
             proposal = get_proposal(connection, workspace_id, form.get("proposal_id", ""))
             if not proposal:
                 raise ValueError("方案不存在或不属于当前工作区")
@@ -236,7 +275,9 @@ class BeamHandler(BaseHTTPRequestHandler):
     def _fallback(self, action: str) -> str:
         if action == "survey":
             return "catalog"
-        if action == "inject_event":
+        if action == "update_equipment":
+            return "equipment"
+        if action in {"inject_event", "read_notifications"}:
             return "events"
         return "schedule"
 
@@ -254,9 +295,10 @@ class BeamHandler(BaseHTTPRequestHandler):
             if catalog is None:
                 catalog = catalogs[0] if catalogs else None
             previous = previous_catalog(connection, workspace_id, catalog) if catalog else None
-            proposals = list_proposals(connection, workspace_id, catalog["id"]) if catalog else list_proposals(connection, workspace_id)
+            catalogue_proposals = list_proposals(connection, workspace_id, catalog["id"]) if catalog else []
+            proposals = [item for group in rank_proposals(catalogue_proposals).values() for item in group]
             events = list_events(connection, workspace_id)
-            notifications = list_notifications(connection, workspace_id, 0, 50)
+            notifications = list_notifications(connection, workspace_id, limit=50, latest=True)
             schedules = list_schedules(connection, workspace_id)
             requested_version = query.get("version", [""])[0]
             schedule = get_schedule(connection, workspace_id, requested_version) if requested_version else None
@@ -264,8 +306,12 @@ class BeamHandler(BaseHTTPRequestHandler):
                 schedule = latest_schedule(connection, workspace_id)
             preview_id = query.get("preview", [""])[0]
             preview = get_preview(connection, workspace_id, preview_id) if preview_id else None
+            preview_proposal_record = get_proposal(connection, workspace_id, preview["proposal_id"]) if preview else None
             selected_event_id = query.get("event", [""])[0]
-            selected_event = get_event(connection, workspace_id, selected_event_id) if selected_event_id else None
+            selected_event = (
+                get_event(connection, workspace_id, selected_event_id)
+                if selected_event_id else next(iter(events), None)
+            )
             proposal_id = query.get("proposal", [""])[0]
             proposal = get_proposal(connection, workspace_id, proposal_id) if proposal_id else None
             target = get_target(connection, proposal["target_id"]) if proposal else None
@@ -273,17 +319,21 @@ class BeamHandler(BaseHTTPRequestHandler):
             for item in list_proposals(connection, workspace_id):
                 if item.get("event_id"):
                     event_proposals.setdefault(item["event_id"], []).append(item)
-            for values in event_proposals.values():
-                values.sort(key=lambda item: (-(item.get("u_value") or -999.0), item.get("expires_at") or ""))
+            for key, values in event_proposals.items():
+                event_proposals[key] = [item for group in rank_proposals(values).values() for item in group]
             catalog_diff = diff_catalogs(previous, catalog) if catalog else {"added": [], "removed": [], "changed": []}
             current_stats = stats(connection, workspace_id)
             audit = list_audit(connection, workspace_id, 20)
             unread = unread_notifications(connection, workspace_id)
             cursor = max((item["id"] for item in notifications), default=0)
-        tab = (query.get("tab", ["equipment"])[0] or "equipment").strip()
-        if tab not in {key for key, _ in (("equipment", ""), ("catalog", ""), ("events", ""), ("proposal", ""), ("schedule", ""))}:
-            tab = "equipment"
-        if query.get("msg"):
+        tab = (query.get("tab", ["catalog"])[0] or "catalog").strip()
+        if tab not in {"equipment", "catalog", "events", "proposal", "schedule"}:
+            tab = "catalog"
+        if tab == "catalog" and requested_catalog and (catalog or {}).get("id") != requested_catalog:
+            message, level = "指定的目录版本不可用。此页显示当前工作区的最新目录。", "warn"
+        elif tab == "schedule" and requested_version and (schedule or {}).get("id") != requested_version:
+            message, level = "指定的日程版本不可用。此页显示当前工作区的最新日程。", "warn"
+        elif query.get("msg"):
             message = query["msg"][0]
             level = query.get("msg_level", ["info"])[0]
         else:
@@ -296,6 +346,8 @@ class BeamHandler(BaseHTTPRequestHandler):
             "workspaces": workspaces,
             "workspace": workspace,
             "tab": tab,
+            "edit_equipment": query.get("edit", [""])[0] == "1",
+            **{key: query.get(key, [""])[0] for key in ("month", "track", "page", "view", "q", "agenda_month")},
             "msg": message,
             "msg_level": level,
             "profile": profile,
@@ -311,6 +363,7 @@ class BeamHandler(BaseHTTPRequestHandler):
             "schedules": schedules,
             "schedule": schedule,
             "preview": preview,
+            "preview_proposal_status": (preview_proposal_record or {}).get("status"),
             "selected_event": selected_event,
             "event_proposals": event_proposals,
             "proposal": proposal,

@@ -1,352 +1,321 @@
-"""年度机会目录页（契约：C-PAGE-CONTENT@1 的 catalog 清单）。
-
-页面结构：页头（目录性质 notice + 生成/刷新表单）→ 页内锚点导航 → 6 项关键
-指标 → 双轨方案表与机会窗口表（主栏）→ 目录版本、版本差异、覆盖与失败
-（右栏）。所有数值列右对齐并使用等宽数字，单位与精度沿用既有渲染口径。
-"""
+"""年度目录读视图。图、筛选和翻页始终绑定到同一个目录版本。"""
 
 from __future__ import annotations
 
+import calendar
+from collections import Counter
+from datetime import date, datetime, timedelta
 from typing import Any, Mapping, Sequence
 
-from ..components import (
-    badge,
-    button,
-    csrf_field,
-    empty_state,
-    form,
-    hidden_fields,
-    metric,
-    metrics,
-    notice,
-    page_head,
-    rules,
-    section,
-    status_badge,
-    subnav,
-    table,
-    td,
-)
-from ..format import MISSING, esc, fmt_dt, fmt_num, fmt_text
+from ..components import button, csrf_field, empty_state, form, hidden_fields, page_head, table, td
+from ..format import MISSING, esc, fmt_num, fmt_text, fmt_utc, label_of, parse_iso_utc
 from ..nav import page_url
 
-# 锚点与 subnav 文案必须一一对应（C-PAGE-CONTENT@1）。
-_SUBNAV = (
-    ("sec-metrics", "关键指标"),
-    ("sec-utility", "收益量化轨"),
-    ("sec-feasibility", "可行性—紧迫性轨"),
-    ("sec-windows", "机会窗口"),
-    ("sec-versions", "目录版本"),
-    ("sec-diff", "版本差异"),
-    ("sec-coverage", "覆盖与失败"),
-)
-
-# 两轨方案表共用同一套列（字段与单位保持不变）。
-_PROPOSAL_HEADERS = (
-    ("目标", "left"),
-    ("窗口", "left"),
-    ("时长", "right"),
-    ("G/nats", "right"),
-    ("U", "right"),
-    ("轨道", "left"),
-    ("可行性", "left"),
-)
-
-_WINDOW_HEADERS = (
-    ("目标", "left"),
-    ("开始", "left"),
-    ("结束", "left"),
-    ("最小距离/AU", "right"),
-    ("最大仰角", "right"),
-    ("粗筛步长", "right"),
-)
-
-_VERSION_HEADERS = (
-    ("ID", "left"),
-    ("生成", "left"),
-    ("可见/目标", "right"),
-    ("窗口", "right"),
-    ("耗时", "right"),
-)
+_TRACKS = {
+    "utility": "收益量化",
+    "feasibility_urgency": "可行性与紧迫性",
+    "information_needed": "待补信息",
+}
+_PAGE_SIZE = 10
 
 
-def _workspace_id(ctx: Mapping[str, Any]) -> str:
-    return str((ctx.get("workspace") or {}).get("id") or "")
+def _time(value: Any) -> datetime | None:
+    try:
+        return parse_iso_utc(value)
+    except (ValueError, TypeError, AttributeError):
+        return None
 
 
-def _link_cell(href: str, text: Any, *, mono: bool = False) -> str:
-    """首列链接单元格（首列在窄视口横向滚动时保持可见）。"""
-    classes = "table__first table__mono" if mono else "table__first"
-    return f'<td class="{classes}"><a href="{href}">{esc(text)}</a></td>'
+def _calendar_span(coverage: Mapping[str, Any]) -> tuple[date, date] | None:
+    start, end = _time(coverage.get("range_start")), _time(coverage.get("range_end"))
+    if not start or not end or end <= start:
+        return None
+    # 半开时间段的末端落在次年 1 月 1 日零时，年历只显示上一年的 12 月。
+    return start.date(), (end - timedelta(microseconds=1)).date()
 
 
-def _proposal_rows(
-    proposals: Sequence[Mapping[str, Any]],
-    ctx: Mapping[str, Any],
-    limit: int = 20,
-) -> str:
-    """双轨方案行：字段/链接/徽章口径与原页面一致，最多 ``limit`` 行。"""
-    labels = ctx.get("labels")
-    workspace_id = _workspace_id(ctx)
-    rows = []
-    for item in proposals[:limit]:
-        link = page_url(workspace_id, "proposal", proposal=item.get("id"))
-        window = f'{fmt_dt(item.get("start_utc"))}–{fmt_dt(item.get("end_utc"))}'
-        duration = fmt_text(item.get("duration_s")) + " s"
-        ranking = status_badge(
-            item.get("ranking_mode") or "",
-            kind="ranking",
-            labels=labels,
-        )
-        feasibility = status_badge(item.get("feasibility_status") or "", labels=labels)
-        rows.append(
-            "<tr>"
-            + _link_cell(link, item.get("target_id"), mono=True)
-            + td(window, mono=True)
-            + td(duration, numeric=True, mono=True)
-            + td(fmt_num(item.get("g_nats"), 4), numeric=True, mono=True)
-            + td(fmt_num(item.get("u_value"), 4), numeric=True, mono=True)
-            + f"<td>{ranking}</td><td>{feasibility}</td></tr>"
-        )
-    return "".join(rows)
+def _months(span: tuple[date, date] | None) -> list[date]:
+    if not span:
+        return []
+    first, last = span
+    index = first.year * 12 + first.month - 1
+    stop = last.year * 12 + last.month
+    return [date(i // 12, i % 12 + 1, 1) for i in range(index, stop)]
 
 
-def _window_rows(opportunities: Sequence[Mapping[str, Any]], limit: int = 20) -> str:
-    """机会窗口行：6 列字段保持不变，数值列右对齐 + 等宽。"""
-    rows = []
-    for item in opportunities[:limit]:
-        rows.append(
-            "<tr>"
-            + td(item.get("target_name"), first=True)
-            + td(fmt_dt(item.get("start_utc")), mono=True)
-            + td(fmt_dt(item.get("end_utc")), mono=True)
-            + td(fmt_num(item.get("min_range_au"), 4), numeric=True, mono=True)
-            + td(fmt_num(item.get("max_elevation_deg"), 1) + "°", numeric=True, mono=True)
-            + td(fmt_text(item.get("coarse_step_s")) + "s", numeric=True, mono=True)
-            + "</tr>"
-        )
-    return "".join(rows)
+def _window_label(item: Mapping[str, Any]) -> str:
+    start, end = _time(item.get("start_utc")), _time(item.get("end_utc"))
+    if not start or not end:
+        return MISSING
+    end_format = "%H:%M" if start.date() == end.date() else "%Y-%m-%d %H:%M"
+    return (f'<span class="cat-date">{start:%Y-%m-%d}</span>'
+            f'<small>{start:%H:%M} – {end.strftime(end_format)}</small>')
 
 
-def _version_rows(
-    catalogs: Sequence[Mapping[str, Any]],
-    catalog: Mapping[str, Any] | None,
-    ctx: Mapping[str, Any],
-) -> str:
-    """目录版本行；当前版本以 ``aria-current`` + 「当前」徽章双重标识。"""
-    workspace_id = _workspace_id(ctx)
-    current_id = catalog.get("id") if catalog else None
-    rows = []
-    for item in catalogs:
-        link = page_url(workspace_id, "catalog", catalog=item.get("id"))
-        is_current = bool(current_id) and item.get("id") == current_id
-        current_mark = ' aria-current="true"' if is_current else ""
-        badge_html = badge("当前", "info") if is_current else ""
-        visible = (
-            fmt_text(item.get("n_visible")) + "/" + fmt_text(item.get("target_count"))
-        )
-        coverage = item.get("coverage") or {}
-        elapsed = fmt_text(coverage.get("elapsed_ms")) + " ms"
-        rows.append(
-            "<tr>"
-            + f'<td class="table__first table__mono"><a href="{link}"{current_mark}>'
-            + f'{esc(item.get("id"))}</a> {badge_html}</td>'
-            + td(fmt_dt(item.get("generated_at")), mono=True)
-            + td(visible, numeric=True, mono=True)
-            + td(fmt_text(item.get("opportunity_count")), numeric=True, mono=True)
-            + td(elapsed, numeric=True, mono=True)
-            + "</tr>"
-        )
-    return "".join(rows)
+def _catalog_link(params: Mapping[str, Any], **changes: Any) -> str:
+    query = {**params, **changes}
+    workspace = query.pop("workspace")
+    return page_url(workspace, "catalog", **{k: v for k, v in query.items() if v not in (None, "")})
 
 
-def _diff_body(
-    previous: Mapping[str, Any] | None,
-    diff: Mapping[str, Any],
-) -> str:
-    """版本差异：新增/移除/变化计数与父版本；首版给出固定文案。"""
-    if not previous:
-        return '<p class="muted">首次目录，无父版本。</p>'
-    added = len(diff.get("added") or [])
-    removed = len(diff.get("removed") or [])
-    changed = len(diff.get("changed") or [])
-    return (
-        '<p class="muted">与上一版本比较：'
-        f"新增 {added}，移除 {removed}，窗口/质量变化 {changed}。</p>"
-        f'<p class="muted">父版本：{esc(previous.get("id")) or MISSING}</p>'
-    )
+def _calendar_month(month: date, span: tuple[date, date], counts: Counter[date],
+                    params: Mapping[str, Any]) -> str:
+    key = month.strftime("%Y-%m")
+    days = calendar.monthrange(month.year, month.month)[1]
+    cells = []
+    total = 0
+    for index in range(42):
+        number = index - month.weekday() + 1
+        day = date(month.year, month.month, number) if 1 <= number <= days else None
+        if not day or not span[0] <= day <= span[1]:
+            cells.append('<i class="cat-day blank"></i>')
+            continue
+        n = counts[day]
+        total += n
+        cells.append(f'<i class="cat-day level-{min(n, 2)}" title="{day.isoformat()} · {n} 个窗口"></i>')
+    current = ' aria-current="true"' if params.get("month") == key else ""
+    year = f'<small class="cat-month-year">{month.year}</small>' if span[0].year != span[1].year else ""
+    # 日期格只表达密度，点击整个月份。可访问名称同时给出年份和精确数量。
+    href = _catalog_link(params, month=key)
+    return (f'<a class="cat-month" href="{href}#window-year" aria-label="{month.year} 年 '
+            f'{month.month} 月，{total} 个窗口，按月筛选"{current}>'
+            f'<span class="cat-month-label">{year}{month.month:02d}<small>月</small></span>'
+            f'<span class="cat-days" aria-hidden="true">{"".join(cells)}</span>'
+            f'<span class="cat-month-total">{total}</span></a>')
 
 
-def _coverage_body(coverage: Mapping[str, Any]) -> str:
-    """覆盖与失败：说明同一分母口径，失败列表折叠且最多展示 30 条。"""
-    failures = list(coverage.get("failures") or [])
-    count = len(failures)
-    if failures:
-        failure_items = [
-            f'{item.get("target_id") or MISSING}：{item.get("reason") or MISSING}'
-            for item in failures[:30]
-        ]
-        list_html = rules(failure_items, empty="本次无失败目标")
+def _year_panel(catalog: Mapping[str, Any], span: tuple[date, date] | None, months: Sequence[date],
+                windows: Sequence[Mapping[str, Any]], proposals: Sequence[Mapping[str, Any]],
+                params: Mapping[str, Any]) -> str:
+    counts: Counter[date] = Counter()
+    for item in windows:
+        start = _time(item.get("start_utc"))
+        if start:
+            counts[start.date()] += 1
+    if span:
+        date_label = f"{span[0]:%Y.%m.%d} — {span[1]:%Y.%m.%d}"
+        months_html = "".join(_calendar_month(month, span, counts, params) for month in months)
+        calendar_html = f'<div class="cat-months" style="--month-columns:{min(13, len(months))}">{months_html}</div>'
     else:
-        list_html = empty_state(
-            "本次没有失败目标",
-            "全部目标都完成了年度粗筛；失败目标会保留在同一分母，不计成无窗口。",
-        )
-    more_hint = (
-        f'<p class="muted">其余 {count - 30} 个失败目标未展开。</p>'
-        if count > 30
-        else ""
-    )
+        date_label = "时段未记录"
+        calendar_html = '<p>该目录未记录起止日期，可通过下方列表浏览方案与窗口。</p>'
+    legend = ('<div class="cat-key" aria-label="每日窗口数图例">'
+              '<span><i class="cat-day level-0"></i>0</span>'
+              '<span><i class="cat-day level-1"></i>1</span>'
+              '<span><i class="cat-day level-2"></i>2+</span></div>')
     return (
-        '<p class="muted">失败目标保留在同一分母，不把失败记成无窗口。'
-        f"本次失败 {count} 个。</p>"
-        f"<details><summary>查看失败目标（前 30）</summary>{list_html}{more_hint}</details>"
+        '<section class="cat-year" id="window-year" aria-labelledby="cat-year-title">'
+        '<header class="cat-chart-head"><h2 id="cat-year-title">观测窗口年历</h2>'
+        f'<span class="cat-date-range">{date_label} <b>UTC</b></span></header>'
+        '<div class="cat-stats">'
+        f'<div><strong>{fmt_text(catalog.get("opportunity_count"))}</strong><span>机会窗口</span></div>'
+        f'<div><strong>{fmt_text(catalog.get("n_visible"))}</strong><span>可见目标</span></div>'
+        f'<div><strong>{len(proposals)}</strong><span>候选方案</span></div></div>'
+        f'{calendar_html}<footer class="cat-chart-foot">'
+        '<span>每格一天，按窗口开始日计数 · 点选月份筛选</span>'
+        f'{legend}</footer></section>'
     )
 
 
-def _metrics_body(
-    catalog: Mapping[str, Any] | None,
-    proposals: Sequence[Mapping[str, Any]],
-    coverage: Mapping[str, Any],
-) -> str:
-    """6 项关键指标；空目录在指标后追加可执行的空状态。"""
-    current = catalog or {}
-    body = metrics(
-        (
-            metric("目标", fmt_text(current.get("target_count"))),
-            metric("可见目标", fmt_text(current.get("n_visible"))),
-            metric("机会窗口", fmt_text(current.get("opportunity_count"))),
-            metric("方案", fmt_text(len(proposals))),
-            metric("计算耗时", fmt_text(coverage.get("elapsed_ms")), unit="ms"),
-            metric("覆盖率", fmt_num(coverage.get("coverage_ratio"), 3)),
-        ),
-        columns=6,
-    )
-    if not catalog:
-        body += empty_state(
-            "尚未生成年度机会目录",
-            "使用页头的“生成/刷新年度目录”创建首个版本；生成后这里会显示目标、"
-            "可见目标、机会窗口、方案数、耗时与覆盖率。",
+def _proposal_rows(items: Sequence[Mapping[str, Any]], names: Mapping[str, str],
+                   ctx: Mapping[str, Any], params: Mapping[str, Any], page: int) -> str:
+    rows = []
+    return_query = {key: params[key] for key in ("catalog", "month", "q", "track") if params.get(key)}
+    if page > 1:
+        return_query["page"] = page
+    for item in items:
+        target_id = item.get("target_id") or ""
+        href = page_url(params["workspace"], "proposal", proposal=item.get("id"), **return_query)
+        name = names.get(target_id) or target_id or MISSING
+        target = (f'<td class="cat-target"><a href="{href}">{esc(name)}</a>'
+                  f'<small>{fmt_text(target_id)}</small></td>')
+        feasibility = label_of(ctx.get("labels"), "feasibility", item.get("feasibility_status"))
+        if params["track"] == "utility":
+            comparison = td(fmt_num(item.get("g_nats"), 4), numeric=True) + td(fmt_num(item.get("u_value"), 4), numeric=True)
+        else:
+            comparison = td(fmt_utc(item.get("expires_at")), mono=True)
+        rows.append(
+            '<tr>' + target + f'<td>{_window_label(item)}</td>'
+            + td(item.get("duration_s"), numeric=True) + comparison + td(feasibility)
+            + f'<td class="cat-open"><a href="{href}" aria-label="查看 {esc(name)} 的方案">查看 →</a></td></tr>'
         )
-    return body
+    return "".join(rows)
+
+
+def _window_rows(items: Sequence[Mapping[str, Any]]) -> str:
+    rows = []
+    for item in items:
+        rows.append(
+            '<tr>' + td(item.get("target_name") or item.get("target_id"))
+            + f'<td>{_window_label(item)}</td>'
+            + td(fmt_num(item.get("min_range_au"), 4), numeric=True)
+            + td(fmt_num(item.get("max_elevation_deg"), 1), numeric=True)
+            + td(item.get("coarse_step_s"), numeric=True) + '</tr>'
+        )
+    return "".join(rows)
+
+
+def _page_number(raw: Any, n_pages: int) -> int:
+    try:
+        return min(n_pages, max(1, int(raw)))
+    except (ValueError, TypeError):
+        return 1
+
+
+def _pager(params: Mapping[str, Any], page: int, n_pages: int, size: int) -> str:
+    prev_link = (f'<a href="{_catalog_link(params, page=page-1)}#catalog-results">上一页</a>'
+                 if page > 1 else '<span aria-disabled="true">上一页</span>')
+    next_link = (f'<a href="{_catalog_link(params, page=page+1)}#catalog-results">下一页</a>'
+                 if page < n_pages else '<span aria-disabled="true">下一页</span>')
+    return (f'<footer class="cat-pager"><span>共 {size} 条</span><nav aria-label="结果翻页">'
+            f'{prev_link}<b>{page} / {n_pages}</b>{next_link}</nav></footer>')
+
+
+def _matches(item: Mapping[str, Any], month: str, q: str, names: Mapping[str, str]) -> bool:
+    start = _time(item.get("start_utc"))
+    if month and (not start or start.strftime("%Y-%m") != month):
+        return False
+    target_id = item.get("target_id") or ""
+    name = item.get("target_name") or names.get(target_id) or ""
+    return q.casefold() in f"{name} {target_id}".casefold()
+
+
+def _chronological(value: Any) -> float:
+    stamp = _time(value)
+    return stamp.timestamp() if stamp else float("inf")
+
+
+def _results(ctx: Mapping[str, Any], proposals: list, windows: list, params: dict[str, Any]) -> str:
+    names = {item.get("target_id"): item.get("target_name") for item in windows}
+    q = params["q"]
+    month = params["month"]
+    filtered = [p for p in proposals if _matches(p, month, q, names)]
+    filtered_windows = [w for w in windows if _matches(w, month, q, names)]
+    tracks = {key: [p for p in filtered if p.get("ranking_mode") == key] for key in _TRACKS}
+    requested = ctx.get("track")
+    track = requested if requested in _TRACKS else next((k for k, v in tracks.items() if v), "utility")
+    viewing_windows = params["view"] == "windows"
+    params["track"] = track
+    tabs = []
+    for key, label, count in (("proposals", "候选方案", len(filtered)),
+                              ("windows", "机会窗口", len(filtered_windows))):
+        current = ' aria-current="true"' if key == params["view"] else ""
+        tabs.append(f'<a href="{_catalog_link(params, view=key)}#catalog-results"{current}>'
+                    f'{label} <span>{count}</span></a>')
+    search_fields = {"workspace": params["workspace"], "tab": "catalog", "catalog": params["catalog"],
+                     "month": month, "view": params["view"], "track": track}
+    search = (f'<form class="cat-search" action="/#catalog-results" method="get">'
+              f'{hidden_fields(search_fields)}<input type="search" name="q" value="{esc(q)}" '
+              'placeholder="目标名称或编号" aria-label="目标名称或编号"><button type="submit">'
+              '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">'
+              '<circle cx="8.5" cy="8.5" r="5.5"/><path d="m13 13 4 4"/></svg>'
+              '<span class="visually-hidden">搜索目标</span></button></form>')
+    filters = ""
+    if not viewing_windows:
+        choices = []
+        for key, label in _TRACKS.items():
+            current = ' aria-current="true"' if track == key else ""
+            choices.append(f'<a href="{_catalog_link(params, track=key)}#catalog-results"{current}>'
+                           f'{label} <span>{len(tracks[key])}</span></a>')
+        filters = f'<nav class="cat-tracks" aria-label="方案分轨">{"".join(choices)}</nav>'
+    clear = ""
+    if month or q:
+        clear = (f'<a class="cat-clear" href="{_catalog_link(params, q=None, month=None)}#catalog-results">'
+                 f'清除筛选{(" · " + esc(month)) if month else ""}</a>')
+    if viewing_windows:
+        items = sorted(filtered_windows, key=lambda p: _chronological(p.get("start_utc")))
+    else:
+        # Keep the same scientific ranking as the event notifications.
+        items = tracks[track]
+    n_pages = max(1, (len(items) + _PAGE_SIZE - 1) // _PAGE_SIZE)
+    page = _page_number(ctx.get("page"), n_pages)
+    shown = items[(page - 1) * _PAGE_SIZE:page * _PAGE_SIZE]
+    if viewing_windows:
+        headers = (("目标", "left"), ("窗口（UTC）", "left"), ("最近距离 / AU", "right"),
+                   ("最大仰角 / °", "right"), ("粗筛步长 / s", "right"))
+        rows = _window_rows(shown)
+    else:
+        comparison = (("G / nats", "right"), ("效用 U", "right")) if track == "utility" else (("窗口截止（UTC）", "left"),)
+        headers = (("目标", "left"), ("观测时段（UTC）", "left"), ("时长 / s", "right"),
+                   *comparison, ("可行性", "left"), ("方案", "left"))
+        rows = _proposal_rows(shown, names, ctx, params, page)
+    body = table(headers, rows, empty_title="没有符合条件的记录",
+                 empty_hint="可更换月份、目标名称或查看其他分类。")
+    return (
+        '<section class="cat-results" id="catalog-results" aria-label="目录记录">'
+        '<div class="cat-result-head"><nav class="cat-views" aria-label="记录类别">'
+        + "".join(tabs) + f'</nav>{search}</div><div class="cat-filters">{filters}{clear}</div>'
+        + body + _pager(params, page, n_pages, len(items)) + '</section>'
+    )
+
+
+def _records(ctx: Mapping[str, Any], current: Mapping[str, Any]) -> str:
+    coverage = current.get("coverage") or {}
+    rows = []
+    for catalog in ctx.get("catalogs") or []:
+        href = page_url((ctx.get("workspace") or {}).get("id"), "catalog", catalog=catalog.get("id"))
+        active = ' aria-current="true"' if catalog.get("id") == current.get("id") else ""
+        stamp = _time(catalog.get("generated_at"))
+        rows.append('<tr>' + f'<td><a href="{href}"{active}>{esc(catalog.get("id"))}</a></td>'
+                    + td(stamp.strftime("%Y-%m-%d %H:%M") if stamp else MISSING)
+                    + td(catalog.get("target_count"), numeric=True)
+                    + td(catalog.get("opportunity_count"), numeric=True) + '</tr>')
+    versions = table((("版本", "left"), ("生成时间（UTC）", "left"), ("目标", "right"), ("窗口", "right")),
+                     "".join(rows), empty_title="暂无目录版本")
+    diff = ctx.get("catalog_diff") or {}
+    change = ("首个目录版本" if not ctx.get("previous_catalog") else
+              f'与父版本 {esc(ctx["previous_catalog"].get("id"))} 比较，'
+              f'新增 {len(diff.get("added") or [])}，移除 {len(diff.get("removed") or [])}，'
+              f'已变化 {len(diff.get("changed") or [])} 个窗口。')
+    failures = coverage.get("failures") or []
+    fail_rows = "".join('<tr>' + td(f.get("target_id")) + td(f.get("reason")) + '</tr>' for f in failures)
+    fail_table = table((("目标编号", "left"), ("原因", "left")), fail_rows, empty_title="没有粗筛失败记录")
+    return (
+        '<div class="cat-records"><details id="catalog-versions"><summary>目录版本'
+        f'<span>{fmt_text(current.get("id"))}</span></summary><p>{change}</p>{versions}</details>'
+        '<details id="catalog-coverage"><summary>覆盖与计算记录'
+        f'<span>{fmt_text(current.get("n_visible"))} / {fmt_text(current.get("target_count"))} 个目标可见</span>'
+        '</summary><div class="cat-record-note">'
+        f'<p>设备配置 {fmt_text(current.get("equipment_profile_id"))} / {fmt_text(current.get("profile_version"))}'
+        f' · 策略 {fmt_text(current.get("policy_version"))}</p>'
+        f'<p>目录记录生成时已知目标的合成二体几何窗口，每个目标最多保留四个粗筛窗口。'
+        f'观测站确认方案后才发布日程。</p><p>粗筛步长 {fmt_text(coverage.get("coarse_step_s"))} s · '
+        f'细化步长 {fmt_text(coverage.get("refine_step_s"))} s · 计算耗时 {fmt_text(coverage.get("elapsed_ms"))} ms'
+        f' · 可见目标占比 {fmt_num(coverage.get("coverage_ratio"), 3)}</p></div>{fail_table}</details></div>'
+    )
 
 
 def render(ctx: Mapping[str, Any]) -> str:
-    """渲染年度机会目录页（只消费 ``ctx`` 与本地组件）。"""
-    catalog = ctx.get("catalog")
-    previous = ctx.get("previous_catalog")
-    diff = ctx.get("catalog_diff") or {}
+    catalog = ctx.get("catalog") or {}
+    workspace = (ctx.get("workspace") or {}).get("id")
+    profile = ctx.get("profile") or {}
+    generate = form("/actions/survey", csrf_field(ctx.get("csrf") or "") + hidden_fields({"workspace": workspace})
+                    + button("生成新目录" if catalog else "生成年度目录", disabled=not bool(profile)))
+    version_link = '<a class="btn btn--secondary" href="#catalog-versions">目录版本</a>' if catalog else ""
+    head = page_head(kicker="", title="年度机会目录",
+                     lede="按设备配置筛选已知小行星的几何可见窗口，数据来自合成二体星历。",
+                     actions=version_link + generate)
+    if not catalog:
+        action = f'<a class="btn btn--secondary" href="{page_url(workspace, "equipment")}">查看设备能力</a>'
+        hint = "使用上方按钮按当前设备配置计算观测机会。" if profile else "请先配置设备能力，再生成年度目录。"
+        return head + empty_state("尚未生成年度目录", hint, action=action)
+    saved_version = catalog.get("profile_version")
+    current_version = profile.get("version")
+    snapshot_note = ""
+    if saved_version and current_version and (
+        saved_version != current_version or catalog.get("equipment_profile_id") != profile.get("id")
+    ):
+        snapshot_note = (
+            f'<p class="notice">此目录按历史设备配置 {esc(saved_version)} 生成。'
+            f'请生成新目录，使用当前配置 {esc(current_version)} 规划观测。</p>'
+        )
+    windows = list(catalog.get("opportunities") or [])
     proposals = list(ctx.get("proposals") or [])
-    coverage = (catalog or {}).get("coverage") or {}
-    opportunities = list((catalog or {}).get("opportunities") or [])
-
-    utilities = [
-        item for item in proposals if item.get("ranking_mode") == "utility"
-    ]
-    feasibility = [
-        item
-        for item in proposals
-        if item.get("ranking_mode") == "feasibility_urgency"
-    ]
-
-    metrics_section = section(
-        "sec-metrics",
-        title="关键指标",
-        lead="口径为当前目录版本生成时的快照：目标与机会窗口来自粗筛，方案数来自本次目录关联方案。",
-        body=_metrics_body(catalog, proposals, coverage),
-    )
-
-    utility_section = section(
-        "sec-utility",
-        title="收益量化轨方案（可按 U 比较）",
-        lead="双轨之一：G 有输入、单位与协方差时按 U 比较；未知收益不补 0。前 20 条。",
-        body=table(
-            _PROPOSAL_HEADERS,
-            _proposal_rows(utilities, ctx, 20),
-            empty_title="收益量化轨暂无方案",
-            empty_hint="生成/刷新年度目录后，G 可用的目标会在这里按 U 排序出现。",
-        ),
-    )
-
-    feasibility_section = section(
-        "sec-feasibility",
-        title="可行性—紧迫性轨方案（G 不可用，不提供定量收益）",
-        lead="双轨之二：G 缺失或短弧非 Gaussian 时按可行性—紧迫性排序。前 20 条。",
-        body=table(
-            _PROPOSAL_HEADERS,
-            _proposal_rows(feasibility, ctx, 20),
-            empty_title="可行性—紧迫性轨暂无方案",
-            empty_hint="G 不可用的目标会进入本轨；生成目录后在这里按可行性—紧迫性查看。",
-        ),
-    )
-
-    windows_section = section(
-        "sec-windows",
-        title="机会窗口（前 20）",
-        lead="几何满足条件的候选窗口，不代表设备空闲或获准使用。",
-        body=table(
-            _WINDOW_HEADERS,
-            _window_rows(opportunities, 20),
-            empty_title="当前版本无机会窗口",
-            empty_hint="刷新年度目录后会重新计算粗筛与细化窗口。",
-        ),
-    )
-
-    versions_section = section(
-        "sec-versions",
-        title="目录版本",
-        lead="目录是不可变版本；切换版本只改变展示，不修改已发布日程。",
-        body=table(
-            _VERSION_HEADERS,
-            _version_rows(ctx.get("catalogs") or [], catalog, ctx),
-            compact=True,
-            empty_title="尚未生成年度目录",
-            empty_hint="使用页头的“生成/刷新年度目录”创建首个版本。",
-        ),
-    )
-
-    diff_section = section(
-        "sec-diff",
-        title="版本差异",
-        body=_diff_body(previous, diff),
-    )
-
-    coverage_section = section(
-        "sec-coverage",
-        title="覆盖与失败",
-        body=_coverage_body(coverage),
-    )
-
-    workspace_id = _workspace_id(ctx)
-    survey_form = form(
-        "/actions/survey",
-        csrf_field(ctx.get("csrf") or "")
-        + hidden_fields({"workspace": workspace_id})
-        + button("生成/刷新年度目录"),
-    )
-    page = page_head(
-        kicker="CORE FUNCTION 1",
-        title="未来一年观测机会目录",
-        lede="先对完整一年粗筛，再对候选窗口细化。目录是不可变 CatalogVersion；失败不替换已发布目录。",
-        actions=survey_form,
-    )
-    notice_html = notice(
-        "目录性质：",
-        "合成二体几何，"
-        f"粗筛步长 {fmt_text(coverage.get('coarse_step_s'), '3600')} 秒，"
-        f"细化 {fmt_text(coverage.get('refine_step_s'), '60')} 秒；"
-        "不是 JPL 真实星历，也不是设备可测性结论。"
-        "目录只含生成时已知目标，不预测尚未发现天体；"
-        "可见窗口不代表设备空闲或获准使用。",
-    )
-
-    main_col = utility_section + feasibility_section + windows_section
-    side_col = versions_section + diff_section + coverage_section
-    return (
-        page
-        + notice_html
-        + subnav(_SUBNAV)
-        + metrics_section
-        + f'<div class="layout"><div class="main-col">{main_col}</div>'
-        f'<aside class="side-col">{side_col}</aside></div>'
-    )
+    span = _calendar_span(catalog.get("coverage") or {})
+    months = _months(span)
+    month = ctx.get("month")
+    params = {"workspace": workspace, "catalog": catalog.get("id"), "track": ctx.get("track") or "",
+              "month": month if month in {m.strftime("%Y-%m") for m in months} else "",
+              "view": "windows" if ctx.get("view") == "windows" else "proposals", "q": str(ctx.get("q") or "").strip()}
+    return (head + snapshot_note + _year_panel(catalog, span, months, windows, proposals, params)
+            + _results(ctx, proposals, windows, params) + _records(ctx, catalog))

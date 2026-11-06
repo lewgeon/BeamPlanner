@@ -12,3 +12,5 @@
 *.ico binary
 *.zip binary
 *.db binary
+
+tests/** export-ignore

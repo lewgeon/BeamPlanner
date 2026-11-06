@@ -1,416 +1,268 @@
-"""设备日程工作区页（契约：C-PAGE-CONTENT@1 的 schedule 清单）。
-
-页面结构（R5.1：页面标题 → 页内二级导航 → 主要区块 → 次要区块）：
-
-- 页头：``simulation=true`` 标记 + 「用户确认方案不等于取得真实台站许可」说明；
-- 主列：``sec-preview``（仅 ``ctx["preview"]`` 存在时）→ ``sec-version``
-  → ``sec-items``；
-- 右栏：``sec-history`` → ``sec-boundary``。
-
-硬约束：
-
-- 确认按钮的 ``disabled`` 语义保持不变：``preview.status != "ready"`` 或独立
-  校验未通过时禁用，但按钮始终可见（C-FORM-CONTRACT@1、R4.7）；
-- ``note`` 为可选文本输入并带关联 ``<label>``，字段名仍为 ``note``；
-- 时间轴 ``kind`` 只允许 ``reservation`` / ``outage`` / ``task`` /
-  ``proposal``，``locked`` 为叠加态；5 项图例由 :func:`timeline` 固定输出；
-- 页内链接一律经 :func:`page_url` 生成（C-URL-SCHEME@1）；
-- 只消费 ``ctx`` 与 ``app/ui`` 组件，不导入任何业务实现（C-CTX@1、R6.1）。
-"""
+"""已发布日程、按 UTC 日期编排的任务，以及待确认的日程变更。"""
 
 from __future__ import annotations
 
+import calendar
+from datetime import date, datetime, timedelta, timezone
+from itertools import groupby
 from typing import Any, Mapping, Sequence
 
-from ..components import (
-    button,
-    chip,
-    csrf_field,
-    empty_state,
-    field_list,
-    form,
-    hidden_fields,
-    legend_items,
-    page_head,
-    panel,
-    rules,
-    section,
-    subnav,
-    table,
-    td,
-    timeline,
-)
-from ..format import MISSING, esc, fmt_dt, fmt_text
+from ..components import button, csrf_field, empty_state, form, hidden_fields, legend_items, page_head
+from ..format import MISSING, esc, fmt_text, fmt_utc, mapping_value, parse_iso_utc, record_list
 from ..nav import page_url
 
-# 时间轴图例中可独立作为 ``kind`` 的类别；``locked`` 是叠加态而非独立 kind。
-_TIMELINE_KINDS = frozenset({"reservation", "outage", "task", "proposal"})
-
-# 类型列的中文显示复用时间轴图例（唯一来源，避免在页面内复制枚举字典）。
-_KIND_LABELS: dict[str, str] = dict(legend_items())
-
-# 边界规则四条原文（R5.4、C-PAGE-CONTENT@1）：不得改写、不得删减。
-_BOUNDARY_RULES = (
-    "用户拒绝或暂缓不改变正式日程。",
-    "确认时基准版本变化必须重新预览。",
-    "重复确认使用同一幂等键返回已有结果。",
-    "科学评分低不阻止用户选择；真实资源冲突仍需解决。",
-)
-
-# 其余四个锚点；``sec-preview`` 只在预览存在时插入 subnav 首位。
-_BASE_SUBNAV = (
-    ("sec-version", "当前发布版本"),
-    ("sec-items", "日程项"),
-    ("sec-history", "版本历史"),
-    ("sec-boundary", "边界"),
-)
+_KINDS = dict(legend_items())
+_KINDS["proposal"] = "已采纳方案"
 
 
-# ---------------------------------------------------------------- 基础格式化
+def _utc(value: Any) -> datetime | None:
+    try:
+        return parse_iso_utc(value)
+    except (ValueError, AttributeError, TypeError):
+        return None
 
 
-def _workspace_id(ctx: Mapping[str, Any]) -> str:
-    return str((ctx.get("workspace") or {}).get("id") or "")
+def _window_text(item: Mapping[str, Any]) -> str:
+    start = _utc(item.get("start_utc"))
+    end = _utc(item.get("end_utc"))
+    same_day = start and end and start.date() == end.date()
+    end_format = "%H:%M:%S" if same_day else "%Y-%m-%d %H:%M:%S"
+    return f'{fmt_utc(item.get("start_utc"), "%H:%M:%S")} – {fmt_utc(item.get("end_utc"), end_format)}'
 
 
-def _plain(value: Any) -> str:
-    """单元格/列表用的未转义文本；缺值统一回退占位符，避免字面量空值。"""
-    if value is None:
-        return MISSING
-    text = str(value)
-    return text if text else MISSING
-
-
-def _dt_cell(value: Any, *, first: bool = False) -> str:
-    """时间单元格：``fmt_dt`` 已自行转义，直接嵌入避免二次转义。"""
-    classes = ["table__first"] if first else []
-    attr = f' class="{" ".join(classes)}"' if classes else ""
-    return f"<td{attr}>{fmt_dt(value)}</td>"
-
-
-def _yes_no(value: Any) -> str:
-    """布尔字段的展示：``True`` → 「是」、``False`` → 「否」、缺值 → 占位符。"""
-    if value is None:
-        return MISSING
-    return "是" if bool(value) else "否"
-
-
-def _kind_text(value: Any) -> str:
-    """日程项类型：命中图例时显示中文类别，未知值回退原值（不丢失字段）。"""
-    if value is None:
-        return MISSING
-    kind = str(value)
-    if not kind:
-        return MISSING
-    return _KIND_LABELS.get(kind, kind)
-
-
-def _rule_list(fragments: Sequence[str], *, empty: str) -> str:
-    """由已转义片段组成的条目列表；空集合给可读占位，不输出裸「无」。"""
-    rendered = "".join(f"<li>{fragment}</li>" for fragment in fragments)
-    if not rendered:
-        return f'<ul class="rules"><li class="muted">{esc(empty)}</li></ul>'
-    return f'<ul class="rules">{rendered}</ul>'
-
-
-# ---------------------------------------------------------------- 变更预览
-
-
-def _validation_block(preview: Mapping[str, Any]) -> str:
-    """独立校验结论 + 校验器信息 + 违规明细（未通过时）。"""
-    validation = preview.get("validation") or {}
-    ok = bool(validation.get("ok"))
-    classes = (
-        "validation validation--ok ok" if ok else "validation validation--bad bad"
-    )
-    conclusion = "通过" if ok else "未通过"
-
-    meta: list[str] = []
-    if validation.get("validator"):
-        meta.append("校验器 " + fmt_text(validation.get("validator")))
-    if validation.get("checked") is not None:
-        meta.append("检查项 " + fmt_text(validation.get("checked")))
-    meta_html = f'<span class="muted">{" · ".join(meta)}</span>' if meta else ""
-
-    block = (
-        f'<div class="{classes}">'
-        f"<strong>{fmt_text(preview.get('status'))} · 独立校验 {conclusion}</strong>"
-        f"{meta_html}</div>"
+def _agenda_item(item: Mapping[str, Any], workspace: str) -> str:
+    kind = str(item.get("kind") or "")
+    title = fmt_text(item.get("label"))
+    if item.get("proposal_id"):
+        href = page_url(workspace, "proposal", proposal=item["proposal_id"])
+        title = f'<a href="{href}">{title}</a>'
+    locked = item.get("locked")
+    if locked is None:
+        state = MISSING
+    else:
+        state = "已锁定" if locked else "未锁定"
+    style = " op-locked" if locked else ""
+    return (
+        f'<li class="op-agenda-row{style}"><span class="op-time">{_window_text(item)}</span>'
+        f'<div class="op-task"><strong>{title}</strong><small>{esc(_KINDS.get(kind, kind or MISSING))}</small></div>'
+        f'<span class="op-lock-state">{state}</span></li>'
     )
 
-    violations = []
-    for entry in validation.get("violations") or []:
-        if not isinstance(entry, Mapping):
+
+def _agenda(items: Sequence[Mapping[str, Any]], workspace: str) -> str:
+    if not items:
+        return empty_state("当前版本没有日程项", "确认候选观测方案后，可在此查看已安排的时段。")
+    dated = [(_utc(item.get("start_utc")), item) for item in items]
+    dated.sort(key=lambda pair: (pair[0] is None, pair[0]))
+    groups = []
+    for day, entries in groupby(dated, lambda pair: pair[0].date() if pair[0] else None):
+        day_label = (
+            f'<time datetime="{day.isoformat()}" aria-label="{day.isoformat()}"><small>{day:%Y.%m}</small>'
+            f'<strong>{day:%d}</strong></time>'
+            if day else '<span>日期未知</span>'
+        )
+        anchor = f' id="day-{day.isoformat()}" tabindex="-1"' if day else ""
+        groups.append(
+            f'<div class="op-agenda-day"{anchor}>{day_label}<ul>'
+            + "".join(_agenda_item(item, workspace) for _, item in entries) + "</ul></div>"
+        )
+    return "".join(groups)
+
+
+def _month(requested: Any, starts: Sequence[date]) -> date | None:
+    if requested:
+        try:
+            return datetime.strptime(str(requested), "%Y-%m").date()
+        except ValueError:
+            pass
+    return min(starts).replace(day=1) if starts else None
+
+
+def _calendar(ctx: Mapping[str, Any], schedule: Mapping[str, Any], workspace: str) -> str:
+    intervals = []
+    for item in record_list(schedule.get("items")):
+        start = _utc(item.get("start_utc"))
+        if not start:
             continue
-        violations.append(
-            fmt_text(entry.get("message") or entry.get("code") or MISSING)
-        )
-    if violations:
-        block += _rule_list(violations, empty="未记录违规项")
-    return block
-
-
-def _added_fragment(item: Mapping[str, Any]) -> str:
-    """新增项：标签 + 起止时间。"""
-    window = f"{fmt_dt(item.get('start_utc'))}–{fmt_dt(item.get('end_utc'))}"
-    return f"{fmt_text(item.get('label'))} · {window}"
-
-
-def _removed_fragment(entry: Mapping[str, Any]) -> str:
-    """移除项：被移除任务的标签 + 移除原因。"""
-    inner = entry.get("item")
-    label = inner.get("label") if isinstance(inner, Mapping) else None
-    return f"{fmt_text(label)}：{fmt_text(entry.get('reason'))}"
-
-
-def _unschedulable_fragment(entry: Mapping[str, Any]) -> str:
-    """无法安排项：业务给出的原因原文。"""
-    return fmt_text(entry.get("reason"))
-
-
-def _preview_section(ctx: Mapping[str, Any], preview: Mapping[str, Any]) -> str:
-    """变更预览：状态、独立校验、三组差异、确认与拒绝表单。
-
-    仅在 ``preview`` 存在时调用；确认按钮的可用性判定与基线一致。
-    """
-    diff = preview.get("diff") or {}
-    workspace_id = _workspace_id(ctx)
-    preview_id = preview.get("id")
-    status = str(preview.get("status") or "")
-    validation = preview.get("validation") or {}
-    can_confirm = bool(validation.get("ok")) and status == "ready"
-
-    added = [
-        _added_fragment(item)
-        for item in diff.get("added") or []
-        if isinstance(item, Mapping)
-    ]
-    removed = [
-        _removed_fragment(item)
-        for item in diff.get("removed") or []
-        if isinstance(item, Mapping)
-    ]
-    unschedulable = [
-        _unschedulable_fragment(item)
-        for item in diff.get("unschedulable") or []
-        if isinstance(item, Mapping)
-    ]
-
-    fields = field_list(
-        (
-            ("预览 ID", fmt_text(preview_id)),
-            ("过期时间", fmt_dt(preview.get("expires_at"))),
-            ("基准版本", fmt_text(preview.get("base_version_id"))),
-        )
-    )
-    groups = "".join(
-        (
-            panel(
-                f"新增（{len(added)}）",
-                _rule_list(added, empty="本次无新增"),
-                level=3,
-            ),
-            panel(
-                f"移除（{len(removed)}，需用户明确确认）",
-                _rule_list(removed, empty="本次无移除"),
-                level=3,
-            ),
-            panel(
-                f"无法安排（{len(unschedulable)}）",
-                _rule_list(unschedulable, empty="本次无无法安排项"),
-                level=3,
-            ),
-        )
-    )
-
-    # 可选备注输入：字段名为 note，带关联 <label>（R4.7、C-A11Y@1）。
-    note_field = (
-        '<div class="field">'
-        '<label class="field__label" for="confirm-note">确认备注（可选）</label>'
-        '<div class="field__control">'
-        '<input class="input note" id="confirm-note" name="note" type="text" '
-        'placeholder="确认备注（可选）" autocomplete="off">'
-        "</div></div>"
-    )
-    confirm_form = form(
-        "/actions/confirm",
-        csrf_field(ctx.get("csrf") or "")
-        + hidden_fields(
-            {
-                "workspace": workspace_id,
-                "preview_id": preview_id,
-                "idempotency_key": "confirm-" + str(preview_id or ""),
-            }
-        )
-        + note_field
-        + button("确认并发布新版本", disabled=not can_confirm),
-    )
-    reject_form = form(
-        "/actions/reject",
-        csrf_field(ctx.get("csrf") or "")
-        + hidden_fields({"workspace": workspace_id, "preview_id": preview_id})
-        + button("拒绝/暂缓", variant="danger"),
-    )
-
-    body = (
-        _validation_block(preview)
-        + fields
-        + groups
-        + f'<div class="actions">{confirm_form}{reject_form}</div>'
-    )
-    return section("sec-preview", title="变更预览", body=body)
-
-
-# ---------------------------------------------------------------- 日程数据
-
-
-def _timeline_items(items: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """把日程项复制为时间轴输入，并把非法 ``kind`` 归一为 ``task``。
-
-    只在展示层做兜底，保证时间轴横条类名始终落在 5 项图例集合内；
-    日程项表仍显示原始类型字段。
-    """
-    prepared: list[dict[str, Any]] = []
-    for item in items:
-        if not isinstance(item, Mapping):
+        end = _utc(item.get("end_utc"))
+        last = (end - timedelta(microseconds=1)).date() if end and end > start else start.date()
+        intervals.append((start.date(), last))
+    month = _month(ctx.get("agenda_month"), [start for start, _ in intervals])
+    if not month:
+        return ""
+    year, number = month.year, month.month
+    _, length = calendar.monthrange(year, number)
+    navigation = []
+    for previous, label, arrow in ((True, "上个月", "‹"), (False, "下个月", "›")):
+        try:
+            adjacent = month + timedelta(days=-1 if previous else length)
+        except OverflowError:
+            navigation.append('<span class="op-month-disabled" aria-hidden="true">' + arrow + '</span>')
             continue
-        kind = str(item.get("kind") or "")
-        if kind not in _TIMELINE_KINDS:
-            kind = "task"
-        prepared.append({**dict(item), "kind": kind})
-    return prepared
-
-
-def _item_rows(items: Sequence[Mapping[str, Any]]) -> str:
-    """日程项行：类型 / 标签 / 开始 / 结束 / 锁定 五列。"""
-    rows = []
-    for item in items:
-        if not isinstance(item, Mapping):
-            continue
-        rows.append(
-            f"<tr>{td(_kind_text(item.get('kind')), first=True)}"
-            f"{td(_plain(item.get('label')))}"
-            f"{_dt_cell(item.get('start_utc'))}"
-            f"{_dt_cell(item.get('end_utc'))}"
-            f"{td(_yes_no(item.get('locked')))}</tr>"
+        href = page_url(
+            workspace, "schedule", version=schedule.get("id"), preview=mapping_value(ctx.get("preview")).get("id"),
+            agenda_month=f"{adjacent.year:04d}-{adjacent.month:02d}",
         )
-    return "".join(rows)
-
-
-def _history_rows(
-    schedules: Sequence[Mapping[str, Any]],
-    workspace_id: str,
-) -> str:
-    """版本历史行：版本（链接）/ 时间 / 状态 / 操作者。"""
-    rows = []
-    for item in schedules:
-        if not isinstance(item, Mapping):
-            continue
-        version_id = item.get("id")
-        if version_id:
-            href = page_url(workspace_id, "schedule", version=version_id)
-            first = (
-                f'<td class="table__first"><a href="{href}">'
-                f"{esc(version_id)}</a></td>"
+        navigation.append(f'<a class="op-month-step" href="{href}#sec-calendar" aria-label="{label}">{arrow}</a>')
+    cells = [f'<span class="op-weekday">{day}</span>' for day in "一二三四五六日"]
+    cells.extend('<span></span>' for _ in range(month.weekday()))
+    has_tasks = False
+    for index in range(1, length + 1):
+        day = date(year, number, index)
+        matching = [start for start, last in intervals if start <= day <= last]
+        if matching:
+            has_tasks = True
+            anchor = max(matching).isoformat()
+            cells.append(
+                f'<a class="op-booked" href="#day-{anchor}" '
+                f'aria-label="{day.isoformat()}，{len(matching)} 项日程">{index}</a>'
             )
         else:
-            first = td(MISSING, first=True)
-        rows.append(
-            f"<tr>{first}"
-            f"{_dt_cell(item.get('created_at'))}"
-            f"{td(_plain(item.get('status')))}"
-            f"{td(_plain(item.get('actor')))}</tr>"
+            cells.append(f'<span class="op-free">{index}</span>')
+    legend = '<i aria-hidden="true"></i>有日程的日期' if has_tasks else "本月没有已安排的任务"
+    return (
+        '<section class="op-calendar" id="sec-calendar" aria-label="按月定位日程">'
+        f'<div class="op-month-head"><h2>{year} 年 {number} 月</h2><nav aria-label="选择月份">{"".join(navigation)}</nav></div>'
+        f'<div class="op-month-days">{"".join(cells)}</div>'
+        f'<p class="op-calendar-key">{legend}</p></section>'
+    )
+
+
+def _history(versions: Sequence[Mapping[str, Any]], chosen_id: str, workspace: str) -> str:
+    entries = []
+    for version in versions:
+        key = version.get("id")
+        if not key:
+            continue
+        current = ' aria-current="true"' if key == chosen_id else ""
+        href = page_url(workspace, "schedule", version=key)
+        entries.append(
+            f'<li><a href="{href}"{current}><span>{fmt_utc(version.get("created_at"))} UTC</span>'
+            f'<strong>{esc(key)}</strong><small>{fmt_text(version.get("actor"))}</small></a></li>'
         )
-    return "".join(rows)
+    return (
+        '<aside class="op-history" id="sec-history"><h2>版本记录</h2>'
+        + ('<ol>' + "".join(entries) + '</ol>' if entries else '<p class="op-note">尚无已发布版本。</p>')
+        + '</aside>'
+    )
 
 
-# ---------------------------------------------------------------- 页面入口
+def _diff(preview: Mapping[str, Any]) -> str:
+    diff = mapping_value(preview.get("diff"))
+    rows = []
+    for item in record_list(diff.get("added")):
+        rows.append(
+            f'<li><b>新增</b><div>{fmt_text(item.get("label"))}<small>'
+            f'{fmt_utc(item.get("start_utc"), "%Y-%m-%d")} · {_window_text(item)} UTC</small></div></li>'
+        )
+    for entry in record_list(diff.get("removed")):
+        item = mapping_value(entry.get("item"))
+        rows.append(f'<li><b>移除</b><div>{fmt_text(item.get("label"))}<small>{fmt_text(entry.get("reason"))}</small></div></li>')
+    blocked = set()
+    for entry in record_list(diff.get("unschedulable")):
+        reason = fmt_text(entry.get("reason"))
+        rows.append(f'<li><b>无法安排</b><div>{reason}</div></li>')
+        blocked.add(reason)
+    for entry in record_list(mapping_value(preview.get("validation")).get("violations")):
+        reason = fmt_text(entry.get("message") or entry.get("code"))
+        if reason not in blocked:
+            rows.append(f'<li><b>校验提示</b><div>{reason}</div></li>')
+    if not rows:
+        return '<p class="op-note">此次预览没有任务变更。</p>'
+    return '<ul class="op-diff">' + "".join(rows) + '</ul>'
+
+
+def _preview(preview: Mapping[str, Any], ctx: Mapping[str, Any], latest: Mapping[str, Any]) -> str:
+    workspace = (ctx.get("workspace") or {}).get("id") or ""
+    csrf = ctx.get("csrf") or ""
+    key = preview.get("id")
+    fields = csrf_field(csrf) + hidden_fields({"workspace": workspace, "preview_id": key})
+    validation = mapping_value(preview.get("validation"))
+    diff = preview.get("diff")
+    readable_diff = isinstance(diff, Mapping) and all(
+        isinstance(items, list) and all(isinstance(item, Mapping) for item in items)
+        for items in (diff.get("added", []), diff.get("removed", []), diff.get("unschedulable", []))
+    )
+    status = preview.get("status")
+    expires = _utc(preview.get("expires_at"))
+    expired = expires and expires < datetime.now(timezone.utc)
+    stale = latest and preview.get("base_version_id") != latest.get("id")
+    proposal_status = ctx.get("preview_proposal_status")
+    outdated = proposal_status in {"superseded", "profile_changed"}
+    can_confirm = status == "ready" and validation.get("ok") is True and readable_diff and not (expired or stale or outdated)
+    if status == "confirmed":
+        reason = "该预览已发布。"
+    elif status == "rejected":
+        reason = "该预览已暂缓。"
+    elif proposal_status == "superseded":
+        reason = "轨道更新已替代本次预览的观测方案。请回到新目标中心选择最新方案。"
+    elif proposal_status == "profile_changed":
+        reason = "设备参数已更新，本次预览使用的是历史配置。请使用当前参数重新规划。"
+    elif stale or expired:
+        reason = "基准日程已变化，请重新生成预览。" if stale else "预览已过期，请重新生成预览。"
+    elif not readable_diff:
+        reason = "变更明细无法读取，请重新生成预览。"
+    elif not can_confirm:
+        reason = "独立校验未通过，请检查资源冲突或运行约束。"
+    else:
+        reason = "独立校验已通过，确认后发布为新的日程版本。"
+    confirm = form(
+        "/actions/confirm", fields + hidden_fields({"idempotency_key": "confirm-" + str(key or "")})
+        + '<label for="confirm-note">发布备注 <small>（选填）</small></label>'
+        + '<input id="confirm-note" name="note" class="input" type="text" autocomplete="off">'
+        + button("确认并发布新版本", disabled=not can_confirm), cls="op-confirm",
+    )
+    reject = form(
+        "/actions/reject", fields + button("暂缓此次变更", variant="secondary", disabled=status not in {"ready", "blocked"}),
+    )
+    proposal_link = ""
+    if proposal_status == "profile_changed":
+        proposal_link = f'<a class="op-text-link" href="{page_url(workspace, "catalog")}">前往年度目录</a>'
+    elif proposal_status == "superseded":
+        proposal_link = f'<a class="op-text-link" href="{page_url(workspace, "events")}">查看最新事件</a>'
+    elif preview.get("proposal_id"):
+        href = page_url(workspace, "proposal", proposal=preview["proposal_id"])
+        proposal_link = f'<a class="op-text-link" href="{href}">返回方案</a>'
+    return (
+        '<section class="op-preview" id="sec-preview"><div class="op-section-head">'
+        f'<h2>日程变更预览</h2>{proposal_link}</div><p class="op-outcome">{reason}</p>'
+        + _diff(preview) + f'<div class="op-review-actions">{confirm}{reject}</div>'
+        + f'<details class="op-details"><summary>预览记录</summary><dl class="op-record">'
+        + f'<div><dt>预览标识</dt><dd>{fmt_text(key)}</dd></div>'
+        + f'<div><dt>基准版本</dt><dd>{fmt_text(preview.get("base_version_id"))}</dd></div>'
+        + f'<div><dt>到期时间（UTC）</dt><dd>{fmt_utc(preview.get("expires_at"), "%Y-%m-%d %H:%M:%S")}</dd></div>'
+        + f'<div><dt>校验器</dt><dd>{fmt_text(validation.get("validator"))}</dd></div>'
+        + '</dl></details></section>'
+    )
 
 
 def render(ctx: Mapping[str, Any]) -> str:
-    schedule = ctx.get("schedule")
-    preview = ctx.get("preview")
-    items = (schedule.get("items") if isinstance(schedule, Mapping) else None) or []
-    workspace_id = _workspace_id(ctx)
-
-    page = page_head(
-        kicker="USER CONFIRMATION",
-        title="设备日程工作区",
-        lede="用户确认方案不等于取得真实台站许可；当前全部为合成日程，不提供真实排班导入入口。",
-        chips=chip("simulation=true", "warn"),
-    )
-
-    subnav_items: list[tuple[str, str]] = []
-    preview_section = ""
-    if isinstance(preview, Mapping) and preview:
-        subnav_items.append(("sec-preview", "变更预览"))
-        preview_section = _preview_section(ctx, preview)
-    subnav_items.extend(_BASE_SUBNAV)
-
-    if isinstance(schedule, Mapping) and schedule:
-        version_body = (
-            f'<p class="mono">{fmt_text(schedule.get("id"))}</p>'
-            + timeline(_timeline_items(items))
-            + '<p class="muted">预约/停机为锁定块；绿色为可调整任务或候选方案。'
-            "移除既有任务必须经用户确认。</p>"
+    workspace = str((ctx.get("workspace") or {}).get("id") or "")
+    schedule = mapping_value(ctx.get("schedule"))
+    versions = record_list(ctx.get("schedules"))
+    latest = next((item for item in versions if item.get("status") == "published"), {})
+    chosen_id = schedule.get("id") or ""
+    historical = bool(latest and chosen_id and chosen_id != latest.get("id"))
+    items = record_list(schedule.get("items"))
+    head = page_head(kicker="", title="设备日程", lede="按观测开始时间查看任务、锁定预约和维护时段。")
+    if schedule:
+        title = "历史日程" if historical else "已发布日程"
+        current_link = (
+            f'<a class="op-text-link" href="{page_url(workspace, "schedule")}">返回当前版本</a>'
+            if historical else ""
+        )
+        agenda = (
+            '<section class="op-runbook" id="sec-items">'
+            f'<div class="op-section-head"><h2>{title} <small>{len(items)} 项</small></h2>{current_link}</div>'
+            f'<div class="op-version-line"><span>{esc(chosen_id)}</span><span>UTC</span></div>'
+            + _agenda(items, workspace) + '</section>'
         )
     else:
-        version_body = empty_state(
-            "尚无日程版本",
-            "确认任一方案的变更预览后会创建首个日程版本，并在时间轴上显示日程项。",
-        )
-    version_section = section("sec-version", title="当前发布版本", body=version_body)
-
-    items_section = section(
-        "sec-items",
-        title="日程项",
-        body=table(
-            (
-                ("类型", "left"),
-                ("标签", "left"),
-                ("开始", "left"),
-                ("结束", "left"),
-                ("锁定", "left"),
-            ),
-            _item_rows(items),
-            caption="当前发布版本的日程项",
-            empty_title="当前版本没有日程项",
-            empty_hint="确认候选方案后会生成日程项并显示在时间轴上。",
-        ),
-    )
-
-    history_section = section(
-        "sec-history",
-        title="版本历史",
-        body=table(
-            (
-                ("版本", "left"),
-                ("时间", "left"),
-                ("状态", "left"),
-                ("操作者", "left"),
-            ),
-            _history_rows(ctx.get("schedules") or [], workspace_id),
-            caption="设备日程版本历史",
-            compact=True,
-            empty_title="无日程版本",
-            empty_hint="首次确认变更预览后会创建版本记录。",
-        ),
-    )
-
-    boundary_section = section(
-        "sec-boundary",
-        title="边界",
-        body=rules(_BOUNDARY_RULES),
-    )
-
-    main_col = preview_section + version_section + items_section
-    side_col = history_section + boundary_section
+        agenda = empty_state("尚无已发布日程", "需要先为当前工作区建立基准日程。")
+    preview = mapping_value(ctx.get("preview"))
     return (
-        page
-        + subnav(tuple(subnav_items))
-        + f'<div class="layout"><div class="main-col">{main_col}</div>'
-        f'<aside class="side-col">{side_col}</aside></div>'
+        head + '<div class="ops op-schedule">'
+        + (_preview(preview, ctx, latest) if preview else "")
+        + '<div class="op-runbook-grid">' + agenda + _calendar(ctx, schedule, workspace) + _history(versions, chosen_id, workspace)
+        + '</div></div>'
     )
-
-
-__all__ = ["render"]
