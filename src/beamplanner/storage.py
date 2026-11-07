@@ -286,6 +286,43 @@ def list_audit(connection: sqlite3.Connection, workspace_id: str, limit: int = 4
     return [dict(row) for row in rows]
 
 
+def list_users(connection: sqlite3.Connection) -> list[dict[str, Any]]:
+    rows = connection.execute(
+        "SELECT id, username, display_name, role, status, created_at, last_login_at "
+        "FROM users ORDER BY username"
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def list_all_workspaces(connection: sqlite3.Connection) -> list[dict[str, Any]]:
+    rows = connection.execute(
+        "SELECT w.*, "
+        "(SELECT COUNT(*) FROM workspace_members m WHERE m.workspace_id = w.id) AS member_count, "
+        "(SELECT GROUP_CONCAT(u.username, ', ') FROM workspace_members m "
+        " JOIN users u ON u.id = m.user_id WHERE m.workspace_id = w.id AND m.role = 'owner') AS owners "
+        "FROM workspaces w ORDER BY w.created_at DESC, w.id"
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def add_workspace_member(
+    connection: sqlite3.Connection, workspace_id: str, user_id: str, role: str = "member"
+) -> None:
+    connection.execute(
+        "INSERT INTO workspace_members(workspace_id, user_id, role) VALUES(?, ?, ?) "
+        "ON CONFLICT(workspace_id, user_id) DO UPDATE SET role = excluded.role",
+        (workspace_id, user_id, role),
+    )
+
+
+def list_platform_audit(connection: sqlite3.Connection, limit: int = 50) -> list[dict[str, Any]]:
+    rows = connection.execute(
+        "SELECT * FROM audit_log WHERE workspace_id IS NULL ORDER BY id DESC LIMIT ?",
+        (limit,),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
 def create_workspace(
     connection: sqlite3.Connection,
     workspace_id: str,

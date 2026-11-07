@@ -7,7 +7,7 @@ import re
 import secrets
 import sqlite3
 from datetime import timedelta
-from typing import Any
+from typing import Any, Mapping
 
 from .utils import iso, sha256_text, utcnow, utcnow_iso
 
@@ -81,6 +81,10 @@ def verify_password(password: str, encoded: str) -> bool:
     except (ValueError, TypeError):
         return False
     return hmac.compare_digest(actual, expected)
+
+
+def is_platform_admin(user: Mapping[str, Any] | None) -> bool:
+    return bool(user and user.get("role") == "admin")
 
 
 def _public_user(row: sqlite3.Row | None) -> dict[str, Any] | None:

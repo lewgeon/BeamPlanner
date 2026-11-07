@@ -54,19 +54,27 @@ from beamplanner.storage import (
 )
 from beamplanner.utils import parse_iso
 
+from .admin import (
+    add_member_as_admin,
+    create_user_as_admin,
+    create_workspace_as_admin,
+    overview,
+    set_user_status_as_admin,
+)
 from .onboarding import create_profile, create_station
 from .render import render_page
 from .equipment_edit import save_equipment_edit
 from .ui.pages.catalog import render_results
 from .ui.tokens import DEFAULT_THEME, resolve_theme
 from .ui.pages.events import render_inbox, render_inspector
+from .ui.pages.admin import render_admin_page
 from .ui.pages.login import render_login
 from .ui.pages.onboarding import render_document as render_onboarding
 from .ui.pages.schedule import render_calendar, render_schedule_view
 
 STATIC = Path(__file__).resolve().parent / "static"
 STATIC_TYPES = {
-    **{f"/static/{name}.css": "text/css; charset=utf-8" for name in ("theme", "style", "catalog", "operations", "equipment", "login", "onboarding")},
+    **{f"/static/{name}.css": "text/css; charset=utf-8" for name in ("theme", "style", "catalog", "operations", "equipment", "login", "onboarding", "admin")},
     **{f"/static/{name}.js": "application/javascript; charset=utf-8"
        for name in ("app", "layout", "local-nav", "catalog", "operations")},
     "/static/desktop.webmanifest": "application/manifest+json",
@@ -147,7 +155,11 @@ class BeamHandler(BaseHTTPRequestHandler):
             return
         self.send_response(303)
         self._set_session_cookie(token)
-        self.send_header("Location", "/" if has_workspace else "/onboarding")
+        if user.get("role") == "admin":
+            location = "/admin"
+        else:
+            location = "/" if has_workspace else "/onboarding"
+        self.send_header("Location", location)
         self.send_header("Content-Length", "0")
         self.end_headers()
 
@@ -197,6 +209,65 @@ class BeamHandler(BaseHTTPRequestHandler):
             return
         self._redirect("/?" + urllib.parse.urlencode({"workspace": workspace_id, "tab": "equipment"}))
 
+    def _handle_admin(self, action: str, user: dict[str, Any], form: dict[str, str]) -> None:
+        try:
+            with session(self.settings.db_path) as connection:
+                if action == "admin_create_user":
+                    created = create_user_as_admin(
+                        connection,
+                        user["id"],
+                        form.get("username", ""),
+                        form.get("password", ""),
+                        display_name=(form.get("display_name") or "").strip() or None,
+                        role=form.get("role", "member"),
+                    )
+                    message = f'用户 {created["username"]} 已创建。'
+                elif action == "admin_user_status":
+                    updated = set_user_status_as_admin(
+                        connection,
+                        user["id"],
+                        form.get("user_id", ""),
+                        form.get("status", ""),
+                    )
+                    message = f'用户 {updated["username"]} 状态已更新。'
+                elif action == "admin_create_workspace":
+                    workspace = create_workspace_as_admin(
+                        connection,
+                        user["id"],
+                        form.get("name", ""),
+                        form.get("owner", ""),
+                    )
+                    message = f'工作区 {workspace["name"]} 已创建。'
+                elif action == "admin_add_member":
+                    add_member_as_admin(
+                        connection,
+                        user["id"],
+                        form.get("workspace", ""),
+                        form.get("username", ""),
+                        form.get("role", "member"),
+                    )
+                    message = "已分配工作区成员。"
+                else:
+                    raise ValueError("未知管理操作")
+        except PermissionError:
+            self._send_html("<h1>403</h1><p>需要平台管理员权限</p>", status=403)
+            return
+        except (ValueError, KeyError) as exc:
+            self._redirect(
+                "/admin?" + urllib.parse.urlencode({"msg": str(exc), "msg_level": "error"})
+            )
+            return
+        except Exception as exc:
+            traceback.print_exc()
+            self._redirect(
+                "/admin?"
+                + urllib.parse.urlencode(
+                    {"msg": f"操作失败：{type(exc).__name__}", "msg_level": "error"}
+                )
+            )
+            return
+        self._redirect("/admin?" + urllib.parse.urlencode({"msg": message, "msg_level": "info"}))
+
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         query = urllib.parse.parse_qs(parsed.query)
@@ -230,6 +301,28 @@ class BeamHandler(BaseHTTPRequestHandler):
                 return
             self._send_html(render_onboarding(CSRF_TOKEN, username=user["username"]))
             return
+        if parsed.path == "/admin":
+            with session(self.settings.db_path) as connection:
+                user = self._current_user(connection)
+                if user is None:
+                    self._redirect("/login")
+                    return
+                if user.get("role") != "admin":
+                    self._send_html("<h1>403</h1><p>需要平台管理员权限</p>", status=403)
+                    return
+                data = overview(connection, user["id"])
+            self._send_html(
+                render_admin_page(
+                    {
+                        **data,
+                        "user": user,
+                        "csrf": CSRF_TOKEN,
+                        "msg": (query.get("msg") or [""])[0],
+                        "msg_level": (query.get("msg_level") or ["info"])[0],
+                    }
+                )
+            )
+            return
         if parsed.path in STATIC_TYPES:
             name = parsed.path.rsplit("/", 1)[-1]
             self._send_bytes((STATIC / name).read_bytes(), STATIC_TYPES[parsed.path])
@@ -261,7 +354,10 @@ class BeamHandler(BaseHTTPRequestHandler):
             self._redirect("/login")
             return
         if not has_workspace:
-            self._redirect("/onboarding")
+            if user.get("role") == "admin":
+                self._redirect("/admin")
+            else:
+                self._redirect("/onboarding")
             return
         try:
             self._send_html(render_page(self._context(query, user=user)))
@@ -303,7 +399,14 @@ class BeamHandler(BaseHTTPRequestHandler):
         if action == "equipment_create":
             self._handle_equipment_create(user, form)
             return
-        workspace_id = (form.get("workspace") or self.settings.default_workspace).strip()
+        if action.startswith("admin_"):
+            self._handle_admin(action, user, form)
+            return
+        workspace_id = (form.get("workspace") or "").strip()
+        if not workspace_id:
+            with session(self.settings.db_path) as connection:
+                memberships = list_workspaces(connection, user["id"])
+            workspace_id = memberships[0]["id"] if memberships else ""
         try:
             with session(self.settings.db_path) as connection:
                 if not is_member(connection, workspace_id, user["id"]):
@@ -468,12 +571,13 @@ class BeamHandler(BaseHTTPRequestHandler):
         return "schedule"
 
     def _context(self, query: dict[str, list[str]], user: dict[str, Any] | None = None) -> dict[str, Any]:
-        workspace_id = (query.get("workspace", [self.settings.default_workspace])[0] or "").strip()
+        requested_workspace = (query.get("workspace", [""])[0] or "").strip()
         with session(self.settings.db_path) as connection:
             user = user or self._current_user(connection)
             if user is None:
                 raise PermissionError("请先登录")
             workspaces = list_workspaces(connection, user["id"])
+            workspace_id = requested_workspace or (workspaces[0]["id"] if workspaces else "")
             if not any(item["id"] == workspace_id for item in workspaces):
                 raise PermissionError("当前用户不属于该工作区")
             workspace = next(item for item in workspaces if item["id"] == workspace_id)
