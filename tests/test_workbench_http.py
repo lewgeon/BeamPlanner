@@ -21,6 +21,7 @@ class WorkbenchHTTPTests(unittest.TestCase):
             def log_message(self, *args):
                 pass
         Handler.settings = self.temp.settings
+        Handler._user = self.temp.user
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         worker = threading.Thread(target=self.server.serve_forever, daemon=True)
         worker.start()

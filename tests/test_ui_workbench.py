@@ -148,6 +148,7 @@ class UIWorkbenchTests(unittest.TestCase):
         self.temp = TempV2(target_count=8)
         self.handler = object.__new__(BeamHandler)
         self.handler.settings = self.temp.settings
+        self.handler._user = self.temp.user
         self.workspace_id = self.temp.settings.default_workspace
         with session(self.temp.settings.db_path) as connection:
             catalog = latest_catalog(connection, self.workspace_id)

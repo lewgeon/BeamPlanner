@@ -25,6 +25,7 @@ class CatalogFragmentTests(unittest.TestCase):
 
         class Handler(BeamHandler):
             settings = temp.settings
+            _user = temp.user
 
             def log_message(self, *args):
                 pass

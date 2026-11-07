@@ -10,12 +10,15 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "src"))
 
+from beamplanner.auth import create_user  # noqa: E402
 from beamplanner.config import Settings, load_settings  # noqa: E402
 from beamplanner.demo import seed_workspace  # noqa: E402
 from beamplanner.storage import init_db, session  # noqa: E402
 
 
 class TempV2:
+    password = "demo123456"
+
     def __init__(self, target_count: int = 8) -> None:
         self.directory = Path(tempfile.mkdtemp(prefix="beamplanner-test-"))
         base = load_settings()
@@ -30,6 +33,13 @@ class TempV2:
         init_db(self.settings.db_path)
         with session(self.settings.db_path) as connection:
             seed_workspace(connection, self.settings, target_count=target_count)
+            self.user = create_user(
+                connection,
+                self.settings.demo_user,
+                self.password,
+                display_name=self.settings.demo_user,
+                user_id=self.settings.demo_user,
+            )
 
     def cleanup(self) -> None:
         shutil.rmtree(self.directory, ignore_errors=True)

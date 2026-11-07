@@ -25,6 +25,8 @@ button,select,summary { cursor: pointer; }
 .nav-item__badge { padding: 1px 5px; border-radius: 4px; color: #8c361c; background: #f7e1d2; font: 600 12px/1.45 var(--sans); }
 .shell-tools,.workspace-switch { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .shell-tools { margin-left: auto; }
+.topbar__user { color: var(--muted); font-size: 13px; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.topbar__logout { display: flex; align-items: center; }
 .layout-toggle { display: inline-flex; align-items: center; gap: 7px; min-height: 38px; padding: 6px 10px; background: transparent; border: 0; border-radius: 5px; color: #425462; font-size: 14px; white-space: nowrap; }
 .layout-toggle svg { width: 17px; height: 17px; }
 .layout-toggle[aria-pressed="true"] { background: #dce4e9; }

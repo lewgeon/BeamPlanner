@@ -66,6 +66,16 @@ def render_topbar(ctx: Mapping[str, Any]) -> str:
     workspace = ctx.get("workspace") or {}
     workspaces = ctx.get("workspaces") or []
     tab = ctx.get("tab") or DEFAULT_TAB
+    user = ctx.get("user") or {}
+    user_block = ""
+    if user:
+        label = user.get("display_name") or user.get("username") or ""
+        user_block = (
+            f'<span class="topbar__user" title="当前账号">{esc(label)}</span>'
+            '<form class="topbar__logout" method="post" action="/actions/logout">'
+            f'<input type="hidden" name="csrf" value="{esc(ctx.get("csrf"))}">'
+            '<button class="btn btn--sm" type="submit">退出</button></form>'
+        )
     switcher = ""
     if len(workspaces) > 1:
         options = "".join(
@@ -81,7 +91,7 @@ def render_topbar(ctx: Mapping[str, Any]) -> str:
         '<header class="topbar"><div class="brand">'
         '<img src="/static/mark.svg" alt="" width="24" height="24">'
         f'<span>{BRAND_NAME}</span></div>{_primary_nav(ctx)}'
-        f'<div class="shell-tools">{switcher}'
+        f'<div class="shell-tools">{user_block}{switcher}'
         '<button type="button" class="layout-toggle" id="layout-toggle" aria-controls="primary-nav" '
         f'aria-pressed="false" aria-label="切换为侧栏导航" title="切换为侧栏导航" hidden>{icon("toggle")}'
         '<span>导航布局</span></button></div></header>'

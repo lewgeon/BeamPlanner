@@ -28,6 +28,7 @@ class OperationsFragmentTests(unittest.TestCase):
                 pass
 
         Handler.settings = cls.temp.settings
+        Handler._user = cls.temp.user
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
         cls.addClassCleanup(cls.server.server_close)
