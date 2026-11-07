@@ -50,7 +50,8 @@ class EquipmentFileTests(unittest.TestCase):
 
     def test_missing_profile_shows_config_route_without_fake_limits(self):
         page = render({"profile": None})
-        self.assertIn("BEAM_EQUIPMENT_CONFIG", page)
+        self.assertIn("actions/equipment/create", page)
+        self.assertIn("创建设备配置", page)
         self.assertNotIn("eq-plot__limit", page)
 
 

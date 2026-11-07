@@ -9,6 +9,7 @@ from ...equipment_fields import FIELDS, EquipmentField, can_edit_equipment
 from ..components import button, csrf_field, empty_state, field_list, hidden_fields, page_head, subnav
 from ..format import MISSING, esc, fmt_text, label_of
 from ..nav import page_url
+from .onboarding import render_form
 
 
 def _quantity(value: Any, unit: str, *, divisor: float = 1) -> str:
@@ -227,9 +228,20 @@ def render(ctx: Mapping[str, Any]) -> str:
     header = page_head(kicker="", title="设备能力", actions=action,
                        lede="用于观测窗口筛选和任务排班的设备配置。")
     if not profile:
+        create_form = render_form(
+            "/actions/equipment/create",
+            str(ctx.get("csrf") or ""),
+            workspace_id=workspace_id,
+            draft=ctx.get("equipment_draft") or {},
+            error=str(ctx.get("equipment_error") or ""),
+            submit_label="保存设备配置",
+            title="创建设备配置",
+            embedded=True,
+        )
         return header + empty_state(
-            "工作区尚未载入设备配置",
-            "请管理员通过 BEAM_EQUIPMENT_CONFIG 指定设备 TOML 文件，并在初始化演示工作区时载入。"
+            "工作区尚未创建设备配置",
+            "填写本站观测能力后即可生成年度目录。",
+            action=create_form,
         )
     anchors = (("sec-radar", "雷达参数"), ("sec-constraints", "观测约束"), ("sec-source", "策略与来源"))
     return (

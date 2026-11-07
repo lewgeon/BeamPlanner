@@ -54,17 +54,19 @@ from beamplanner.storage import (
 )
 from beamplanner.utils import parse_iso
 
+from .onboarding import create_profile, create_station
 from .render import render_page
 from .equipment_edit import save_equipment_edit
 from .ui.pages.catalog import render_results
 from .ui.tokens import DEFAULT_THEME, resolve_theme
 from .ui.pages.events import render_inbox, render_inspector
 from .ui.pages.login import render_login
+from .ui.pages.onboarding import render_document as render_onboarding
 from .ui.pages.schedule import render_calendar, render_schedule_view
 
 STATIC = Path(__file__).resolve().parent / "static"
 STATIC_TYPES = {
-    **{f"/static/{name}.css": "text/css; charset=utf-8" for name in ("theme", "style", "catalog", "operations", "equipment", "login")},
+    **{f"/static/{name}.css": "text/css; charset=utf-8" for name in ("theme", "style", "catalog", "operations", "equipment", "login", "onboarding")},
     **{f"/static/{name}.js": "application/javascript; charset=utf-8"
        for name in ("app", "layout", "local-nav", "catalog", "operations")},
     "/static/desktop.webmanifest": "application/manifest+json",
@@ -136,6 +138,7 @@ class BeamHandler(BaseHTTPRequestHandler):
         with session(self.settings.db_path) as connection:
             user = authenticate(connection, username, password)
             token = create_session(connection, user["id"])[0] if user else ""
+            has_workspace = bool(list_workspaces(connection, user["id"])) if user else False
         if not user:
             self._send_html(
                 render_login(CSRF_TOKEN, username=username, error="用户名或密码不正确。"),
@@ -144,7 +147,7 @@ class BeamHandler(BaseHTTPRequestHandler):
             return
         self.send_response(303)
         self._set_session_cookie(token)
-        self.send_header("Location", "/")
+        self.send_header("Location", "/" if has_workspace else "/onboarding")
         self.send_header("Content-Length", "0")
         self.end_headers()
 
@@ -158,6 +161,41 @@ class BeamHandler(BaseHTTPRequestHandler):
         self.send_header("Location", "/login")
         self.send_header("Content-Length", "0")
         self.end_headers()
+
+    def _handle_onboarding(self, user: dict[str, Any], form: dict[str, str]) -> None:
+        draft = dict(form)
+        try:
+            with session(self.settings.db_path) as connection:
+                result = create_station(
+                    connection,
+                    user["id"],
+                    form.get("workspace_name", ""),
+                    form,
+                )
+        except (ValueError, KeyError) as exc:
+            self._send_html(
+                render_onboarding(CSRF_TOKEN, error=str(exc), draft=draft, username=user["username"]),
+                status=422,
+            )
+            return
+        workspace_id = result["workspace"]["id"]
+        self._redirect("/?" + urllib.parse.urlencode({"workspace": workspace_id, "tab": "equipment"}))
+
+    def _handle_equipment_create(self, user: dict[str, Any], form: dict[str, str]) -> None:
+        workspace_id = (form.get("workspace") or "").strip()
+        draft = dict(form)
+        try:
+            with session(self.settings.db_path) as connection:
+                create_profile(connection, workspace_id, user["id"], form)
+        except PermissionError:
+            self._send_html("<h1>403</h1><p>当前用户不属于该工作区</p>", status=403)
+            return
+        except (ValueError, KeyError) as exc:
+            ctx = self._context({"workspace": [workspace_id], "tab": ["equipment"]}, user=user)
+            ctx.update(equipment_draft=draft, equipment_error=str(exc))
+            self._send_html(render_page(ctx), status=422)
+            return
+        self._redirect("/?" + urllib.parse.urlencode({"workspace": workspace_id, "tab": "equipment"}))
 
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
@@ -179,6 +217,18 @@ class BeamHandler(BaseHTTPRequestHandler):
                 self._redirect("/")
                 return
             self._send_html(render_login(CSRF_TOKEN))
+            return
+        if parsed.path == "/onboarding":
+            with session(self.settings.db_path) as connection:
+                user = self._current_user(connection)
+                has_workspace = bool(list_workspaces(connection, user["id"])) if user else False
+            if user is None:
+                self._redirect("/login")
+                return
+            if has_workspace:
+                self._redirect("/")
+                return
+            self._send_html(render_onboarding(CSRF_TOKEN, username=user["username"]))
             return
         if parsed.path in STATIC_TYPES:
             name = parsed.path.rsplit("/", 1)[-1]
@@ -206,8 +256,12 @@ class BeamHandler(BaseHTTPRequestHandler):
             return
         with session(self.settings.db_path) as connection:
             user = self._current_user(connection)
+            has_workspace = bool(list_workspaces(connection, user["id"])) if user else False
         if user is None:
             self._redirect("/login")
+            return
+        if not has_workspace:
+            self._redirect("/onboarding")
             return
         try:
             self._send_html(render_page(self._context(query, user=user)))
@@ -242,6 +296,12 @@ class BeamHandler(BaseHTTPRequestHandler):
             user = self._current_user(connection)
         if user is None:
             self._redirect("/login")
+            return
+        if action == "onboarding":
+            self._handle_onboarding(user, form)
+            return
+        if action == "equipment_create":
+            self._handle_equipment_create(user, form)
             return
         workspace_id = (form.get("workspace") or self.settings.default_workspace).strip()
         try:

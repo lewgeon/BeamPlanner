@@ -37,7 +37,7 @@ python run.py
 python -m unittest discover -s tests -v
 ```
 
-启动不再自动灌入演示数据。`seed_demo.py` 默认写入 `data/demo.db` 并打印演示账号，用 `BEAM_DB_PATH` 指向它启动；产品库 `data/beamplanner.db` 不受影响。
+启动不再自动灌入演示数据。`seed_demo.py` 默认写入 `data/demo.db` 并打印演示账号，用 `BEAM_DB_PATH` 指向它启动；产品库 `data/beamplanner.db` 不受影响。首次登录且没有工作区时，会进入建立观测站的引导页。
 
 - [用户使用手册](docs/用户使用手册.md)
 - [架构、对象与公式](docs/架构与对象.md)
