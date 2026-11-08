@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import tomllib
 from ipaddress import ip_address
 from dataclasses import dataclass
@@ -33,6 +34,20 @@ def _env_bool(name: str, default: bool) -> bool:
     return value in {"1", "true", "yes", "on"}
 
 
+def _contact_email(name: str) -> str:
+    address = _env(name)
+    if not address:
+        return ""
+    local, _, domain = address.partition("@")
+    # Accept a single bare mailbox. Exclude mailto headers, escapes and address lists.
+    label = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    if (len(address) > 254 or len(local) > 64
+            or not re.fullmatch(r"[A-Za-z0-9_+!&'-]+(?:\.[A-Za-z0-9_+!&'-]+)*", local)
+            or not all(re.fullmatch(label, part) for part in domain.split("."))):
+        raise ValueError(f"{name} 需要填写单个邮箱地址")
+    return address
+
+
 def _resolve(value: str, default: str) -> Path:
     candidate = Path(value or default)
     if not candidate.is_absolute():
@@ -62,6 +77,8 @@ class Settings:
     obs_bucket: str
     live_sources: bool
     trusted_proxy: str = ""
+    account_contact: str = ""
+    recovery_contact: str = ""
 
     @property
     def llm_enabled(self) -> bool:
@@ -96,6 +113,8 @@ def load_settings() -> Settings:
         obs_bucket=_env("BEAM_OBS_BUCKET"),
         live_sources=_env_bool("BEAM_ALLOW_LIVE_SOURCES", False),
         trusted_proxy=str(ip_address(proxy)) if proxy else "",
+        account_contact=_contact_email("BEAM_ACCOUNT_CONTACT"),
+        recovery_contact=_contact_email("BEAM_RECOVERY_CONTACT"),
     )
 
 

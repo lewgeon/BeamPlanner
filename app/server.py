@@ -67,6 +67,7 @@ from .feedback import remember_feedback, take_feedback
 from .onboarding import WorkspaceAlreadyAssigned, create_profile, create_station
 from .render import render_page
 from .equipment_edit import save_equipment_edit
+from .equipment_fields import EquipmentFormError
 from .ui.pages.catalog import render_results
 from .ui.tokens import DEFAULT_THEME, resolve_theme
 from .ui.pages.events import render_inbox, render_inspector
@@ -224,10 +225,11 @@ class BeamHandler(BaseHTTPRequestHandler):
         nonce = cookie or secrets.token_urlsafe(32)
         csrf = _form_token(nonce)
         feedback = take_feedback(csrf, "/login", attempt)
-        if feedback:
-            self._send_html(render_login(csrf, **feedback.fields), status=feedback.status)
-        else:
-            self._send_html(render_login(csrf), session_cookie=nonce if not cookie else "")
+        page = render_login(csrf, account_contact=self.settings.account_contact,
+                            recovery_contact=self.settings.recovery_contact,
+                            **(feedback.fields if feedback else {}))
+        self._send_html(page, status=feedback.status if feedback else 200,
+                        session_cookie=nonce if not cookie else "")
 
     def _login(self, form: dict[str, str]) -> None:
         username = (form.get("username") or "").strip()
@@ -287,6 +289,7 @@ class BeamHandler(BaseHTTPRequestHandler):
         except (ValueError, KeyError) as exc:
             self._send_html(
                 render_onboarding(_form_token(self._session_token()), error=str(exc), draft=draft,
+                                  field_errors=exc.fields if isinstance(exc, EquipmentFormError) else {},
                                   username=user["username"], display_name=user["display_name"]),
                 status=422,
             )
@@ -310,7 +313,8 @@ class BeamHandler(BaseHTTPRequestHandler):
             except PermissionError:
                 self._send_html("<h1>此工作区的访问权限已变更</h1>", status=403)
                 return
-            ctx.update(equipment_draft=draft, equipment_error=str(exc))
+            ctx.update(equipment_draft=draft, equipment_error=str(exc),
+                       equipment_field_errors=exc.fields if isinstance(exc, EquipmentFormError) else {})
             if ctx["profile"]:
                 ctx.update(msg=str(exc), msg_level="error")
             self._send_html(render_page(ctx), status=422)
@@ -582,7 +586,8 @@ class BeamHandler(BaseHTTPRequestHandler):
                 except PermissionError:
                     self._send_html("<h1>此工作区的访问权限已变更</h1>", status=403)
                     return
-                ctx.update(equipment_draft=form, equipment_error=str(exc))
+                ctx.update(equipment_draft=form, equipment_error=str(exc),
+                           equipment_field_errors=exc.fields if isinstance(exc, EquipmentFormError) else {})
                 self._send_html(render_page(ctx), status=422)
                 return
             tab, message, level = self._fallback(action), str(exc), "error"

@@ -86,12 +86,13 @@
 .eq-edit-field { min-width: 0; scroll-margin: 75px 0 95px; }
 .eq-edit-field label { display: block; font-size: 14px; font-weight: 600; margin-bottom: 6px; }
 .eq-edit-control { display: flex; align-items: center; border: 1px solid var(--line-strong); border-radius: 4px; background: var(--surface); }
-.eq-edit-control:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
+.eq-edit-control:focus-within { --control-focus: var(--focus-color, #45667b); border-color: var(--control-focus); outline: 2px solid var(--control-focus); outline-offset: -2px; }
 .eq-edit-control:has([aria-invalid="true"]) { border-color: var(--bad); }
+.eq-edit-control:focus-within:has([aria-invalid="true"]) { --control-focus: var(--bad); }
 .eq-edit-control input { border: 0; border-radius: 4px; outline: none; background: transparent; width: 100%; min-width: 0; padding: 8px 0 8px 10px; min-height: 38px; font-size: 15px; line-height: 1.4; font-variant-numeric: tabular-nums; }
 .eq-edit-control input:focus-visible { outline: none; }
 .eq-edit-unit { color: var(--muted); padding: 0 10px 0 4px; font-size: 13px; }
-.eq-edit-field small { display: block; margin-top: 3px; font-size: 12px; line-height: 1.45; color: var(--muted); font-variant-numeric: tabular-nums; }
+.eq-field-error { margin: 5px 0 0; font-size: 13px; line-height: 1.45; color: var(--bad); }
 .eq-edit-bar { position: sticky; bottom: 0; display: flex; align-items: center; justify-content: space-between; gap: 16px; background: var(--surface); padding: 14px 0; border-top: 1px solid var(--line); margin-top: 16px; }
 .eq-edit-bar p { color: var(--muted); font-size: 13px; margin: 0; }
 .eq-edit-actions { display: flex; gap: 8px; flex-shrink: 0; }

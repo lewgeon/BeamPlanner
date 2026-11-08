@@ -20,7 +20,8 @@ _ICONS = {
     "catalog": '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M8.5 9v11m3-7h6m-6 3.5h4"/>',
     "events": '<path d="M7 4h10a2 2 0 0 1 1.9 1.4L21 13v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-5l2.1-7.6A2 2 0 0 1 7 4Z"/><path d="M3 13h5l1.5 3h5l1.5-3h5"/>',
     "schedule": '<rect x="3" y="5" width="18" height="15.5" rx="2"/><path d="M7.5 3v4m9-4v4M3 10h18m-13 5h4"/>',
-    "equipment": '<path d="M4 6.5 16.5 17C9.5 20 2.1 14.2 4 6.5Zm6 11-1.5 3.3m4.4-3 1.4 3m-8.1.2H17m-6.8-9.2 4.2-4.5M15.6 3a7 7 0 0 1 5.5 5.4"/>',
+    "equipment": '<g transform="rotate(24 12 9)"><path d="M3 8h18c-1 4.6-4.5 8-9 8s-8-3.4-9-8Z"/>'
+                 '<path d="m8 8 4-6 4 6"/></g><path d="M9.15 15.4V21m-4.25 0h8.5"/>',
     "toggle": '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/>',
     "user": '<circle cx="12" cy="8" r="3.5"/><path d="M4.5 20a7.5 7.5 0 0 1 15 0"/>',
     "logout": '<path d="M10 4H5a1 1 0 0 0-1 1v14a1 1 0 0 0 1 1h5m-1-8h12m-4-4 4 4-4 4"/>',
@@ -72,6 +73,14 @@ def logout_form(csrf: str) -> str:
     )
 
 
+def layout_toggle() -> str:
+    return (
+        '<button type="button" class="layout-toggle" id="layout-toggle" aria-controls="primary-nav" '
+        f'aria-pressed="false" aria-label="切换为侧栏导航" title="切换为侧栏导航" hidden>{icon("toggle")}'
+        '<span>导航布局</span></button>'
+    )
+
+
 def account_controls(user: Mapping[str, Any], csrf: str, *, origin: str = "") -> str:
     username = str(user.get("username") or "")
     label = esc(user.get("display_name") or username)
@@ -107,8 +116,5 @@ def render_topbar(ctx: Mapping[str, Any]) -> str:
         '<header class="topbar"><div class="brand">'
         '<img src="/static/mark.svg" alt="" width="24" height="24">'
         f'<span>{BRAND_NAME}</span></div>{_primary_nav(ctx, current)}'
-        f'<div class="shell-tools">{switcher}'
-        '<button type="button" class="layout-toggle" id="layout-toggle" aria-controls="primary-nav" '
-        f'aria-pressed="false" aria-label="切换为侧栏导航" title="切换为侧栏导航" hidden>{icon("toggle")}'
-        f'<span>导航布局</span></button>{user_block}</div></header>'
+        f'<div class="shell-tools">{switcher}{layout_toggle()}{user_block}</div></header>'
     )

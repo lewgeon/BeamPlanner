@@ -67,7 +67,7 @@ class AdminViewTests(unittest.TestCase):
         self.assertRegex(fields.pop("owner_impact"), r"^[0-9a-f]{64}$")
         self.assertEqual(fields, {"csrf": "token", "user_id": self.owner["id"], "status": "disabled",
                                   "status_filter": "active"})
-        self.assertNotIn("需要另行指定负责人的工作区", doc.by_id("confirm-disable-id-duty")[0].deep_text())
+        self.assertFalse(any(n.tag == "ul" for n in doc.by_id("confirm-disable-id-duty")[0].walk()))
 
     def test_admin_timestamps_are_beijing_time_and_preserve_the_underlying_instant(self):
         self.owner["last_login_at"] = "2026-12-31T17:30:45Z"
@@ -77,7 +77,7 @@ class AdminViewTests(unittest.TestCase):
         for view in ("users", "workspaces", "audit"):
             with self.subTest(view=view):
                 doc = self.render(view)
-                self.assertIn("北京时间", doc.text())
+                self.assertNotIn("北京时间", doc.raw)
                 instant, = doc.tags("time")
                 self.assertEqual((instant.text(), instant.attrs["datetime"]),
                                  ("2027-01-01 01:30", "2026-12-31T17:30:45+00:00"))

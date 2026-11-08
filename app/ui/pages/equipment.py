@@ -162,20 +162,22 @@ def _edit_form(ctx: Mapping[str, Any], profile: Mapping[str, Any], workspace_id:
     url = page_url(workspace_id, "equipment")
     draft = ctx.get("equipment_draft") or {}
     error = ctx.get("equipment_error") or ""
+    field_errors = ctx.get("equipment_field_errors") or {}
     base = draft.get("base_version", "") if error else profile.get("version")
     stale = str(base) != str(profile.get("version"))
     original_name = profile.get("name") or "当前设备"
     version = base or MISSING
     header = page_head(kicker="", title="编辑设备参数", lede=f"{original_name} · 基于版本 {version}")
     error_html = ""
-    if error or stale:
+    if (error and not field_errors) or stale:
         reload = ""
         if stale:
             edit_url = page_url(workspace_id, "equipment", edit=1)
             reload = f' <a href="{edit_url}">重新载入当前配置</a>'
+        message = "设备配置已更新，请重新载入当前配置开始编辑。" if stale else error
         error_html = (
             '<div class="flash flash--error eq-edit-error" role="alert">'
-            + esc(error or "设备配置已更新，请重新载入当前配置开始编辑。") + reload + '</div>'
+            + esc(message) + reload + '</div>'
         )
     values = draft if error else {field.name: field.input_value(profile) for field in FIELDS}
     cancel = f'<a class="btn btn--secondary" href="{url}">取消</a>'
@@ -183,8 +185,8 @@ def _edit_form(ctx: Mapping[str, Any], profile: Mapping[str, Any], workspace_id:
     fields = csrf_field(ctx.get("csrf") or "") + hidden_fields({"workspace": workspace_id, "base_version": base})
     return (
         f'<div class="equipment-file eq-editor">{header}{error_html}'
-        f'<form method="post" action="/actions/update_equipment">{fields}'
-        f'<div class="eq-edit-sheet">{equipment_inputs(values, error)}</div>'
+        f'<form method="post" action="/actions/update_equipment" novalidate>{fields}'
+        f'<div class="eq-edit-sheet">{equipment_inputs(values, field_errors)}</div>'
         '<div class="eq-edit-bar"><p>保存后请生成新的年度目录，已有目录可按版本查看。</p>'
         f'<div class="eq-edit-actions">{cancel}{save}</div></div></form></div>'
     )
@@ -204,6 +206,7 @@ def render(ctx: Mapping[str, Any]) -> str:
             workspace_name=str(workspace.get("name") or ""),
             draft=ctx.get("equipment_draft"),
             error=str(ctx.get("equipment_error") or ""),
+            field_errors=ctx.get("equipment_field_errors"),
         )
     if can_edit_equipment(workspace, profile):
         if ctx.get("edit_equipment"):

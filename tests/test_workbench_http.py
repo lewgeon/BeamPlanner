@@ -74,11 +74,14 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
         self.assertEqual(float(values["frequency_ghz"]), 8.56)
         update = "/actions/update_equipment"
         self.assertEqual(self.request(update, {**values, "csrf": "invalid"})[0], 403)
-        status, _, invalid = self.request(update, {**values, "frequency_ghz": "", "min_elevation_deg": "25"})
+        status, _, invalid = self.request(update, {**values, "frequency_ghz": "", "loss_db": "-2", "min_elevation_deg": "25"})
         self.assertEqual(status, 422)
         draft = {n.attrs.get("name"): n.attrs.get("value") for n in _Doc(invalid).tags("input")}
         self.assertEqual(draft["frequency_ghz"], "")
         self.assertEqual(draft["min_elevation_deg"], "25")
+        errors = [node.attrs["name"] for node in _Doc(invalid).tags("input") if node.attrs.get("aria-invalid") == "true"]
+        self.assertEqual(errors, ["frequency_ghz", "loss_db"])
+        self.assertIn('id="eq-frequency_ghz-error"', invalid)
 
         saved, _, _ = self.request(update, {**values, "max_continuous_seconds": "300"})
         self.assertEqual(saved, 303)

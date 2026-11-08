@@ -3,12 +3,15 @@ from __future__ import annotations
 import threading
 import unittest
 import os
+import re
 import subprocess
 import sys
 from collections import OrderedDict
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 from http.server import ThreadingHTTPServer
+from urllib.parse import parse_qs, unquote, urlsplit
 
 import tests.support  # noqa: F401
 
@@ -17,6 +20,7 @@ from app.server import BeamHandler
 from app.accounts import login_source
 from app.feedback import remember_feedback, take_feedback
 from tests.support import TempV2
+from beamplanner.config import load_settings
 from beamplanner.storage import session
 
 
@@ -61,6 +65,40 @@ class LoginHTTPTests(FormClient, unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("登录", body)
         self.assertIn('action="/actions/login"', body)
+
+    def test_help_provides_only_its_configured_contact_on_clean_and_failed_login(self) -> None:
+        for admin, ops in [("", ""), ("planning+desk@example.test", ""),
+                           ("", "radar-ops@example.test"), ("a&b@example.test", "radar-ops@example.test")]:
+            with self.subTest(admin=admin, ops=ops), patch.dict(os.environ, {
+                "BEAM_ACCOUNT_CONTACT": admin, "BEAM_RECOVERY_CONTACT": ops,
+            }):
+                settings = load_settings()
+                self.server.RequestHandlerClass.settings = replace(
+                    self.temp.settings, account_contact=settings.account_contact, recovery_contact=settings.recovery_contact,
+                )
+                for expected_status, response in [(200, self.request("/login")), (422, self.sign_in("sample", ""))]:
+                    status, _, body = response
+                    self.assertEqual(status, expected_status)
+                    for panel, expected, subject in [("open-account", admin, "beamplanner 账号开通"),
+                                                     ("recover-account", ops, "beamplanner 密码恢复")]:
+                        content = body.split(f'id="{panel}" tabindex', 1)[1].split("</section>", 1)[0]
+                        links = re.findall(r'href="(mailto:[^"]+)"', content)
+                        self.assertEqual(len(links), int(bool(expected)))
+                        if expected:
+                            url = urlsplit(links[0])
+                            self.assertEqual(unquote(url.path), expected)
+                            self.assertEqual(parse_qs(url.query), {"subject": [subject]})
+                    if "&" in admin:
+                        self.assertIn("a&amp;b@example.test</a>", body)
+
+    def test_invalid_contact_environment_is_rejected_before_startup(self) -> None:
+        for field in ("BEAM_ACCOUNT_CONTACT", "BEAM_RECOVERY_CONTACT"):
+            for bad in ("ops@example.test\r\nBcc: hostile@example.test", "ops%0aCc@example.test",
+                        "ops@example.test?body=secret", "one@example.test,two@example.test",
+                        "Ops <ops@example.test>", "mailto:ops@example.test", "ops@-demo.test"):
+                with self.subTest(field=field, bad=bad), patch.dict(os.environ, {field: bad}):
+                    with self.assertRaisesRegex(ValueError, field):
+                        load_settings()
 
     def test_unauthenticated_home_redirects_to_login(self) -> None:
         status, location, _ = self.request("/")

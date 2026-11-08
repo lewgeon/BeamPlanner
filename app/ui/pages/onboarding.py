@@ -37,39 +37,42 @@ def render_form(
     workspace_name: str = "",
     draft: Mapping[str, str] | None = None,
     error: str = "",
+    field_errors: Mapping[str, str] | None = None,
     create_station: bool = False,
 ) -> str:
     values = draft or {}
+    errors = field_errors or {}
     name_field = ""
     if create_station:
         title = "建立观测站"
-        lede = "填写站名与设备参数，创建本站的观测工作区。"
-        invalid = ' aria-invalid="true" aria-describedby="onb-error"' if "观测站名称" in error else ""
+        lede = ""
+        name_error = errors.get("workspace_name")
+        invalid = ' aria-invalid="true" aria-describedby="station-name-error" autofocus' if name_error else ""
+        feedback = f'<p id="station-name-error" class="eq-field-error">{esc(name_error)}</p>' if name_error else ""
         name_field = (
             '<div class="onb-station"><label for="station-name">观测站名称</label>'
             f'<input class="input" id="station-name" name="workspace_name" value="{esc(values.get("workspace_name", ""))}" '
             f'autocomplete="organization" required{invalid}>'
-            '<p>要加入已有观测站，请联系平台管理员分配工作区。</p></div>'
+            f'{feedback}<p>加入已有观测站请联系平台管理员。</p></div>'
         )
     else:
         title = "创建设备配置"
-        lede = (f"为「{workspace_name}」录入首份设备参数，用于筛选可观测窗口。"
-                if workspace_name else "录入设备参数，用于筛选本站的可观测窗口。")
+        lede = workspace_name
     sample = button("用示例补全空项", variant="secondary", type_="button",
                     attrs='id="fill-examples" aria-controls="equipment-parameters" hidden')
     header = page_head(kicker="", title=title, lede=lede, actions=sample)
     error_block = (
-        f'<p id="onb-error" class="flash flash--error" role="alert">{esc(error)}</p>' if error else ""
+        f'<p id="onb-error" class="flash flash--error" role="alert">{esc(error)}</p>' if error and not errors else ""
     )
     hidden = hidden_fields({"workspace": workspace_id}) if workspace_id else ""
     submit = "创建观测站" if create_station else "保存设备配置"
     return (
         f'<div class="equipment-file onb-record">{header}'
         '<p id="example-status" role="status" class="onb-status"></p>'
-        f'{error_block}<form method="post" action="{esc(action)}">'
+        f'{error_block}<form method="post" action="{esc(action)}" novalidate>'
         f'{csrf_field(csrf)}{hidden}{name_field}'
-        f'<div id="equipment-parameters" class="eq-edit-sheet">{equipment_inputs(values, error, EXAMPLES)}</div>'
-        f'<div class="eq-edit-bar"><p>保存后可在设备能力页调整参数。</p>{button(submit)}</div>'
+        f'<div id="equipment-parameters" class="eq-edit-sheet">{equipment_inputs(values, errors, EXAMPLES)}</div>'
+        f'<div class="eq-edit-bar">{button(submit)}</div>'
         '</form></div>'
     )
 
@@ -78,6 +81,7 @@ def render_document(
     csrf: str,
     *,
     error: str = "",
+    field_errors: Mapping[str, str] | None = None,
     draft: Mapping[str, str] | None = None,
     username: str = "",
     display_name: str = "",
@@ -92,7 +96,7 @@ def render_document(
         )
     else:
         title = "建立观测站"
-        body = render_form("/actions/onboarding", csrf, draft=draft, error=error, create_station=True)
+        body = render_form("/actions/onboarding", csrf, draft=draft, error=error, field_errors=field_errors, create_station=True)
     account = account_controls({"username": username, "display_name": display_name}, csrf)
     return f"""<!doctype html>
 <html lang="zh-CN" data-theme="{DEFAULT_THEME}" data-density="comfortable">

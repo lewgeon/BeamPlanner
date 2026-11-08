@@ -25,7 +25,7 @@ def document(ctx: Mapping[str, Any], body: str) -> str:
         '<script src="/static/local-nav.js"></script>'
         f'<script src="/static/{page_script}.js"></script>' if page_script else ""
     )
-    if needs_creation_form:
+    if needs_creation_form or (tab == "equipment" and ctx.get("edit_equipment")):
         local_scripts = '<script src="/static/entry.js"></script>'
     return f"""<!doctype html>
 <html lang="zh-CN" data-theme="{spec.key}" data-density="{spec.density}">

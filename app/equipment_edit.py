@@ -10,7 +10,7 @@ from typing import Any, Mapping
 from beamplanner.storage import audit, get_workspace, is_member, latest_profile, save_profile, write_transaction
 from beamplanner.events import reassess_workspace_events
 
-from .equipment_fields import FIELDS, can_edit_equipment
+from .equipment_fields import can_edit_equipment, parse_equipment_form
 
 
 def _next_version(connection: sqlite3.Connection, workspace: str, profile_id: str) -> str:
@@ -39,8 +39,7 @@ def save_equipment_edit(connection: sqlite3.Connection, workspace_id: str, base_
             raise ValueError("设备配置版本已变化，请重新载入设备配置后编辑")
         updated = deepcopy(profile)
         changes = []
-        for field in FIELDS:
-            value = field.parse(form)
+        for field, value in parse_equipment_form(form).items():
             if value != profile[field.group].get(field.key):
                 updated[field.group][field.key] = value
                 changes.append(field.label)

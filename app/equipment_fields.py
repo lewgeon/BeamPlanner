@@ -21,10 +21,6 @@ class EquipmentField:
     integer: bool = False
     exponent: int = 0  # 展示单位的 10 进制倍率，例如 GHz 对应 10**9 Hz。
 
-    @property
-    def step(self) -> str:
-        return "1" if self.integer else "any"
-
     def input_value(self, profile: Mapping[str, Any]) -> str:
         raw = (profile.get(self.group) or {}).get(self.key)
         try:
@@ -77,6 +73,33 @@ FIELDS: tuple[EquipmentField, ...] = (
     EquipmentField("constraints", "setup_seconds", "setup_seconds", "准备时间", "s", 0, 86400, integer=True),
     EquipmentField("constraints", "max_continuous_seconds", "max_continuous_seconds", "连续观测上限", "s", 1, 86400, integer=True),
 )
+
+
+class EquipmentFormError(ValueError):
+    def __init__(self, fields: dict[str, str]):
+        self.fields = fields
+        super().__init__(next(iter(fields.values())))
+
+
+def parse_equipment_form(
+    form: Mapping[str, str], *, station_name: str | None = None,
+) -> dict[EquipmentField, float | int]:
+    """Validate the submitted fields together before changing any station data."""
+    errors = {}
+    if station_name is not None:
+        if not station_name:
+            errors["workspace_name"] = "请填写观测站名称"
+        elif len(station_name) > 60:
+            errors["workspace_name"] = "观测站名称最多 60 个字符"
+    values = {}
+    for field in FIELDS:
+        try:
+            values[field] = field.parse(form)
+        except ValueError as exc:
+            errors[field.name] = str(exc)
+    if errors:
+        raise EquipmentFormError(errors)
+    return values
 
 
 def can_edit_equipment(workspace: Mapping[str, Any] | None, profile: Mapping[str, Any] | None) -> bool:

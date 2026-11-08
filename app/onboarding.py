@@ -19,7 +19,7 @@ from beamplanner.storage import (
     write_transaction,
 )
 
-from .equipment_fields import FIELDS
+from .equipment_fields import parse_equipment_form
 
 
 class WorkspaceAlreadyAssigned(ValueError):
@@ -58,7 +58,7 @@ def _policy() -> dict[str, Any]:
     return policy
 
 
-def build_profile(form: Mapping[str, str], name: str, workspace_id: str) -> dict[str, Any]:
+def build_profile(form: Mapping[str, str], name: str, workspace_id: str, *, new_station: bool = False) -> dict[str, Any]:
     profile: dict[str, Any] = {
         "id": f"eq-{workspace_id}",
         "version": "1",
@@ -77,18 +77,9 @@ def build_profile(form: Mapping[str, str], name: str, workspace_id: str) -> dict
         "policy": _policy(),
         "survey": deepcopy(DEFAULT_SURVEY),
     }
-    for field in FIELDS:
-        profile[field.group][field.key] = field.parse(form)
+    for field, value in parse_equipment_form(form, station_name=name if new_station else None).items():
+        profile[field.group][field.key] = value
     return profile
-
-
-def _validate_name(value: str) -> str:
-    name = (value or "").strip()
-    if not name:
-        raise ValueError("请填写观测站名称")
-    if len(name) > 60:
-        raise ValueError("观测站名称最多 60 个字符")
-    return name
 
 
 def create_station(
@@ -103,9 +94,9 @@ def create_station(
             raise WorkspaceAlreadyAssigned("账号已有工作区")
         if get_user(connection, user_id)["awaiting_assignment"]:
             raise WorkspaceAlreadyAssigned("请等待管理员分配工作区")
-        name = _validate_name(workspace_name)
+        name = (workspace_name or "").strip()
         workspace_id = f"ws-{secrets.token_hex(6)}"
-        profile = build_profile(form, name, workspace_id)
+        profile = build_profile(form, name, workspace_id, new_station=True)
         create_workspace(
             connection,
             workspace_id,

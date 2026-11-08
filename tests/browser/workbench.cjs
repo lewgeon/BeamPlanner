@@ -116,14 +116,29 @@ async function checkLayout(page) {
         return !control.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
       }).map(control => control.textContent.trim()));
     assert.deepEqual(obstructed, [], "Top navigation targets must remain reachable at " + width);
+    if (width >= 1321) assert.ok(await page.locator("#layout-toggle span").isVisible(),
+      "Keep the layout control labelled when there is room for both navigation and station selection");
     const drawings = await page.locator("#primary-nav svg").evaluateAll(icons => icons.map(icon => {
       const ink = icon.getBBox();
-      return ink.width >= 16 && ink.height >= 16 && icon.getBoundingClientRect().width > 0;
+      const box = icon.getBoundingClientRect();
+      const target = icon.closest("a").getBoundingClientRect();
+      return ink.width >= 16 && ink.height >= 16 && box.width >= 16 && box.width <= 17 &&
+        box.height === box.width && target.height >= 40;
     }));
     assert.deepEqual(drawings, [true, true, true, true], "Check all four icon footprints at " + width);
   }
   await identity.evaluate((el, text) => { el.textContent = text; }, name);
   await page.setViewportSize({width: 1440, height: 900});
+  await page.mouse.move(0, 200);
+  const tools = await page.locator(".layout-toggle, .topbar__user, .session-exit").evaluateAll(controls =>
+    controls.map(control => {
+      const style = getComputedStyle(control);
+      return [style.backgroundColor, style.fontSize, style.gap, control.querySelector("svg").getBoundingClientRect().width];
+    }));
+  assert.equal(tools.length, 3);
+  assert.deepEqual(tools[0], tools[1]);
+  assert.deepEqual(tools[1], tools[2]);
+  assert.equal(tools[0][0], "rgba(0, 0, 0, 0)", "Resting toolbar actions share the shell background");
   const toggle = page.locator("#layout-toggle");
   await toggle.focus();
   await page.keyboard.press("Space");

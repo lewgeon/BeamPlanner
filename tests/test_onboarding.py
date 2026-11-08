@@ -11,6 +11,7 @@ import tests.support  # noqa: F401
 
 from app.onboarding import create_profile, create_station
 from tests.http_forms import FormClient
+from tests.test_ui_workbench import _Doc
 from app.server import BeamHandler
 from beamplanner.auth import create_user
 from beamplanner.storage import (
@@ -163,6 +164,40 @@ class OnboardingHTTPTests(FormClient, unittest.TestCase):
         self.assertEqual(status, 422)
         self.assertIn("纬度", body)
         self.assertIn("测试观测站", body)
+
+    def test_station_and_equipment_creation_report_all_invalid_fields_and_preserve_input(self):
+        self.login()
+        bad = {**FORM, "workspace_name": "", "longitude_deg": "-181", "setup_seconds": "1.5",
+               "frequency_ghz": "8.56e", "tx_power_kw": "1.25e3"}
+        for action, csrf_path, expected in (
+            ("onboarding", "/onboarding", ["workspace_name", "longitude_deg", "frequency_ghz", "setup_seconds"]),
+            ("equipment_create", "/", ["longitude_deg", "frequency_ghz", "setup_seconds"]),
+        ):
+            with self.subTest(action=action):
+                if action == "equipment_create":
+                    with session(self.settings.db_path) as db:
+                        create_workspace(db, "west", "西站", simulation=True, user_id=self.user["id"], role="owner")
+                status, _, body = self.request("/actions/" + action, {**bad, "workspace": "west", "csrf": self.csrf_at(csrf_path)})
+                self.assertEqual(status, 422)
+                page = _Doc(body)
+                inputs = [node.attrs for node in page.tags("input")]
+                invalid = [attrs for attrs in inputs if attrs.get("aria-invalid") == "true"]
+                self.assertEqual([attrs["name"] for attrs in invalid], expected)
+                self.assertEqual([attrs["name"] for attrs in inputs if "autofocus" in attrs], expected[:1])
+                messages = {node.attrs["id"]: node.deep_text() for node in page.by_class("eq-field-error")}
+                for attrs in invalid:
+                    error_id = attrs["id"] + "-error"
+                    self.assertTrue(messages[error_id])
+                    self.assertIn(error_id, attrs["aria-describedby"].split())
+                    self.assertEqual(attrs["value"], bad[attrs["name"]])
+                self.assertIn("整数秒", messages["eq-setup_seconds-error"])
+                self.assertIn("-180 至 180", messages["eq-longitude_deg-error"])
+                self.assertIn("有限数值", messages["eq-frequency_ghz-error"])
+                self.assertEqual(next(attrs["value"] for attrs in inputs if attrs["name"] == "tx_power_kw"), "1.25e3")
+                with session(self.settings.db_path) as db:
+                    self.assertIsNone(latest_profile(db, "west"))
+                    expected_count = 1 if action == "equipment_create" else 0
+                    self.assertEqual(len(list_workspaces(db, self.user["id"])), expected_count)
 
 
 if __name__ == "__main__":

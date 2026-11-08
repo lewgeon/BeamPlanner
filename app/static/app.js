@@ -2,7 +2,6 @@
 (() => {
   "use strict";
 
-  const LAYOUT_KEY = "beamplanner.navLayout";
   const THEME_KEY = "beamplanner.theme";
 
   // 显式清除主题的取值（C-THEME-MECH@1）。
@@ -127,34 +126,6 @@
     }
 
     // 未知主题键：服务端已回退默认主题，前端不改写也不写入本地存储。
-  }
-
-  function initLayout() {
-    const toggle = document.getElementById("layout-toggle");
-    if (!toggle) return;
-
-    function show(layout) {
-      const side = layout === "side";
-      root.dataset.navLayout = side ? "side" : "top";
-      const label = side ? "切换为顶部导航" : "切换为侧栏导航";
-      toggle.setAttribute("aria-pressed", String(side));
-      toggle.setAttribute("aria-label", label);
-      toggle.title = label;
-    }
-
-    show(root.dataset.navLayout);
-    toggle.hidden = false;
-    toggle.addEventListener("click", () => {
-      const next = root.dataset.navLayout === "side" ? "top" : "side";
-      show(next);
-      storageSet(LAYOUT_KEY, next);
-    });
-    window.addEventListener("storage", event => {
-      if (event.key === LAYOUT_KEY || event.key === null) show(event.newValue);
-    });
-    window.addEventListener("pageshow", event => {
-      if (event.persisted) show(storageGet(LAYOUT_KEY));
-    });
   }
 
   // ---------------------------------------------------------------------------
@@ -377,7 +348,6 @@
     });
   }
   initTheme();
-  initLayout();
   initNotificationsButton();
   poll();
   window.setInterval(poll, 30000);

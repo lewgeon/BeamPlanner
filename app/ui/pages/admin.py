@@ -10,7 +10,7 @@ from ...ownership import active_owners, disable_snapshot, sole_owner_workspaces
 
 from ..components import button, csrf_field, flash, form, hidden_fields
 from ..format import MISSING, esc, parse_iso_utc
-from ..nav import account_controls
+from ..nav import account_controls, layout_toggle
 from ..tokens import DEFAULT_THEME
 
 _VIEWS = {"users": "账号", "workspaces": "工作区", "audit": "操作记录"}
@@ -22,7 +22,7 @@ _ICONS = {
     "disable": '<circle cx="12" cy="12" r="8.5"/><path d="m6 6 12 12"/>',
     "enable": '<circle cx="12" cy="12" r="8.5"/><path d="m8 12 2.8 2.8L16 9.5"/>',
     "remove": '<circle cx="8.5" cy="7" r="3.5"/><path d="M2.5 20v-2a6 6 0 0 1 11.8-1.5M16 11.5h6"/>',
-    "chevron": '<path d="m6 9 6 6 6-6"/>',
+    "chevron": '<path d="m9 5 7 7-7 7"/>',
 }
 
 
@@ -78,6 +78,11 @@ def _options(users: list, selected: str, prompt: str) -> str:
     return "".join(options)
 
 
+def _select(name: str, options: str, *, required: bool = False) -> str:
+    required_attr = " required" if required else ""
+    return f'<span class="admin-select"><select name="{name}"{required_attr}>{options}</select></span>'
+
+
 def _disclosure(label: str, content: str, expanded: bool) -> str:
     return (
         f'<details class="admin-compose"{" open" if expanded else ""}>'
@@ -100,7 +105,7 @@ def _confirmation(key: str, *, icon: str, label: str, title: str, identity: str,
     """同一份确认内容既支持片段链接，也可由脚本呈现为模态对话框。"""
     panel = f"confirm-{key}"
     trigger = f"ask-{key}"
-    link = (f'<a class="admin-action" data-confirm-link id="{esc(trigger)}" '
+    link = (f'<a class="admin-action admin-action--danger" data-confirm-link id="{esc(trigger)}" '
             f'href="#{quote(panel, safe="")}" aria-label="{esc(label)} {esc(identity)}">'
             f'{_icon(icon)}{esc(label)}</a>')
     cancel = f'<a class="btn" data-confirm-cancel href="#{quote(trigger, safe="")}">取消</a>'
@@ -131,10 +136,10 @@ def _toggle_account(user: Mapping[str, Any], csrf: str, status_filter: str, affe
     impact = ""
     if affected:
         items = "".join(f'<li>{esc(name)}</li>' for _, name in affected)
-        impact = f'<div class="admin-impact"><h3>需要另行指定负责人的工作区</h3><ul>{items}</ul></div>'
+        impact = f'<div class="admin-impact"><h3>需要交接负责人的工作区</h3><ul>{items}</ul></div>'
     return _confirmation(
         f'disable-{user["id"]}', icon="disable", label="禁用", title="禁用账号？", identity=account,
-        detail=f'<strong>{esc(account)}</strong> 将立即退出所有设备，重新启用后才能登录。',
+        detail=f'<strong>{esc(account)}</strong> 的所有登录会话将立即结束。重新启用后可再次登录。',
         action="/actions/admin_user_status", fields=hidden, impact=impact,
     )
 
@@ -185,7 +190,7 @@ def _users(ctx: Mapping[str, Any]) -> str:
             f'<td class="admin-time">{login}</td><td>{action}</td></tr>'
         )
     admins = sum(user["role"] == "admin" for user in users)
-    listing = _table(("账号", "平台角色", "状态", "最后登录（北京时间）", "操作"), rows, "users", "账号列表") if rows else (
+    listing = _table(("账号", "平台角色", "状态", "最后登录", "操作"), rows, "users", "账号列表") if rows else (
         f'<div class="admin-empty"><h2>没有{filters[selected]}的账号</h2>'
         '<a href="/admin?view=users&amp;status=all">查看全部账号</a></div>'
     )
@@ -233,7 +238,7 @@ def _workspace(item: Mapping[str, Any], eligible: list, ctx: Mapping[str, Any]) 
     rows, confirmations = [], []
     for member in members:
         role = "负责人" if member["role"] == "owner" else "成员"
-        status = ' <small class="admin-na">已禁用</small>' if member["status"] == "disabled" else ""
+        status = ' <small class="admin-state disabled">已禁用</small>' if member["status"] == "disabled" else ""
         last_owner = len(owners) == 1 and owners[0]["id"] == member["id"]
         actions, confirmation = _member_actions(member, item, last_owner, ctx)
         confirmations.append(confirmation)
@@ -242,11 +247,11 @@ def _workspace(item: Mapping[str, Any], eligible: list, ctx: Mapping[str, Any]) 
     if available:
         choices = _options(available, draft.get("username", "") if adding else "", "选择业务账号")
         owner_selected = " selected" if adding and draft.get("role") == "owner" else ""
+        roles = f'<option value="member">成员</option><option value="owner"{owner_selected}>负责人</option>'
         add = form(
             "/actions/admin_add_member", csrf_field(ctx["csrf"]) + hidden_fields({"workspace": item["id"]})
-            + f'<label>新成员<select name="username" required>{choices}</select></label>'
-            + '<label>工作区角色<select name="role"><option value="member">成员</option>'
-            + f'<option value="owner"{owner_selected}>负责人</option></select></label>'
+            + f'<label>新成员{_select("username", choices, required=True)}</label>'
+            + f'<label>工作区角色{_select("role", roles)}</label>'
             + button("添加成员", variant="secondary", size="sm"), cls="admin-invite",
         )
     else:
@@ -254,11 +259,11 @@ def _workspace(item: Mapping[str, Any], eligible: list, ctx: Mapping[str, Any]) 
     expanded = editing or ctx.get("expanded_workspace") == item["id"]
     return (
         f'<details class="admin-workspace"{" open" if expanded else ""}><summary>'
-        f'<strong>{esc(item["name"])}</strong><span data-label="负责人">{esc(owner_names)}</span>'
-        f'<span data-label="成员">{len(members)} 人</span>'
-        f'<span class="admin-time" data-label="创建于（北京时间）">{_beijing_time(item.get("created_at"))}</span>'
-        '<span class="admin-action"><span class="when-closed">管理成员</span><span class="when-open">收起成员</span>'
-        f'{_icon("chevron")}</span></summary><div class="admin-members">{roster}{add}{"".join(confirmations)}</div></details>'
+        f'<span class="admin-workspace-name">{_icon("chevron")}<strong>{esc(item["name"])}</strong>'
+        '<span class="visually-hidden">，管理成员</span></span>'
+        f'<span data-label="负责人">{esc(owner_names)}</span><span data-label="成员">{len(members)} 人</span>'
+        f'<span class="admin-time" data-label="创建于">{_beijing_time(item.get("created_at"))}</span></summary>'
+        f'<div class="admin-members"><h2>工作区成员</h2>{roster}{add}{"".join(confirmations)}</div></details>'
     )
 
 
@@ -273,7 +278,7 @@ def _workspaces(ctx: Mapping[str, Any]) -> str:
             "/actions/admin_create_workspace", csrf_field(ctx["csrf"])
             + '<div class="admin-inputs admin-inputs--pair"><label>工作区名称'
             f'<input name="name" value="{esc(draft.get("name"))}" required></label>'
-            f'<label>负责人<select name="owner" required>{choices}</select></label></div>'
+            f'<label>负责人{_select("owner", choices, required=True)}</label></div>'
             + button("创建工作区"),
         )
     else:
@@ -281,7 +286,7 @@ def _workspaces(ctx: Mapping[str, Any]) -> str:
     if workspaces:
         listing = (
             '<div class="admin-workspace-labels" aria-hidden="true"><span>工作区名称</span><span>负责人</span>'
-            '<span>成员数</span><span>创建时间（北京时间）</span><span>操作</span></div>'
+            '<span>成员数</span><span>创建时间</span></div>'
             + "".join(_workspace(item, eligible, ctx) for item in workspaces)
         )
     else:
@@ -303,10 +308,10 @@ def _audit(ctx: Mapping[str, Any]) -> str:
             f'<td>{_identity(actor, item.get("actor_display_name"))}</td>'
             f'<td>{esc(item.get("note") or item["entity_id"])}</td></tr>'
         )
-    listing = _table(("时间（北京时间）", "操作", "操作人", "详情"), rows, "log", "平台操作记录") if rows else (
-        '<div class="admin-empty"><h2>暂无操作记录</h2><p>账号、工作区和成员的管理操作将记录在这里。</p></div>'
+    listing = _table(("时间", "操作", "操作人", "详情"), rows, "log", "平台操作记录") if rows else (
+        '<div class="admin-empty"><h2>暂无操作记录</h2></div>'
     )
-    return '<h1 class="page__title">平台操作记录</h1><p class="admin-meta">按操作时间查看最近的记录</p>' + listing
+    return '<h1 class="page__title admin-log-title">平台操作记录</h1>' + listing
 
 
 def render_admin_page(ctx: Mapping[str, Any]) -> str:
@@ -337,6 +342,7 @@ def render_admin_page(ctx: Mapping[str, Any]) -> str:
 <meta name="theme-color" content="#e9eef2">
 <title>{_VIEWS[view]} · 平台管理 · beamplanner</title>
 <link rel="icon" href="/static/mark.svg" type="image/svg+xml">
+<script src="/static/layout.js"></script>
 <link rel="stylesheet" href="/static/theme.css">
 <link rel="stylesheet" href="/static/style.css">
 <link rel="stylesheet" href="/static/admin.css">
@@ -344,8 +350,8 @@ def render_admin_page(ctx: Mapping[str, Any]) -> str:
 <body class="app admin">
 <a class="skip-link" href="#content">跳到主要内容</a>
 <header class="topbar admin-bar"><div class="brand admin-brand"><img src="/static/mark.svg" alt="" width="29" height="29"><div>beamplanner<span class="admin-area">平台管理</span></div></div>
-<nav class="admin-nav" aria-label="平台管理">{''.join(nav)}</nav>
-<div class="shell-tools admin-session">{session_controls}</div></header>
+<nav id="primary-nav" class="primary-nav admin-nav" aria-label="平台管理">{''.join(nav)}</nav>
+<div class="shell-tools admin-session">{layout_toggle()}{session_controls}</div></header>
 <main class="app__main" id="content" tabindex="-1"><div class="content"><div class="admin-inner">
 {message}<section class="admin-section">{sections[view](ctx)}</section>
 </div></div></main>
