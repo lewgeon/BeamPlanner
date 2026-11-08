@@ -36,6 +36,9 @@ class FormClient:
         return token.group(1)
 
     def sign_in(self, username, password):
-        return self.request("/actions/login", {
+        result = self.request("/actions/login", {
             "csrf": self.csrf_at("/login"), "username": username, "password": password,
         })
+        if result[0] == 303 and result[1].startswith("/login?attempt="):
+            return self.request(result[1])
+        return result

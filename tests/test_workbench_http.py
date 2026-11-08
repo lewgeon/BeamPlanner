@@ -4,7 +4,7 @@ from __future__ import annotations
 import threading
 import unittest
 from http.server import ThreadingHTTPServer
-from urllib.parse import urlsplit, parse_qs
+from urllib.parse import urlsplit, parse_qs, urlencode
 
 from tests.support import TempV2
 from tests.test_ui_workbench import _Doc
@@ -28,6 +28,27 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
         self.addCleanup(self.server.shutdown)
         self.workspace = self.temp.settings.default_workspace
         self.assertEqual(self.sign_in(self.temp.user["username"], self.temp.password)[0], 303)
+
+    def test_account_return_links_are_local_and_scoped_to_current_membership(self):
+        origin = "/?" + urlencode({"workspace": self.workspace, "tab": "equipment"})
+        for request_origin, expected in (
+            (origin + "&msg=untrusted", origin),
+            (origin + "&edit=1&q=unused", origin + "&edit=1"),
+            ("/?workspace=" + self.workspace + "&tab=catalog&month=09&q=Ryugu",
+             "/?workspace=" + self.workspace + "&tab=catalog&month=09&q=Ryugu"),
+            ("/?workspace=other&tab=equipment", "/"),
+            ("/admin?view=audit", "/"),
+            ("//external.invalid/", "/"),
+        ):
+            with self.subTest(origin=request_origin):
+                status, _, page = self.request("/account?" + urlencode({"return_to": request_origin}))
+                self.assertEqual(status, 200)
+                link = next(link for link in _Doc(page).tags("a") if "返回工作台" in link.deep_text())
+                self.assertEqual(link.attrs["href"], expected)
+        fields = {"csrf": self.csrf_at("/account"), "return_to": origin, "display_name": "值班调度员"}
+        status, redirect, _ = self.request("/actions/account_name", fields)
+        self.assertEqual(status, 303)
+        self.assertEqual(parse_qs(urlsplit(redirect).query)["return_to"], [origin])
 
     def test_edit_uses_form_units_invalidates_open_preview_and_builds_new_catalogue(self):
         ok, _, home = self.request("/")

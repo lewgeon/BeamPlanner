@@ -5,6 +5,7 @@ import unittest
 import os
 import subprocess
 import sys
+from collections import OrderedDict
 from pathlib import Path
 from unittest.mock import patch
 from http.server import ThreadingHTTPServer
@@ -14,8 +15,25 @@ import tests.support  # noqa: F401
 from tests.http_forms import FormClient
 from app.server import BeamHandler
 from app.accounts import login_source
+from app.feedback import remember_feedback, take_feedback
 from tests.support import TempV2
 from beamplanner.storage import session
+
+
+class FeedbackTests(unittest.TestCase):
+    def test_pending_tickets_are_bound_to_browser_and_page_and_expire(self):
+        with patch("app.feedback._pending", OrderedDict()), patch("app.feedback.time.monotonic") as clock:
+            clock.return_value = 1.0
+            ticket = remember_feedback("first", "/admin", message="done")
+            for _ in range(512):
+                remember_feedback("second", "/login", username="observer")
+            self.assertIsNone(take_feedback("second", "/admin", ticket))
+            self.assertIsNone(take_feedback("first", "/account", ticket))
+            self.assertEqual(take_feedback("first", "/admin", ticket).fields, {"message": "done"})
+            self.assertIsNone(take_feedback("first", "/admin", ticket))
+            ticket = remember_feedback("first", "/account", message="saved")
+            clock.return_value = 62.0
+            self.assertIsNone(take_feedback("first", "/account", ticket))
 
 
 class LoginHTTPTests(FormClient, unittest.TestCase):
@@ -71,6 +89,58 @@ class LoginHTTPTests(FormClient, unittest.TestCase):
         self.assertEqual(status, 422)
         self.assertIn("用户名或密码不正确", body)
         self.assertIn(self.temp.user["username"], body)
+        self.assertNotIn("wrong-password", body)
+
+    def test_login_error_is_private_to_the_browser_tab_attempt_and_consumed_by_get(self) -> None:
+        token = self.csrf_at("/login")
+        first_browser = self.cookie
+        def fail(username):
+            status, url, body = self.request("/actions/login", {
+                "username": username, "password": "private-password", "csrf": token,
+            })
+            self.assertEqual(status, 303)
+            self.assertRegex(url, r"^/login\?attempt=[\w-]+$")
+            self.assertNotIn(username, url)
+            self.assertNotIn("private-password", body + url)
+            return url
+
+        first, second = fail("台站一组"), fail("台站二组")
+        self.assertNotEqual(first, second)
+        self.cookie = ""
+        self.assertEqual(self.request(first)[0], 200)
+        self.cookie = first_browser
+        for url, name in [(second, "台站二组"), (first, "台站一组")]:
+            status, _, body = self.request(url)
+            self.assertEqual(status, 422)
+            self.assertIn(f'value="{name}"', body)
+            self.assertIn("用户名或密码不正确", body)
+            self.assertNotIn("private-password", body)
+            status, _, clean = self.request(url)
+            self.assertEqual(status, 200)
+            self.assertNotIn("用户名或密码不正确", clean)
+            self.assertNotIn(name, clean)
+        with session(self.temp.settings.db_path) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM login_failures").fetchone()[0], 2)
+
+    def test_blank_fields_report_at_each_missing_input_without_a_login_attempt(self) -> None:
+        for username, password, missing in [
+            ("  ", "", ("login-user", "login-password")),
+            (self.temp.user["username"], "", ("login-password",)),
+            ("", "private-password", ("login-user",)),
+        ]:
+            with self.subTest(missing=missing):
+                status, _, body = self.sign_in(username, password)
+                self.assertEqual(status, 422)
+                self.assertIn(" novalidate", body)
+                self.assertNotIn("private-password", body)
+                for field in ("login-user", "login-password"):
+                    if field in missing:
+                        self.assertRegex(body, rf'<input id="{field}"[^>]*aria-invalid="true"')
+                        self.assertRegex(body, rf'id="{field}-error">请输入')
+                    else:
+                        self.assertNotRegex(body, rf'<input id="{field}"[^>]*aria-invalid="true"')
+        with session(self.temp.settings.db_path) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM login_failures").fetchone()[0], 0)
 
     def test_logout_revokes_session(self) -> None:
         self.login()
@@ -108,8 +178,11 @@ class LoginHTTPTests(FormClient, unittest.TestCase):
         self.assertEqual(wrong[0], 422)
         self.assertNotIn("wrong-secret", wrong[2])
         self.assertNotIn("my-new-password", wrong[2])
-        self.assertEqual(self.request("/actions/account_password", {**fields, "current_password": self.temp.password})[:2],
-                         (303, "/account?updated=password"))
+        status, location, _ = self.request("/actions/account_password", {**fields, "current_password": self.temp.password})
+        self.assertEqual(status, 303)
+        self.assertIn("密码已更新", self.request(location)[2])
+        self.assertNotIn("密码已更新", self.request(location)[2])
+        self.assertNotIn("密码已更新", self.request("/account?updated=password")[2])
         rotated = self.cookie
         self.cookie = old_browser
         self.assertEqual(self.request("/account")[:2], (303, "/login"))

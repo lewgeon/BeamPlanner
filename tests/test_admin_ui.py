@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from urllib.parse import unquote
 
 from app.ui.pages.admin import render_admin_page
 from tests.test_ui_workbench import _Doc
@@ -48,6 +49,44 @@ class AdminViewTests(unittest.TestCase):
         row = filtered.tags("tbody")[0].deep_text()
         self.assertIn("former", row)
         self.assertNotIn("lead", row)
+
+    def test_disable_confirmation_lists_only_workspaces_losing_their_last_owner(self):
+        self.ctx["workspaces"].extend((
+            dict(self.workspace, id="south", name="中国复眼 <南站>"),
+            dict(self.workspace, id="joint", name="联合站",
+                 members=[membership(person, "owner") for person in (self.owner, self.peer)]),
+        ))
+        doc = self.render(status_filter="active")
+        trigger = next(a for a in doc.tags("a") if a.attrs.get("aria-label") == "禁用 值班员（lead）")
+        confirm = doc.by_id(unquote(trigger.attrs["href"][1:]))[0]
+        self.assertNotIn(confirm, doc.tags("table")[0].walk())
+        self.assertEqual([n.deep_text() for n in confirm.walk() if n.tag == "li"], ["西站", "中国复眼 <南站>"])
+        cancel = next(n for n in confirm.walk() if "data-confirm-cancel" in n.attrs)
+        self.assertEqual(doc.by_id(unquote(cancel.attrs["href"][1:])), [trigger])
+        fields = {n.attrs.get("name"): n.attrs.get("value") for n in confirm.walk() if n.tag == "input"}
+        self.assertRegex(fields.pop("owner_impact"), r"^[0-9a-f]{64}$")
+        self.assertEqual(fields, {"csrf": "token", "user_id": self.owner["id"], "status": "disabled",
+                                  "status_filter": "active"})
+        self.assertNotIn("需要另行指定负责人的工作区", doc.by_id("confirm-disable-id-duty")[0].deep_text())
+
+    def test_admin_timestamps_are_beijing_time_and_preserve_the_underlying_instant(self):
+        self.owner["last_login_at"] = "2026-12-31T17:30:45Z"
+        self.workspace["created_at"] = "2026-12-31T12:30:45-05:00"
+        self.ctx["audit"].append(dict(created_at="2026-12-31T17:30:45", actor="cli", action="password_reset",
+                                      entity_id=self.owner["id"]))
+        for view in ("users", "workspaces", "audit"):
+            with self.subTest(view=view):
+                doc = self.render(view)
+                self.assertIn("北京时间", doc.text())
+                instant, = doc.tags("time")
+                self.assertEqual((instant.text(), instant.attrs["datetime"]),
+                                 ("2027-01-01 01:30", "2026-12-31T17:30:45+00:00"))
+        self.assertIn("尚未登录", self.render().text())
+
+    def test_only_the_requested_workspace_reopens_after_save(self):
+        self.ctx["workspaces"].append(dict(self.workspace, id="north", name="北站"))
+        spaces = self.render("workspaces", expanded_workspace="north").by_class("admin-workspace")
+        self.assertEqual(["open" in workspace.attrs for workspace in spaces], [False, True])
 
     def test_membership_controls_follow_role_and_account_status(self):
         doc = self.render("workspaces")

@@ -14,8 +14,9 @@ from tests.http_forms import FormClient
 from app.server import BeamHandler
 from beamplanner.auth import create_user
 from beamplanner.config import load_settings
-from beamplanner.storage import create_workspace, init_db, list_workspaces, session
+from beamplanner.storage import add_workspace_member, create_workspace, init_db, list_workspaces, session
 from tests.test_onboarding import FORM
+from tests.test_ui_workbench import _Doc
 
 
 class AdminHTTPTests(FormClient, unittest.TestCase):
@@ -76,6 +77,9 @@ class AdminHTTPTests(FormClient, unittest.TestCase):
         )
         self.assertEqual(status, 303)
         self.assertIn("/admin", location)
+        self.assertIn("用户 observer 已创建。", self.request(location)[2])
+        self.assertNotIn("用户 observer 已创建。", self.request(location)[2])
+        self.assertNotIn("untrusted-notice", self.request("/admin?msg=untrusted-notice")[2])
 
         status, location, _ = self.request(
             "/actions/admin_create_workspace",
@@ -91,15 +95,53 @@ class AdminHTTPTests(FormClient, unittest.TestCase):
 
     def test_admin_disables_member(self) -> None:
         self.login("admin", "admin123")
-        status, _, _ = self.request(
-            "/actions/admin_user_status",
-            {"csrf": self.csrf_at("/admin"), "user_id": self.member["id"], "status": "disabled"},
-        )
+        _, fields = self.disable_confirmation(self.request("/admin")[2])
+        stale = {key: value for key, value in fields.items() if key != "owner_impact"}
+        self.assertEqual(self.request("/actions/admin_user_status", stale)[0], 422)
+        status, _, _ = self.request("/actions/admin_user_status", fields)
         self.assertEqual(status, 303)
 
         self.cookie = ""
         status, _, _ = self.login("member", "member123")
         self.assertEqual(status, 422)
+
+    def disable_confirmation(self, html):
+        panel, = _Doc(html).by_id("confirm-disable-" + self.member["id"])
+        fields = {node.attrs["name"]: node.attrs["value"] for node in panel.walk() if node.tag == "input"}
+        return panel.deep_text(), fields
+
+    def test_disable_rechecks_handoff_after_another_tab_changes_owners(self):
+        station = "联合观测站"
+        with session(self.db_path) as db:
+            co_owner = create_user(db, "standby", "member123")
+            create_workspace(db, "station", station, simulation=True, user_id=self.member["id"], role="owner")
+            add_workspace_member(db, "station", co_owner["id"], "owner")
+        self.login("member", "member123")
+        member_cookie, self.cookie = self.cookie, ""
+        self.login("admin", "admin123")
+        admin_cookie = self.cookie
+        original, fields = self.disable_confirmation(self.request("/admin")[2])
+        self.assertNotIn(station, original)
+        change = {"csrf": self.csrf_at("/admin?view=workspaces"), "workspace": "station",
+                  "username": "standby", "role": "member"}
+        self.assertEqual(self.request("/actions/admin_change_member", change)[0], 303)
+        status, _, response = self.request("/actions/admin_user_status", fields)
+        self.assertEqual(status, 422)
+        self.assertIn("重新打开该账号的禁用确认", response)
+        revised, new_fields = self.disable_confirmation(response)
+        self.assertIn(station, revised)
+        self.assertNotEqual(fields["owner_impact"], new_fields["owner_impact"])
+        self.cookie = member_cookie
+        self.assertEqual(self.request("/account")[0], 200)
+        with session(self.db_path) as db:
+            self.assertEqual(db.execute("SELECT status FROM users WHERE id=?", (self.member["id"],)).fetchone()[0], "active")
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM audit_log WHERE action='user_disabled'").fetchone()[0], 0)
+        self.cookie = admin_cookie
+        self.assertEqual(self.request("/actions/admin_user_status", new_fields)[0], 303)
+        self.cookie = member_cookie
+        self.assertEqual(self.request("/account")[:2], (303, "/login"))
+        with session(self.db_path) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM audit_log WHERE action='user_disabled'").fetchone()[0], 1)
 
     def test_admin_and_business_boundaries_with_legacy_membership(self) -> None:
         with session(self.db_path) as db:

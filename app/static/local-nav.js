@@ -24,6 +24,26 @@
     if (!window.fetch || !window.AbortController || !history.pushState) return;
     const key = url => url.pathname + url.search;
     let rendered = key(location);
+    const initialView = rendered;
+    const account = document.querySelector("[data-account-view-fields] .topbar__user[href]");
+    const initialAccount = account && new URL(account.href);
+    function updateAccountReturn(url) {
+      if (!account) return;
+      if (key(url) === initialView) {
+        account.href = initialAccount.href;
+        return;
+      }
+      const origin = new URL("/", location.origin);
+      origin.searchParams.set("workspace", document.body.dataset.workspace);
+      origin.searchParams.set("tab", document.body.dataset.page);
+      const fields = document.body.dataset.accountViewFields.split(" ").filter(Boolean);
+      for (const field of fields) {
+        if (url.searchParams.has(field)) origin.searchParams.set(field, url.searchParams.get(field));
+      }
+      const target = new URL(initialAccount);
+      target.searchParams.set("return_to", key(origin));
+      account.href = target.href;
+    }
     let pending;
     // Keep each history entry's last viewed position, including scrolling after
     // a filter was opened. Native hash links retain their normal scroll behaviour.
@@ -74,6 +94,7 @@
         }
         commit();
         rendered = key(url);
+        updateAccountReturn(url);
         window.scrollTo(position[0], position[1]);
         if (!pop && after) after({url, trigger});
       } catch (error) {

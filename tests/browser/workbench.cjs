@@ -38,6 +38,11 @@ async function checkCatalogue(page) {
   await page.goto(base.href);
   const version = await page.locator("#catalog-results").getAttribute("data-catalog");
   assert.ok(version, "Load the seeded annual catalogue first");
+  const account = page.getByRole("link", {name: /账号设置/});
+  async function accountView() {
+    const accountURL = new URL(await account.getAttribute("href"), base);
+    return new URL(accountURL.searchParams.get("return_to"), base).searchParams;
+  }
   await page.evaluate(() => {
     window.originalNav = document.querySelector("#primary-nav");
     window.originalYear = document.querySelector("#window-year");
@@ -68,6 +73,7 @@ async function checkCatalogue(page) {
   release();
   await page.unrouteAll({behavior: "wait"});
   assert.equal(await page.locator(".cat-month[aria-current]").getAttribute("data-month"), second);
+  assert.equal((await accountView()).get("month"), second);
   assert.equal(new URL(page.url()).searchParams.get("view"), "windows");
 
   const search = page.locator(".cat-search input[type=search]");
@@ -78,8 +84,10 @@ async function checkCatalogue(page) {
   await page.goBack();
   await page.waitForFunction(() => !new URL(location.href).searchParams.has("q") &&
     document.querySelector(".cat-search input[type=search]").value === "");
+  assert.equal((await accountView()).get("q"), null);
   await page.goForward();
   await page.waitForFunction(() => document.querySelector(".cat-search input[type=search]").value === "no-matching-target");
+  assert.equal((await accountView()).get("q"), "no-matching-target");
   await page.locator(".cat-clear").click();
   await page.waitForFunction(() => document.querySelector("#catalog-results").dataset.month === "");
   await page.locator('[data-focus-key="next"]').click();
@@ -88,9 +96,34 @@ async function checkCatalogue(page) {
   assert.equal(await page.evaluate(() => originalNav === document.querySelector("#primary-nav") &&
     originalYear === document.querySelector("#window-year")), true);
   assert.equal(documents.length, 1, "filter actions and history must preserve the document");
+  await account.click();
+  await page.getByRole("link", {name: "返回工作台"}).click();
+  const returned = new URL(page.url()).searchParams;
+  assert.equal(returned.get("page"), "2", "Return to the same result page after changing filters");
+  assert.equal(returned.get("catalog"), version);
 }
 
 async function checkLayout(page) {
+  await page.evaluate(() => window.scrollTo(0, 0));
+  const identity = page.locator(".topbar__user span");
+  const name = await identity.textContent();
+  await identity.evaluate(el => { el.textContent = "台站联合观测值班组".repeat(6); });
+  for (const width of [1441, 1321, 1161, 991, 860, 390, 320]) {
+    await page.setViewportSize({width, height: 900});
+    const obstructed = await page.locator(".topbar :is(a,button,select):visible").evaluateAll(controls =>
+      controls.filter(control => {
+        const rect = control.getBoundingClientRect();
+        return !control.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+      }).map(control => control.textContent.trim()));
+    assert.deepEqual(obstructed, [], "Top navigation targets must remain reachable at " + width);
+    const drawings = await page.locator("#primary-nav svg").evaluateAll(icons => icons.map(icon => {
+      const ink = icon.getBBox();
+      return ink.width >= 16 && ink.height >= 16 && icon.getBoundingClientRect().width > 0;
+    }));
+    assert.deepEqual(drawings, [true, true, true, true], "Check all four icon footprints at " + width);
+  }
+  await identity.evaluate((el, text) => { el.textContent = text; }, name);
+  await page.setViewportSize({width: 1440, height: 900});
   const toggle = page.locator("#layout-toggle");
   await toggle.focus();
   await page.keyboard.press("Space");

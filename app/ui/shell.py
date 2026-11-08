@@ -42,7 +42,7 @@ def document(ctx: Mapping[str, Any], body: str) -> str:
 <link rel="stylesheet" href="/static/{page_css}.css">
 {creation_css}
 </head>
-<body class="app" data-workspace="{esc(workspace.get("id"))}" data-notification-cursor="{esc(ctx.get("notification_cursor") or 0)}" data-themes="{' '.join(THEMES)}" data-theme-default="{DEFAULT_THEME}" data-page="{esc(tab)}">
+<body class="app" data-workspace="{esc(workspace.get("id"))}" data-notification-cursor="{esc(ctx.get("notification_cursor") or 0)}" data-themes="{' '.join(THEMES)}" data-theme-default="{DEFAULT_THEME}" data-page="{esc(tab)}" data-account-view-fields="{esc(' '.join(ctx.get('account_view_fields', ())))}">
 <a class="skip-link" href="#content">跳到主要内容</a>
 {render_topbar(ctx)}
 <div class="app__main">

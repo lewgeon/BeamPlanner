@@ -47,6 +47,59 @@ async function login(page, base, username, password) {
   await page.getByRole("button", {name: "登录", exact: true}).click();
 }
 
+async function checkLoginErrors(page, base, folder) {
+  await page.goto(base + "/login");
+  const submit = page.getByRole("button", {name: "登录", exact: true});
+  const username = page.locator("#login-user");
+  const password = page.locator("#login-password");
+  await submit.click();
+  assert.equal(await username.getAttribute("aria-invalid"), "true");
+  assert.equal(await password.getAttribute("aria-invalid"), "true");
+  await username.fill("station_admin");
+  await submit.click();
+  await page.waitForFunction(() => document.activeElement?.id === "login-password", null, {timeout: 5000});
+  await password.fill("intentionally-wrong");
+  await submit.click();
+  await page.getByText(/用户名或密码不正确/).waitFor();
+  assert.equal(await username.inputValue(), "station_admin");
+  assert.equal(await password.inputValue(), "");
+  await snapshot(page, folder, "login-error");
+  const requests = [];
+  page.on("request", req => { if (req.isNavigationRequest()) requests.push(req.method()); });
+  await page.reload();
+  assert.ok(requests.includes("GET") && !requests.includes("POST"));
+  assert.equal(await page.getByText(/用户名或密码不正确/).count(), 0);
+}
+
+async function checkEdgeReveal(page, base, scriptsEnabled) {
+  if (!/msedge\.exe$/i.test(process.env.BEAM_CHROMIUM || "")) return;
+  await page.goto(base + "/login");
+  const password = page.locator("#login-password");
+  await password.click();
+  await password.pressSequentially("test-only");
+  // The built-in eye lives inside Edge's user-agent shadow tree.
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    await cdp.send("DOM.enable");
+    await cdp.send("CSS.enable");
+    const {root} = await cdp.send("DOM.getDocument", {depth: -1, pierce: true});
+    function revealNode(node) {
+      if (node.attributes?.includes("-ms-reveal")) return node;
+      for (const child of [...(node.children || []), ...(node.shadowRoots || [])]) {
+        const match = revealNode(child);
+        if (match) return match;
+      }
+    }
+    const reveal = revealNode(root);
+    assert.ok(reveal, "Expected Edge's native password reveal control");
+    const {computedStyle} = await cdp.send("CSS.getComputedStyleForNode", {nodeId: reveal.nodeId});
+    assert.equal(computedStyle.find(style => style.name === "display").value === "none", scriptsEnabled);
+    assert.equal(await page.getByRole("button", {name: "显示密码"}).isVisible(), scriptsEnabled);
+  } finally {
+    await cdp.detach();
+  }
+}
+
 async function checkAccounts(browser, base, password, folder, viewport) {
   const admin = await browser.newPage({viewport});
   const member = await browser.newPage({viewport});
@@ -60,10 +113,13 @@ async function checkAccounts(browser, base, password, folder, viewport) {
       }
     });
   }
-  await admin.goto(base + "/login");
+  await checkEdgeReveal(admin, base, true);
+  await checkLoginErrors(admin, base, folder);
   await snapshot(admin, folder, "login");
   await admin.getByRole("button", {name: "显示密码"}).click();
   assert.equal(await admin.locator("input[name=password]").getAttribute("type"), "text");
+  await admin.getByRole("button", {name: "隐藏密码"}).click();
+  assert.equal(await admin.locator("input[name=password]").getAttribute("type"), "password");
   await login(admin, base, "station_admin", password);
   await admin.getByRole("heading", {name: "账号管理"}).waitFor();
   for (const name of ["observer_lin", "observer_lyu"]) {
@@ -78,6 +134,17 @@ async function checkAccounts(browser, base, password, folder, viewport) {
   assert.equal(await admin.locator("tbody tr").filter({hasText: "值班调度员"}).count(), 2);
   assert.equal(await admin.locator("tr").filter({hasText: "station_admin"}).locator("form, details").count(), 0);
   await snapshot(admin, folder, "accounts");
+  await admin.locator("summary").filter({hasText: "创建业务账号"}).click();
+  const draft = admin.locator('[action="/actions/admin_create_user"]');
+  await draft.locator("[name=username]").fill("observer_lin");
+  await admin.getByRole("link", {name: /^已禁用/}).click();
+  await admin.waitForFunction(() => document.querySelector('[action="/actions/admin_create_user"] [name=status_filter]').value === "disabled");
+  assert.equal(await draft.locator("[name=username]").inputValue(), "observer_lin");
+  await draft.locator("[name=password]").fill(password);
+  await draft.getByRole("button", {name: "创建账号"}).click();
+  assert.match(await admin.locator(".admin-filters [aria-current]").innerText(), /已禁用/);
+  assert.equal(await draft.locator("[name=username]").inputValue(), "observer_lin");
+  assert.equal(await draft.locator("[name=password]").inputValue(), "");
 
   await login(member, base, "observer_lin", password);
   await member.getByRole("heading", {name: "设置新密码"}).waitFor();
@@ -105,34 +172,109 @@ async function checkAccounts(browser, base, password, folder, viewport) {
   assert.ok(!choices.some(text => text.includes("station_admin")));
   await owners.selectOption("observer_lyu");
   await create.getByRole("button", {name: "创建工作区"}).click();
-  const space = admin.locator("details").filter({has: admin.locator("summary strong", {hasText: "月面与近地目标观测站"})});
+  const space = admin.locator(".admin-workspace").filter({hasText: "月面与近地目标观测站"});
   const expandSpace = async () => {
     if (await space.getAttribute("open") === null) await space.locator(":scope > summary").click();
   };
+  const manageMembers = space.locator(":scope > summary");
+  await manageMembers.dblclick();
+  assert.equal(await admin.evaluate(() => window.getSelection().toString()), "");
+  await manageMembers.locator(".admin-action").dblclick();
+  assert.equal(await admin.evaluate(() => window.getSelection().toString()), "");
   await expandSpace();
   const add = space.locator('form[action="/actions/admin_add_member"]');
   await add.locator("select[name=username]").selectOption("observer_lin");
   await add.getByRole("button", {name: "添加成员"}).click();
-  await expandSpace();
   const stationMember = space.locator("li").filter({hasText: "observer_lin"});
   await stationMember.waitFor();
+  const memberName = stationMember.locator(":scope > span").first();
+  await memberName.scrollIntoViewIfNeeded();
+  const word = await memberName.evaluate(el => {
+    const text = el.firstChild;
+    const range = document.createRange();
+    const start = text.textContent.indexOf("值班调度员");
+    range.setStart(text, start);
+    range.setEnd(text, start + 5);
+    const box = range.getBoundingClientRect();
+    return {x: box.x, end: box.right, y: box.y + box.height / 2};
+  });
+  await admin.mouse.move(word.x + 1, word.y);
+  await admin.mouse.down();
+  await admin.mouse.move(word.end - 1, word.y, {steps: 6});
+  await admin.mouse.up();
+  assert.equal(await admin.evaluate(() => window.getSelection().toString()), "值班调度员");
+  await admin.evaluate(() => window.getSelection().removeAllRanges());
   await snapshot(admin, folder, "workspaces");
+  const savedSpace = new URL(admin.url()).searchParams.get("expanded");
+  assert.ok(savedSpace);
+  await admin.getByRole("link", {name: /账号设置/}).click();
+  await admin.getByRole("link", {name: "返回平台管理"}).click();
+  assert.equal(new URL(admin.url()).searchParams.get("expanded"), savedSpace);
+  assert.notEqual(await space.getAttribute("open"), null);
 
   await member.goto(base + "/");
   await member.getByRole("heading", {name: "年度机会目录"}).waitFor();
+  if (viewport.width === desktop.width) {
+    const tools = member.locator(".shell-tools");
+    const layout = tools.locator("#layout-toggle");
+    const identity = tools.getByRole("link", {name: /账号设置/});
+    const logout = tools.getByRole("button", {name: "退出登录"});
+    const positions = await Promise.all([layout, identity, logout].map(control => control.boundingBox()));
+    assert.ok(positions[0].x < positions[1].x && positions[1].x < positions[2].x);
+    await layout.click();
+    assert.equal(await member.locator("html").getAttribute("data-nav-layout"), "side");
+    await layout.click();
+  }
+  const navIcons = await member.locator("#primary-nav a svg").evaluateAll(nodes => nodes.map(svg => {
+    const box = svg.getBoundingClientRect(), drawing = svg.getBBox();
+    return {width: box.width, height: box.height, drawingHeight: drawing.height};
+  }));
+  assert.equal(navIcons.length, 4);
+  assert.equal(new Set(navIcons.map(icon => [icon.width, icon.height].join("x"))).size, 1);
+  assert.ok(navIcons.every(icon => icon.drawingHeight >= 16), JSON.stringify(navIcons));
+  await member.getByRole("link", {name: "设备日程", exact: true}).click();
+  const scheduleURL = new URL(member.url());
+  await member.getByRole("link", {name: /账号设置/}).click();
+  await member.getByRole("heading", {name: "账号设置"}).waitFor();
+  assert.equal(await member.locator('[action="/actions/logout"]').count(), 0);
+  assert.equal(await member.locator('[name="current_password"]').isVisible(), false);
+  await snapshot(member, folder, "account-settings");
+  await member.locator("summary").filter({hasText: "更改密码"}).click();
+  assert.equal(await member.locator('[name="current_password"]').isVisible(), true);
+  await member.locator('[name="current_password"]').fill("incorrect-current-password");
+  await member.locator('[name="new_password"]').fill("test-proposed-password");
+  await member.locator('[name="confirm_password"]').fill("test-proposed-password");
+  await member.getByRole("button", {name: "保存新密码"}).click();
+  await member.getByText("当前密码不正确", {exact: true}).waitFor();
+  assert.equal(await member.locator('[name="current_password"]').isVisible(), true);
+  assert.equal(await member.locator('[name="new_password"]').inputValue(), "");
+  await member.locator("summary").filter({hasText: "更改密码"}).click();
+  await member.locator('[name="display_name"]').fill("夜班调度员");
+  await member.locator('form[action="/actions/account_name"] button[type=submit]').click();
+  await member.getByRole("link", {name: "返回工作台"}).click();
+  assert.equal(new URL(member.url()).searchParams.get("workspace"), scheduleURL.searchParams.get("workspace"));
+  assert.equal(new URL(member.url()).searchParams.get("tab"), "schedule");
   await stationMember.getByRole("button", {name: /设为负责人/}).click();
-  await expandSpace();
   await stationMember.getByRole("button", {name: /改为成员/}).click();
-  await expandSpace();
-  await stationMember.locator("summary").click();
-  await stationMember.getByRole("button", {name: "确认移出"}).click();
+  await stationMember.getByRole("link", {name: /^移出/}).click();
+  await admin.getByRole("dialog").getByRole("button", {name: "确认移出"}).click();
   await member.goto(base + "/");
   await member.getByRole("heading", {name: "等待分配工作区"}).waitFor();
   assert.equal(await member.locator('[name="workspace_name"]').count(), 0);
   await admin.getByRole("link", {name: "账号", exact: true}).click();
+  const owner = admin.locator("tbody tr").filter({hasText: "observer_lyu"});
+  const disableOwner = owner.getByRole("link", {name: /^禁用/});
+  await disableOwner.click();
+  const dialog = admin.getByRole("dialog");
+  await dialog.getByText("月面与近地目标观测站", {exact: true}).waitFor();
+  assert.equal(await dialog.evaluate(el => el.contains(document.activeElement) && document.activeElement.textContent.trim() === "取消"), true);
+  await snapshot(admin, folder, "disable-owner");
+  await admin.keyboard.press("Escape");
+  assert.equal(await dialog.count(), 0);
+  assert.equal(await disableOwner.evaluate(el => el === document.activeElement), true);
   const row = admin.locator("tbody tr").filter({hasText: "observer_lin"});
-  await row.locator("summary").click();
-  await row.getByRole("button", {name: "确认禁用"}).click();
+  await row.getByRole("link", {name: /^禁用/}).click();
+  await dialog.getByRole("button", {name: "确认禁用"}).click();
   assert.match(await row.innerText(), /已禁用/);
   await member.goto(base + "/");
   await member.getByRole("heading", {name: "账号登录"}).waitFor();
@@ -155,6 +297,8 @@ async function checkAccounts(browser, base, password, folder, viewport) {
   await admin.getByText("𠮷".repeat(60), {exact: true}).waitFor();
 
   const plain = await browser.newPage({viewport, javaScriptEnabled: false});
+  await checkEdgeReveal(plain, base, false);
+  await checkLoginErrors(plain, base, null);
   await login(plain, base, "observer_lyu", password);
   await plain.locator("[name=new_password]").fill(password + "-owner");
   await plain.locator("[name=confirm_password]").fill(password + "-owner");
@@ -167,6 +311,24 @@ async function checkAccounts(browser, base, password, folder, viewport) {
   await profile.getByRole("button", {name: "保存设备配置"}).click();
   await plain.getByRole("heading", {name: "设备能力", exact: true}).waitFor();
   assert.match(await plain.locator("main").innerText(), /8\.56\s*GHz/);
+
+  const plainAdmin = await browser.newPage({viewport, javaScriptEnabled: false});
+  await login(plainAdmin, base, "station_admin", password);
+  await plainAdmin.getByRole("link", {name: /^已启用/}).click();
+  const ownerRow = plainAdmin.locator("tbody tr").filter({hasText: "observer_lyu"});
+  await ownerRow.getByRole("link", {name: /^禁用/}).click();
+  const warning = plainAdmin.locator(".admin-confirm:target");
+  await warning.getByText("月面与近地目标观测站", {exact: true}).waitFor();
+  await warning.getByRole("link", {name: "取消"}).click();
+  assert.equal(await warning.count(), 0);
+  await ownerRow.getByRole("link", {name: /^禁用/}).click();
+  await warning.getByRole("button", {name: "确认禁用"}).click();
+  assert.equal(new URL(plainAdmin.url()).searchParams.get("status"), "active");
+  assert.equal(await ownerRow.count(), 0);
+  await plainAdmin.getByRole("link", {name: /^已禁用/}).click();
+  await ownerRow.getByRole("button", {name: /^启用/}).click();
+  assert.equal(new URL(plainAdmin.url()).searchParams.get("status"), "disabled");
+  assert.equal(await ownerRow.count(), 0);
 }
 
 async function checkSize(viewport) {

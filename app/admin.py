@@ -11,6 +11,8 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
 
+from .ownership import disable_snapshot, sole_owner_workspaces
+
 from beamplanner.auth import (
     create_user,
     get_user,
@@ -84,6 +86,8 @@ def set_user_status_as_admin(
     actor_id: str,
     user_id: str,
     status: str,
+    *,
+    expected_impact: str | None = None,
 ) -> dict[str, Any]:
     with _admin_write(connection, actor_id):
         if status not in STATUS_VALUES:
@@ -94,6 +98,10 @@ def set_user_status_as_admin(
         if target["role"] != "member":
             raise ValueError("平台管理页面仅可启用或停用业务账号")
         if target["status"] != status:
+            if status == "disabled" and expected_impact is not None:
+                affected = sole_owner_workspaces(list_all_workspaces(connection)).get(user_id, [])
+                if disable_snapshot(user_id, affected) != expected_impact:
+                    raise ValueError("请重新打开该账号的禁用确认，核对当前需要交接的工作区。")
             set_user_status(connection, user_id, status)
             audit(connection, None, "user", user_id, f"user_{status}", actor_id, target["username"])
             target["status"] = status

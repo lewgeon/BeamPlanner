@@ -2,6 +2,35 @@
   const password = document.getElementById("login-password");
   const toggle = document.getElementById("password-toggle");
   if (password && toggle) {
+    const username = document.getElementById("login-user");
+    const fields = [username, password];
+
+    function setError(input, message) {
+      const error = document.getElementById(input.id + "-error");
+      error.textContent = message;
+      error.hidden = !message;
+      if (message) input.setAttribute("aria-invalid", "true");
+      else input.removeAttribute("aria-invalid");
+    }
+
+    for (const input of fields) {
+      input.addEventListener("input", () => setError(input, ""));
+    }
+    password.form.addEventListener("submit", event => {
+      setError(username, username.value.trim() ? "" : "请输入用户名。");
+      setError(password, password.value ? "" : "请输入密码。");
+      const invalid = fields.find(input => input.hasAttribute("aria-invalid"));
+      if (invalid) {
+        event.preventDefault();
+        invalid.focus();
+        return;
+      }
+      // Hand a password field to the browser's credential manager even after showing it.
+      password.type = "password";
+      toggle.textContent = "显示";
+      toggle.setAttribute("aria-label", "显示密码");
+    });
+
     toggle.hidden = false;
     toggle.addEventListener("click", () => {
       const revealing = password.type === "password";

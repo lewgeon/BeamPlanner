@@ -63,6 +63,7 @@ from .admin import (
     set_user_status_as_admin,
 )
 from .accounts import LoginThrottled, check_login, login_source, update_own_account
+from .feedback import remember_feedback, take_feedback
 from .onboarding import WorkspaceAlreadyAssigned, create_profile, create_station
 from .render import render_page
 from .equipment_edit import save_equipment_edit
@@ -77,7 +78,7 @@ from .ui.pages.schedule import render_calendar, render_schedule_view
 
 STATIC = Path(__file__).resolve().parent / "static"
 STATIC_TYPES = {
-    **{f"/static/{name}.css": "text/css; charset=utf-8" for name in ("theme", "style", "catalog", "operations", "equipment", "login", "onboarding", "admin")},
+    **{f"/static/{name}.css": "text/css; charset=utf-8" for name in ("theme", "style", "catalog", "operations", "equipment", "login", "account", "onboarding", "admin")},
     **{f"/static/{name}.js": "application/javascript; charset=utf-8"
        for name in ("app", "admin", "entry", "layout", "local-nav", "catalog", "operations")},
     "/static/desktop.webmanifest": "application/manifest+json",
@@ -88,6 +89,13 @@ STATIC_TYPES = {
 _CSRF_SECRET = secrets.token_bytes(32)
 MAX_BODY = 1_048_576
 CATALOG_FILTERS = ("month", "track", "page", "view", "q")
+WORKBENCH_VIEW_FIELDS = {
+    "catalog": ("catalog", *CATALOG_FILTERS),
+    "schedule": ("version", "preview", "agenda_month"),
+    "events": ("event",),
+    "proposal": ("proposal",),
+    "equipment": ("edit",),
+}
 COOKIE_NAME = "beam_session"
 
 
@@ -110,6 +118,36 @@ def _landing(connection: Any, user: dict[str, Any] | None) -> str:
     if user["role"] == "admin":
         return "/admin"
     return "/" if list_workspaces(connection, user["id"]) else "/onboarding"
+
+
+def _workbench_location(workspace: str, tab: str, fields: dict[str, list[str]]) -> str:
+    params = {"workspace": workspace, "tab": tab}
+    for key in (*WORKBENCH_VIEW_FIELDS[tab], "theme"):
+        if fields.get(key):
+            params[key] = fields[key][0]
+    return "/?" + urllib.parse.urlencode(params)
+
+
+def _account_back(connection: Any, user: dict[str, Any], origin: str) -> str:
+    """Rebuild a return link from the user's current access and known navigation fields."""
+    landing = _landing(connection, user)
+    path, _, search = origin.partition("?")
+    if path != landing:
+        return landing
+    query = urllib.parse.parse_qs(search)
+    fields = {key: values[0] for key, values in query.items()}
+    if path == "/":
+        workspace, tab = fields.get("workspace", ""), fields.get("tab", "")
+        if tab in WORKBENCH_VIEW_FIELDS and is_member(connection, workspace, user["id"]):
+            return _workbench_location(workspace, tab, query)
+    if path == "/admin" and fields.get("view") in {"users", "workspaces", "audit"}:
+        view = {"view": fields["view"]}
+        if view["view"] == "users" and fields.get("status") in {"active", "disabled"}:
+            view["status"] = fields["status"]
+        if view["view"] == "workspaces" and fields.get("expanded"):
+            view["expanded"] = fields["expanded"]
+        return "/admin?" + urllib.parse.urlencode(view)
+    return landing
 
 
 def _catalog_proposals(connection: Any, workspace_id: str, catalog_id: str) -> list[dict[str, Any]]:
@@ -175,26 +213,42 @@ class BeamHandler(BaseHTTPRequestHandler):
             f"{COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0",
         )
 
+    def _redirect_login_error(self, username: str, status: int, **messages: str) -> None:
+        # Never retain passwords or arbitrarily large submitted names between requests.
+        attempt = remember_feedback(_form_token(self._session_token()), "/login", status=status,
+                                    username=username if len(username) <= 256 else "", **messages)
+        self._redirect("/login?attempt=" + attempt)
+
+    def _show_login(self, attempt: str) -> None:
+        cookie = self._session_token()
+        nonce = cookie or secrets.token_urlsafe(32)
+        csrf = _form_token(nonce)
+        feedback = take_feedback(csrf, "/login", attempt)
+        if feedback:
+            self._send_html(render_login(csrf, **feedback.fields), status=feedback.status)
+        else:
+            self._send_html(render_login(csrf), session_cookie=nonce if not cookie else "")
+
     def _login(self, form: dict[str, str]) -> None:
         username = (form.get("username") or "").strip()
         password = form.get("password") or ""
+        if not username or not password:
+            self._redirect_login_error(username, 422, username_error="" if username else "请输入用户名。",
+                                       password_error="" if password else "请输入密码。")
+            return
         with session(self.settings.db_path) as connection:
             try:
                 source = login_source(self.client_address[0], self.settings.trusted_proxy, self.headers.get("X-Real-IP", ""))
                 user = check_login(connection, source, username, password)
             except LoginThrottled:
-                self._send_html(render_login(_form_token(self._session_token()), username=username,
-                                             error="登录尝试过于频繁，请在五分钟后重试。"), status=429)
+                self._redirect_login_error(username, 429, notice="登录尝试过于频繁，请在五分钟后重试。")
                 return
             if user:
                 revoke_session(connection, self._session_token())
                 token, _ = create_session(connection, user["id"])
                 location = _landing(connection, user)
         if not user:
-            self._send_html(
-                render_login(_form_token(self._session_token()), username=username, error="用户名或密码不正确。"),
-                status=422,
-            )
+            self._redirect_login_error(username, 422, password_error="用户名或密码不正确。")
             return
         self.send_response(303)
         self._set_session_cookie(token)
@@ -287,6 +341,7 @@ class BeamHandler(BaseHTTPRequestHandler):
                         user["id"],
                         form.get("user_id", ""),
                         form.get("status", ""),
+                        expected_impact=form.get("owner_impact", ""),
                     )
                     message = f'用户 {updated["username"]} 状态已更新。'
                 elif action == "admin_create_workspace":
@@ -321,9 +376,16 @@ class BeamHandler(BaseHTTPRequestHandler):
             return
         except (ValueError, KeyError) as exc:
             draft = {key: form[key] for key in ("username", "display_name", "workspace", "name", "owner", "role", "user_id", "status") if key in form}
-            self._admin_page(user, view, status=422, action=action, draft=draft, msg=str(exc), msg_level="error")
+            self._admin_page(user, view, status=422, action=action, draft=draft, msg=str(exc), msg_level="error",
+                             status_filter=form.get("status_filter", "all"))
             return
-        self._redirect("/admin?" + urllib.parse.urlencode({"view": view, "msg": message}))
+        ticket = remember_feedback(_form_token(self._session_token()), "/admin", message=message)
+        target = {"view": view, "notice": ticket}
+        if action == "admin_user_status" and form.get("status_filter") in {"active", "disabled"}:
+            target["status"] = form["status_filter"]
+        if action in {"admin_add_member", "admin_change_member", "admin_remove_member"}:
+            target["expanded"] = form["workspace"]
+        self._redirect("/admin?" + urllib.parse.urlencode(target))
 
     def _admin_page(self, user: dict[str, Any], view: str, *, status: int = 200, **feedback: Any) -> None:
         with session(self.settings.db_path, read_snapshot=True) as connection:
@@ -350,13 +412,18 @@ class BeamHandler(BaseHTTPRequestHandler):
                 if previous["must_change_password"]:
                     location = _landing(db, {**previous, "must_change_password": False})
                 else:
-                    location = "/account?updated=" + ("password" if rotated else "name")
+                    message = "密码已更新，其他会话已退出。" if rotated else "显示名已保存。"
+                    ticket = remember_feedback(_form_token(rotated or cookie), "/account", message=message)
+                    params = {"notice": ticket}
+                    if form.get("return_to"):
+                        params["return_to"] = _account_back(db, previous, form["return_to"])
+                    location = "/account?" + urllib.parse.urlencode(params)
         except PermissionError:
             self._redirect("/")
             return
         except ValueError as exc:
             with session(self.settings.db_path) as db:
-                back = _landing(db, user)
+                back = _account_back(db, user, form.get("return_to", ""))
             self._send_html(render_account(user, _form_token(cookie), back=back, error=str(exc),
                                            section="password" if action == "account_password" else "name",
                                            draft_name=form.get("display_name")), status=422)
@@ -390,9 +457,7 @@ class BeamHandler(BaseHTTPRequestHandler):
                 self._redirect(landing)
                 return
             if landing == "/login":
-                cookie = self._session_token()
-                nonce = cookie or secrets.token_urlsafe(32)
-                self._send_html(render_login(_form_token(nonce)), session_cookie=nonce if not cookie else "")
+                self._show_login(query.get("attempt", [""])[0])
                 return
             if landing == "/onboarding":
                 self._send_html(render_onboarding(_form_token(self._session_token()), username=user["username"],
@@ -414,15 +479,18 @@ class BeamHandler(BaseHTTPRequestHandler):
                     self._redirect("/login")
                     return
                 if parsed.path == "/account":
-                    messages = {"name": "显示名已保存。", "password": "密码已更新，其他会话已退出。"}
-                    self._send_html(render_account(user, _form_token(self._session_token()), back=_landing(connection, user),
-                                                   message=messages.get(query.get("updated", [""])[0], "")))
+                    back = _account_back(connection, user, query.get("return_to", [""])[0])
+                    csrf = _form_token(self._session_token())
+                    notice = take_feedback(csrf, "/account", query.get("notice", [""])[0])
+                    self._send_html(render_account(user, csrf, back=back, message=notice.fields["message"] if notice else ""))
                     return
             if user["must_change_password"]:
                 self._redirect("/account")
                 return
-            self._admin_page(user, query.get("view", ["users"])[0], msg=query.get("msg", [""])[0],
-                             status_filter=query.get("status", ["all"])[0])
+            notice = take_feedback(_form_token(self._session_token()), "/admin", query.get("notice", [""])[0])
+            self._admin_page(user, query.get("view", ["users"])[0], msg=notice.fields["message"] if notice else "",
+                             status_filter=query.get("status", ["all"])[0],
+                             expanded_workspace=query.get("expanded", [""])[0])
             return
         if parsed.path in STATIC_TYPES:
             name = parsed.path.rsplit("/", 1)[-1]
@@ -713,7 +781,7 @@ class BeamHandler(BaseHTTPRequestHandler):
             unread = unread_notifications(connection, workspace_id)
             cursor = max((item["id"] for item in notifications), default=0)
         tab = (query.get("tab", ["catalog"])[0] or "catalog").strip()
-        if tab not in {"equipment", "catalog", "events", "proposal", "schedule"}:
+        if tab not in WORKBENCH_VIEW_FIELDS:
             tab = "catalog"
         if tab == "catalog" and requested_catalog and (catalog or {}).get("id") != requested_catalog:
             message, level = "指定的目录版本不可用。此页显示当前工作区的最新目录。", "warn"
@@ -732,6 +800,8 @@ class BeamHandler(BaseHTTPRequestHandler):
             "csrf": _form_token(self._session_token()),
             "workspaces": workspaces,
             "workspace": workspace,
+            "account_origin": _workbench_location(workspace_id, tab, query),
+            "account_view_fields": (*WORKBENCH_VIEW_FIELDS[tab], "theme"),
             "tab": tab,
             "edit_equipment": query.get("edit", [""])[0] == "1",
             **{key: query.get(key, [""])[0] for key in (*CATALOG_FILTERS, "agenda_month")},
