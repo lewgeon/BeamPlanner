@@ -50,7 +50,10 @@ class EquipmentFileTests(unittest.TestCase):
 
     def test_missing_profile_shows_config_route_without_fake_limits(self):
         page = render({"profile": None})
-        self.assertIn("actions/equipment/create", page)
+        self.assertIn('action="/actions/equipment_create"', page)
+        fields = _FormFields(page).inputs
+        self.assertEqual(fields["frequency_ghz"]["value"], "")
+        self.assertEqual(fields["frequency_ghz"]["data-example"], "8.56")
         self.assertIn("创建设备配置", page)
         self.assertNotIn("eq-plot__limit", page)
 

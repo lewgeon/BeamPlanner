@@ -3,17 +3,17 @@ from __future__ import annotations
 
 import threading
 import unittest
-from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
-from urllib.parse import urlencode, urlsplit, parse_qs
+from urllib.parse import urlsplit, parse_qs
 
 from tests.support import TempV2
 from tests.test_ui_workbench import _Doc
-from app.server import BeamHandler, CSRF_TOKEN
+from tests.http_forms import FormClient
+from app.server import BeamHandler
 from beamplanner.storage import latest_catalog, latest_schedule, list_proposals, session
 
 
-class WorkbenchHTTPTests(unittest.TestCase):
+class WorkbenchHTTPTests(FormClient, unittest.TestCase):
     def setUp(self):
         self.temp = TempV2(target_count=8)
         self.addCleanup(self.temp.cleanup)
@@ -21,24 +21,13 @@ class WorkbenchHTTPTests(unittest.TestCase):
             def log_message(self, *args):
                 pass
         Handler.settings = self.temp.settings
-        Handler._user = self.temp.user
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         worker = threading.Thread(target=self.server.serve_forever, daemon=True)
         worker.start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
         self.workspace = self.temp.settings.default_workspace
-
-    def request(self, path, fields=None):
-        conn = HTTPConnection(*self.server.server_address, timeout=20)
-        try:
-            conn.request("GET" if fields is None else "POST", path,
-                         body=None if fields is None else urlencode(fields),
-                         headers={"Content-Type": "application/x-www-form-urlencoded"})
-            response = conn.getresponse()
-            return response.status, response.getheader("Location"), response.read().decode()
-        finally:
-            conn.close()
+        self.assertEqual(self.sign_in(self.temp.user["username"], self.temp.password)[0], 303)
 
     def test_edit_uses_form_units_invalidates_open_preview_and_builds_new_catalogue(self):
         ok, _, home = self.request("/")
@@ -51,7 +40,7 @@ class WorkbenchHTTPTests(unittest.TestCase):
             self.assertTrue(any(p["duration_s"] > 300 for p in proposals))
             selected = next(p for p in proposals if p["ranking_mode"] == "utility")
 
-        fields = {"workspace": self.workspace, "csrf": CSRF_TOKEN}
+        fields = {"workspace": self.workspace, "csrf": self.csrf_at("/")}
         status, location, _ = self.request("/actions/preview", {**fields, "proposal_id": selected["id"]})
         self.assertEqual(status, 303)
         preview_id = parse_qs(urlsplit(location).query)["preview"][0]

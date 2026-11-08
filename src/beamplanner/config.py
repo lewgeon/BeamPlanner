@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import tomllib
+from ipaddress import ip_address
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -60,6 +61,7 @@ class Settings:
     redis_url: str
     obs_bucket: str
     live_sources: bool
+    trusted_proxy: str = ""
 
     @property
     def llm_enabled(self) -> bool:
@@ -72,6 +74,7 @@ class Settings:
 
 def load_settings() -> Settings:
     _read_dotenv(PROJECT_ROOT / ".env")
+    proxy = _env("BEAM_TRUSTED_PROXY")
     return Settings(
         host=_env("BEAM_HOST", "127.0.0.1"),
         port=int(_env("BEAM_PORT", "8000")),
@@ -92,6 +95,7 @@ def load_settings() -> Settings:
         redis_url=_env("BEAM_REDIS_URL"),
         obs_bucket=_env("BEAM_OBS_BUCKET"),
         live_sources=_env_bool("BEAM_ALLOW_LIVE_SOURCES", False),
+        trusted_proxy=str(ip_address(proxy)) if proxy else "",
     )
 
 

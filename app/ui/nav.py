@@ -62,20 +62,27 @@ def _primary_nav(ctx: Mapping[str, Any]) -> str:
     return f'<nav id="primary-nav" class="primary-nav" aria-label="主导航">{links}</nav>'
 
 
+def account_controls(user: Mapping[str, Any], csrf: str, *, current: bool = False) -> str:
+    username = str(user.get("username") or "")
+    label = esc(user.get("display_name") or username)
+    if current:
+        identity = f'<span class="topbar__user" title="{esc(username)}">{label}</span>'
+    else:
+        identity = (f'<a class="topbar__user" href="/account" title="{esc(username)} · 账号设置" '
+                    f'aria-label="{label}，账号设置">{label}</a>')
+    return (
+        f'{identity}<form class="topbar__logout" method="post" action="/actions/logout">'
+        f'<input type="hidden" name="csrf" value="{esc(csrf)}">'
+        '<button class="btn btn--sm" type="submit">退出</button></form>'
+    )
+
+
 def render_topbar(ctx: Mapping[str, Any]) -> str:
     workspace = ctx.get("workspace") or {}
     workspaces = ctx.get("workspaces") or []
     tab = ctx.get("tab") or DEFAULT_TAB
     user = ctx.get("user") or {}
-    user_block = ""
-    if user:
-        label = user.get("display_name") or user.get("username") or ""
-        user_block = (
-            f'<span class="topbar__user" title="当前账号">{esc(label)}</span>'
-            '<form class="topbar__logout" method="post" action="/actions/logout">'
-            f'<input type="hidden" name="csrf" value="{esc(ctx.get("csrf"))}">'
-            '<button class="btn btn--sm" type="submit">退出</button></form>'
-        )
+    user_block = account_controls(user, ctx.get("csrf") or "") if user else ""
     switcher = ""
     if len(workspaces) > 1:
         options = "".join(

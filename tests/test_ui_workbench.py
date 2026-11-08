@@ -231,7 +231,9 @@ class UIWorkbenchTests(unittest.TestCase):
 
                 brand, = doc.by_class("brand")
                 self.assertFalse(any(node.tag == "a" for node in brand.walk()))
-                self.assertEqual(len([n for n in topbars[0].walk() if n.tag == "a"]), 4)
+                self.assertEqual(len([n for n in nav[0].walk() if n.tag == "a"]), 4)
+                tools, = doc.by_class("shell-tools")
+                self.assertEqual([n.attrs["href"] for n in tools.walk() if n.tag == "a"], ["/account"])
 
     # ② 导航分组与未读角标
     def test_primary_navigation_and_unread(self) -> None:

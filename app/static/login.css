@@ -1,98 +1,83 @@
-/* Login surfaces reuse theme tokens; no inline styles or scripts. */
 body.login {
-  margin: 0;
   min-height: 100vh;
+  min-height: 100dvh;
   display: grid;
   place-items: center;
-  background: var(--paper);
-  color: var(--ink);
-  font-family: var(--sans);
+  padding: 28px 16px;
+  background: var(--chrome);
 }
-
 .login__panel {
-  width: min(360px, calc(100vw - 48px));
-  padding: 28px 26px;
+  width: min(100%, 440px);
+  border: 1px solid #cbd5db;
+  border-radius: 9px;
+  overflow: hidden;
   background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: 8px;
 }
-
-.login__brand {
-  font-size: 12px;
-  letter-spacing: 0.08em;
-  color: var(--muted);
-  text-transform: uppercase;
-}
-
-.login__title {
-  margin: 10px 0 4px;
-  font-size: 26px;
-  font-weight: 600;
-}
-
-.login__lede {
-  margin: 0 0 20px;
-  color: var(--muted);
-  font-size: 14px;
-}
-
-.login__error {
-  margin: 0 0 16px;
-  padding: 8px 10px;
-  border: 1px solid var(--bad);
-  border-radius: 4px;
-  color: var(--bad);
-  background: var(--surface);
+.login__identity {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 6px 12px;
+  padding: 18px clamp(22px, 4vw, 36px);
+  background: var(--night);
+  color: #d4dde1;
   font-size: 13px;
 }
-
-.login__field {
-  display: block;
-  margin-bottom: 14px;
-}
-
-.login__field span {
-  display: block;
-  margin-bottom: 6px;
+.login__identity .brand { color: #fff; font-size: 21px; }
+.login__content { padding: 30px clamp(22px, 4vw, 36px) 26px; }
+.login__content .page__title { font-size: 28px; margin-bottom: 22px; }
+.login__form { display: grid; gap: 17px; }
+.login__field { display: grid; gap: 6px; min-width: 0; }
+.login__field label { font-weight: 550; }
+.login__field .input { width: 100%; min-width: 0; height: 43px; padding: 7px 12px; font-size: 16px; }
+.login__field .input:focus-visible { border-color: var(--accent); outline: 2px solid var(--accent-soft); outline-offset: 0; }
+.login__password { position: relative; }
+.login__password:has(button:not([hidden])) input { padding-right: 60px; }
+.login__password button {
+  position: absolute;
+  inset: 4px 4px 4px auto;
+  min-width: 46px;
+  padding: 2px 7px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
   color: var(--muted);
-  font-size: 13px;
-}
-
-.login__field input {
-  width: 100%;
-  box-sizing: border-box;
-  padding: 9px 10px;
-  border: 1px solid var(--line-strong);
-  border-radius: 4px;
-  background: var(--surface);
-  color: var(--ink);
-  font: inherit;
   font-size: 14px;
 }
-
-.login__field input:focus {
-  outline: 2px solid var(--accent-soft);
-  border-color: var(--accent);
+.login__password button:hover { color: var(--ink); background: var(--paper); }
+.login__form .btn { min-height: 43px; margin-top: 4px; }
+.login__note { margin-top: 22px; padding-top: 16px; border-top: 1px solid var(--line); color: var(--muted); font-size: 13px; }
+.login__note summary { width: fit-content; font-size: 14px; color: var(--ink); }
+.login__note p { margin-top: 8px; }
+@media (max-width: 380px) {
+  .login__identity { padding-inline: 18px; }
+  .login__identity .brand { font-size: 18px; }
 }
 
-.login__submit {
-  width: 100%;
-  padding: 10px 12px;
-  border: 1px solid var(--accent);
-  border-radius: 4px;
-  background: var(--accent);
-  color: var(--surface);
-  font: inherit;
-  font-size: 14px;
-  cursor: pointer;
+/* A personal account is a small settings sheet within the workbench chrome. */
+.account-body { max-width: 760px; margin-inline: auto; }
+.account-body--first { max-width: 420px; margin-block: clamp(12px, 5vh, 48px); }
+.account-section {
+  display: grid;
+  grid-template-columns: minmax(110px, .55fr) minmax(0, 1.8fr);
+  gap: 14px 30px;
+  padding-block: 22px;
+  border-top: 1px solid var(--line);
 }
-
-.login__submit:hover {
-  filter: brightness(0.95);
-}
-
-.login__note {
-  margin: 18px 0 0;
-  color: var(--muted);
-  font-size: 12px;
+.account-section h2 { font-size: 18px; }
+.account-form { display: grid; gap: 14px; max-width: 420px; }
+.account-record { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 12px; align-items: baseline; }
+.account-record dt { color: var(--muted); font-size: 14px; }
+.account-record dd { margin: 0; overflow-wrap: anywhere; font-weight: 550; }
+.account-field { display: grid; min-width: 0; gap: 5px; font-weight: 550; }
+.account-field small { color: var(--muted); font-size: 13px; font-weight: 400; }
+.account-field .input { width: 100%; height: 40px; font-weight: 450; }
+.account-hint { margin-top: -9px; color: var(--muted); font-size: 13px; }
+.account-check { display: inline-flex; gap: 6px; align-items: center; width: fit-content; font-size: 14px; }
+.account-check input { accent-color: var(--accent); }
+.account-form .btn { justify-self: start; }
+.account-form .flash { margin: 0; }
+@media (max-width: 610px) {
+  .account-section { grid-template-columns: minmax(0, 1fr); }
 }

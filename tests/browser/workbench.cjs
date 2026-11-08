@@ -1,8 +1,34 @@
-// Run against a seeded local demo. Playwright and Chromium are development tools only.
+// Set BEAM_TEST_USERNAME and BEAM_TEST_PASSWORD to a business account in the seeded local demo.
 const assert = require("node:assert/strict");
 const { chromium } = require("playwright");
 
 const base = new URL(process.argv[2] || "http://127.0.0.1:8017/");
+
+async function login(page) {
+  const username = process.env.BEAM_TEST_USERNAME;
+  const password = process.env.BEAM_TEST_PASSWORD;
+  if (!username || !password) throw new Error("Set BEAM_TEST_USERNAME and BEAM_TEST_PASSWORD for the seeded workspace.");
+  const loginURL = new URL("/login", base);
+  await page.goto(loginURL.href);
+  assert.equal(page.url(), loginURL.href, "Expected the local login page");
+  const form = page.locator('form[method="post"][action="/actions/login"]');
+  await form.waitFor();
+  let response;
+  try {
+    await form.locator('[name="username"]').fill(username);
+    await form.locator('[name="password"]').fill(password);
+    [response] = await Promise.all([
+      page.waitForResponse(r => r.url() === new URL("/actions/login", base).href && r.request().method() === "POST"),
+      form.getByRole("button", {name: "登录", exact: true}).click(),
+    ]);
+  } catch {
+    // Playwright's diagnostic call log can include the argument passed to fill().
+    throw new Error("Could not submit the workbench login form.");
+  }
+  assert.equal(response.status(), 303, "The supplied test credentials were not accepted");
+  assert.equal(response.headers().location, "/", "Use a business account with a personal password and a workspace");
+  await page.waitForURL(url => url.origin === base.origin && url.pathname === "/");
+}
 
 async function checkCatalogue(page) {
   const documents = [];
@@ -152,6 +178,7 @@ async function main() {
     const page = await browser.newPage({viewport: {width: 1440, height: 900}});
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
+    await login(page);
     await checkCatalogue(page);
     await checkHistory(page);
     await checkLayout(page);
@@ -159,6 +186,7 @@ async function main() {
     assert.deepEqual(errors, []);
 
     const noJs = await browser.newPage({javaScriptEnabled: false});
+    await login(noJs);
     await noJs.goto(base.href);
     assert.equal(await noJs.locator("#layout-toggle").isVisible(), false);
     await noJs.locator('[data-focus-key="view-windows"]').click();

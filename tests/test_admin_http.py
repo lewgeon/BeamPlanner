@@ -5,24 +5,25 @@ import tempfile
 import threading
 import unittest
 from dataclasses import replace
-from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlencode
 
 import tests.support  # noqa: F401
 
-from app.server import CSRF_TOKEN, BeamHandler
+from tests.http_forms import FormClient
+from app.server import BeamHandler
 from beamplanner.auth import create_user
 from beamplanner.config import load_settings
-from beamplanner.storage import init_db, session
+from beamplanner.storage import create_workspace, init_db, list_workspaces, session
+from tests.test_onboarding import FORM
 
 
-class AdminHTTPTests(unittest.TestCase):
+class AdminHTTPTests(FormClient, unittest.TestCase):
     def setUp(self) -> None:
         self.directory = Path(tempfile.mkdtemp(prefix="beamplanner-admin-http-"))
         self.addCleanup(shutil.rmtree, self.directory, ignore_errors=True)
         settings = replace(load_settings(), db_path=self.directory / "admin.db")
+        self.db_path = settings.db_path
         init_db(settings.db_path)
         with session(settings.db_path) as connection:
             self.admin = create_user(connection, "admin", "admin123", role="admin")
@@ -39,30 +40,8 @@ class AdminHTTPTests(unittest.TestCase):
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.cookie = ""
 
-    def request(self, path: str, fields: dict[str, str] | None = None):
-        connection = HTTPConnection(*self.server.server_address, timeout=20)
-        try:
-            headers = {}
-            if self.cookie:
-                headers["Cookie"] = self.cookie
-            body = None
-            if fields is not None:
-                body = urlencode(fields)
-                headers["Content-Type"] = "application/x-www-form-urlencoded"
-            connection.request("GET" if fields is None else "POST", path, body=body, headers=headers)
-            response = connection.getresponse()
-            set_cookie = response.getheader("Set-Cookie")
-            if set_cookie:
-                self.cookie = set_cookie.split(";", 1)[0]
-            return response.status, response.getheader("Location"), response.read().decode()
-        finally:
-            connection.close()
-
     def login(self, username: str, password: str):
-        return self.request(
-            "/actions/login",
-            {"csrf": CSRF_TOKEN, "username": username, "password": password},
-        )
+        return self.sign_in(username, password)
 
     def test_admin_login_goes_to_admin_page(self) -> None:
         status, location, _ = self.login("admin", "admin123")
@@ -72,7 +51,7 @@ class AdminHTTPTests(unittest.TestCase):
         status, _, body = self.request("/admin")
         self.assertEqual(status, 200)
         self.assertIn("平台管理", body)
-        self.assertIn("创建用户", body)
+        self.assertIn("创建业务账号", body)
 
     def test_member_cannot_open_admin_page(self) -> None:
         status, location, _ = self.login("member", "member123")
@@ -88,7 +67,7 @@ class AdminHTTPTests(unittest.TestCase):
         status, location, _ = self.request(
             "/actions/admin_create_user",
             {
-                "csrf": CSRF_TOKEN,
+                "csrf": self.csrf_at("/admin"),
                 "username": "observer",
                 "display_name": "观察员",
                 "password": "observer123",
@@ -100,7 +79,7 @@ class AdminHTTPTests(unittest.TestCase):
 
         status, location, _ = self.request(
             "/actions/admin_create_workspace",
-            {"csrf": CSRF_TOKEN, "name": "测试观测站", "owner": "member"},
+            {"csrf": self.csrf_at("/admin"), "name": "测试观测站", "owner": "member"},
         )
         self.assertEqual(status, 303)
         self.assertIn("/admin", location)
@@ -108,19 +87,99 @@ class AdminHTTPTests(unittest.TestCase):
         status, _, body = self.request("/admin")
         self.assertEqual(status, 200)
         self.assertIn("observer", body)
-        self.assertIn("测试观测站", body)
+        self.assertIn("测试观测站", self.request("/admin?view=workspaces")[2])
 
     def test_admin_disables_member(self) -> None:
         self.login("admin", "admin123")
         status, _, _ = self.request(
             "/actions/admin_user_status",
-            {"csrf": CSRF_TOKEN, "user_id": self.member["id"], "status": "disabled"},
+            {"csrf": self.csrf_at("/admin"), "user_id": self.member["id"], "status": "disabled"},
         )
         self.assertEqual(status, 303)
 
         self.cookie = ""
         status, _, _ = self.login("member", "member123")
         self.assertEqual(status, 422)
+
+    def test_admin_and_business_boundaries_with_legacy_membership(self) -> None:
+        with session(self.db_path) as db:
+            peer = create_user(db, "peer", "secret123", role="admin")
+            create_workspace(db, "legacy", "科研站", simulation=True, user_id=self.admin["id"], role="owner")
+        self.login("admin", "admin123")
+        csrf = self.csrf_at("/admin")
+        for path in ("/", "/login", "/onboarding", "/?workspace=legacy&tab=equipment"):
+            self.assertEqual(self.request(path)[:2], (303, "/admin"), path)
+        for path in ("/api/notifications?workspace=legacy", "/api/catalog/results?workspace=legacy&catalog=x",
+                     "/api/operations/events?workspace=legacy", "/api/operations/schedule?workspace=legacy"):
+            self.assertEqual(self.request(path)[0], 403, path)
+        for action in ("onboarding", "equipment_create", "survey"):
+            self.assertEqual(self.request("/actions/" + action, {**FORM, "workspace": "legacy", "csrf": csrf})[0], 403)
+        for target in (peer, self.admin):
+            result = self.request("/actions/admin_user_status", {"csrf": csrf, "user_id": target["id"], "status": "disabled"})
+            self.assertEqual(result[0], 422)
+        bad = self.request("/actions/admin_create_user", {"csrf": csrf, "username": "injected", "password": "do-not-echo", "role": "admin"})
+        self.assertEqual(bad[0], 422)
+        self.assertIn('value="injected"', bad[2])
+        self.assertNotIn("do-not-echo", bad[2])
+        self.cookie = ""
+        self.login("member", "member123")
+        self.assertEqual(self.request("/actions/admin_create_workspace", {"csrf": self.csrf_at("/onboarding"), "name": "站", "owner": "member"})[0], 403)
+
+    def test_first_password_restricts_all_entry_points_and_rotates_session(self) -> None:
+        self.login("admin", "admin123")
+        csrf = self.csrf_at("/admin")
+        created = self.request("/actions/admin_create_user", {"csrf": csrf, "username": "观测一组", "password": "initial-pass"})
+        self.assertEqual(created[0], 303)
+        allocated = self.request("/actions/admin_create_workspace", {"csrf": csrf, "name": "一号站", "owner": "观测一组"})
+        self.assertEqual(allocated[0], 303)
+        self.cookie = ""
+        self.assertEqual(self.login("观测一组", "initial-pass")[:2], (303, "/account"))
+        with session(self.db_path) as db:
+            workspace = db.execute("SELECT id FROM workspaces WHERE name='一号站'").fetchone()[0]
+        restricted_cookie = self.cookie
+        csrf = self.csrf_at("/account")
+        for path in ("/", "/login", "/admin", "/onboarding"):
+            self.assertEqual(self.request(path)[:2], (303, "/account"), path)
+        self.assertEqual(self.request("/api/notifications?workspace=" + workspace)[0], 403)
+        self.assertEqual(self.request("/actions/survey", {"csrf": csrf, "workspace": workspace})[:2], (303, "/account"))
+        for first, second in (("initial-pass", "initial-pass"), ("mismatch-sensitive-value", "different-value")):
+            result = self.request("/actions/account_password", {"csrf": csrf, "new_password": first, "confirm_password": second})
+            self.assertEqual(result[0], 422)
+            self.assertNotIn(first, result[2])
+        saved = self.request("/actions/account_password", {"csrf": csrf, "new_password": "updated-pass", "confirm_password": "updated-pass"})
+        self.assertEqual(saved[:2], (303, "/"))
+        self.assertNotEqual(restricted_cookie, self.cookie)
+        self.assertEqual(self.request("/api/notifications?workspace=" + workspace)[0], 200)
+        self.cookie = restricted_cookie
+        self.assertEqual(self.request("/account")[:2], (303, "/login"))
+
+    def test_membership_handoff_removal_and_reassignment(self) -> None:
+        with session(self.db_path) as db:
+            create_user(db, "next", "secret123")
+            create_workspace(db, "ws1", "一号站", simulation=True, user_id=self.member["id"], role="owner")
+        self.login("admin", "admin123")
+        admin_cookie = self.cookie
+        csrf = self.csrf_at("/admin")
+        def change(action, name, role="member"):
+            return self.request("/actions/admin_" + action, {"workspace": "ws1", "username": name, "role": role, "csrf": csrf})[0]
+        self.assertEqual(change("remove_member", "member"), 422)
+        self.assertEqual(change("add_member", "next"), 303)
+        self.assertEqual(change("change_member", "next", "owner"), 303)
+        self.assertEqual(change("remove_member", "member"), 303)
+        self.cookie = ""
+        self.assertEqual(self.login("member", "member123")[1], "/onboarding")
+        body = self.request("/onboarding")[2]
+        self.assertIn("等待分配工作区", body)
+        self.assertNotIn('name="workspace_name"', body)
+        self.assertEqual(self.request("/api/notifications?workspace=ws1")[0], 403)
+        self.request("/actions/onboarding", {**FORM, "csrf": self.csrf_at("/onboarding")})
+        with session(self.db_path) as db:
+            self.assertEqual(list_workspaces(db, self.member["id"]), [])
+        member_cookie, self.cookie = self.cookie, admin_cookie
+        self.assertEqual(change("add_member", "member"), 303)
+        self.cookie = member_cookie
+        self.assertEqual(self.request("/onboarding")[:2], (303, "/"))
+        self.assertEqual(self.request("/api/notifications?workspace=ws1")[0], 200)
 
 
 if __name__ == "__main__":

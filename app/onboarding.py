@@ -7,16 +7,29 @@ import sqlite3
 from copy import deepcopy
 from typing import Any, Mapping
 
+from beamplanner.auth import get_user
 from beamplanner.storage import (
     audit,
     create_workspace,
     get_workspace,
     is_member,
     latest_profile,
+    list_workspaces,
     save_profile,
+    write_transaction,
 )
 
 from .equipment_fields import FIELDS
+
+
+class WorkspaceAlreadyAssigned(ValueError):
+    """The first-run form is stale because the user already has a workspace."""
+
+
+def _require_observer(connection: sqlite3.Connection, user_id: str) -> None:
+    actor = get_user(connection, user_id)
+    if not actor or actor["role"] != "member" or actor["status"] != "active":
+        raise PermissionError("需要已启用的业务账号")
 
 DEFAULT_POLICY = {
     "version": "policy-default-v1",
@@ -84,12 +97,15 @@ def create_station(
     workspace_name: str,
     form: Mapping[str, str],
 ) -> dict[str, Any]:
-    name = _validate_name(workspace_name)
-    profile = build_profile(form, name, workspace_id="pending")
-    workspace_id = f"ws-{secrets.token_hex(6)}"
-    profile["id"] = f"eq-{workspace_id}"
-    connection.execute("BEGIN IMMEDIATE")
-    try:
+    with write_transaction(connection):
+        _require_observer(connection, user_id)
+        if list_workspaces(connection, user_id):
+            raise WorkspaceAlreadyAssigned("账号已有工作区")
+        if get_user(connection, user_id)["awaiting_assignment"]:
+            raise WorkspaceAlreadyAssigned("请等待管理员分配工作区")
+        name = _validate_name(workspace_name)
+        workspace_id = f"ws-{secrets.token_hex(6)}"
+        profile = build_profile(form, name, workspace_id)
         create_workspace(
             connection,
             workspace_id,
@@ -101,10 +117,6 @@ def create_station(
         save_profile(connection, workspace_id, profile)
         audit(connection, workspace_id, "workspace", workspace_id, "workspace_created", user_id, f"首次引导创建观测站：{name}")
         audit(connection, workspace_id, "equipment", profile["id"], "equipment_created", user_id, "版本 1")
-        connection.commit()
-    except Exception:
-        connection.rollback()
-        raise
     return {"workspace": get_workspace(connection, workspace_id), "profile": profile}
 
 
@@ -114,20 +126,14 @@ def create_profile(
     user_id: str,
     form: Mapping[str, str],
 ) -> dict[str, Any]:
-    if not is_member(connection, workspace_id, user_id):
-        raise PermissionError("当前用户不属于该工作区")
-    workspace = get_workspace(connection, workspace_id)
-    if not workspace:
-        raise ValueError("工作区不存在")
-    if latest_profile(connection, workspace_id):
-        raise ValueError("该工作区已有设备配置，请使用编辑参数")
-    profile = build_profile(form, str(workspace.get("name") or workspace_id), workspace_id)
-    connection.execute("BEGIN IMMEDIATE")
-    try:
+    with write_transaction(connection):
+        _require_observer(connection, user_id)
+        if not is_member(connection, workspace_id, user_id):
+            raise PermissionError("当前用户不属于该工作区")
+        workspace = get_workspace(connection, workspace_id)
+        if latest_profile(connection, workspace_id):
+            raise ValueError("该工作区已有设备配置，请使用编辑参数")
+        profile = build_profile(form, workspace["name"], workspace_id)
         save_profile(connection, workspace_id, profile)
         audit(connection, workspace_id, "equipment", profile["id"], "equipment_created", user_id, "版本 1")
-        connection.commit()
-    except Exception:
-        connection.rollback()
-        raise
     return {"workspace": workspace, "profile": profile}

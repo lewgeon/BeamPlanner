@@ -20,6 +20,8 @@ CREATE TABLE IF NOT EXISTS users (
     username TEXT NOT NULL UNIQUE,
     display_name TEXT NOT NULL,
     password_hash TEXT NOT NULL,
+    must_change_password INTEGER NOT NULL DEFAULT 0,
+    awaiting_assignment INTEGER NOT NULL DEFAULT 0,
     role TEXT NOT NULL DEFAULT 'member',
     status TEXT NOT NULL DEFAULT 'active',
     created_at TEXT NOT NULL,
@@ -35,6 +37,14 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+
+CREATE TABLE IF NOT EXISTS login_failures (
+    source TEXT NOT NULL,
+    account_key TEXT NOT NULL,
+    attempted_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_login_source ON login_failures(source, attempted_at);
+CREATE INDEX IF NOT EXISTS idx_login_time ON login_failures(attempted_at);
 
 CREATE TABLE IF NOT EXISTS workspaces (
     id TEXT PRIMARY KEY,
@@ -240,19 +250,47 @@ def connect(path: Path | str) -> sqlite3.Connection:
 
 
 def init_db(path: Path | str) -> None:
-    with connect(path) as connection:
+    with session(path) as connection:
         connection.executescript(SCHEMA)
+        connection.execute("BEGIN IMMEDIATE")
+        columns = {row["name"] for row in connection.execute("PRAGMA table_info(users)")}
+        for flag in ("must_change_password", "awaiting_assignment"):
+            if flag not in columns:
+                connection.execute(f"ALTER TABLE users ADD COLUMN {flag} INTEGER NOT NULL DEFAULT 0")
         connection.execute(
-            "INSERT INTO meta(key, value) VALUES('schema_version', '3') "
+            "INSERT INTO meta(key, value) VALUES('schema_version', '4') "
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
         )
-        connection.commit()
 
 
 @contextmanager
-def session(path: Path | str) -> Iterator[sqlite3.Connection]:
+def write_transaction(connection: sqlite3.Connection) -> Iterator[None]:
+    """Acquire a write lock, or isolate a service operation within its caller's transaction."""
+    nested = connection.in_transaction
+    connection.execute("SAVEPOINT service_change" if nested else "BEGIN IMMEDIATE")
+    try:
+        yield
+    except Exception:
+        if nested:
+            connection.execute("ROLLBACK TO service_change")
+            connection.execute("RELEASE service_change")
+        else:
+            connection.rollback()
+        raise
+    else:
+        if nested:
+            connection.execute("RELEASE service_change")
+        else:
+            connection.commit()
+
+
+@contextmanager
+def session(path: Path | str, *, read_snapshot: bool = False) -> Iterator[sqlite3.Connection]:
     connection = connect(path)
     try:
+        # Keep authorization and the data returned by a multi-query view at the same point in time.
+        if read_snapshot:
+            connection.execute("BEGIN")
         yield connection
         connection.commit()
     except Exception:
@@ -295,29 +333,50 @@ def list_users(connection: sqlite3.Connection) -> list[dict[str, Any]]:
 
 
 def list_all_workspaces(connection: sqlite3.Connection) -> list[dict[str, Any]]:
+    workspaces = {
+        row["id"]: {**dict(row), "members": []}
+        for row in connection.execute("SELECT * FROM workspaces ORDER BY created_at DESC, id")
+    }
     rows = connection.execute(
-        "SELECT w.*, "
-        "(SELECT COUNT(*) FROM workspace_members m WHERE m.workspace_id = w.id) AS member_count, "
-        "(SELECT GROUP_CONCAT(u.username, ', ') FROM workspace_members m "
-        " JOIN users u ON u.id = m.user_id WHERE m.workspace_id = w.id AND m.role = 'owner') AS owners "
-        "FROM workspaces w ORDER BY w.created_at DESC, w.id"
-    ).fetchall()
-    return [dict(row) for row in rows]
+        "SELECT m.workspace_id, m.user_id AS id, m.role, u.username, u.display_name, u.status, u.role AS platform_role "
+        "FROM workspace_members m LEFT JOIN users u ON u.id = m.user_id "
+        "ORDER BY m.role != 'owner', u.username, m.user_id"
+    )
+    for row in rows:
+        workspace = workspaces.get(row["workspace_id"])
+        if workspace is not None:
+            workspace["members"].append(dict(row))
+    for workspace in workspaces.values():
+        members = workspace["members"]
+        workspace["member_count"] = len(members)
+        workspace["owners"] = ", ".join(m["username"] for m in members if m["role"] == "owner" and m["username"])
+    return list(workspaces.values())
 
 
 def add_workspace_member(
     connection: sqlite3.Connection, workspace_id: str, user_id: str, role: str = "member"
-) -> None:
-    connection.execute(
+) -> bool:
+    inserted = connection.execute(
         "INSERT INTO workspace_members(workspace_id, user_id, role) VALUES(?, ?, ?) "
-        "ON CONFLICT(workspace_id, user_id) DO UPDATE SET role = excluded.role",
+        "ON CONFLICT(workspace_id, user_id) DO NOTHING",
         (workspace_id, user_id, role),
     )
+    if inserted.rowcount:
+        return True
+    existing = connection.execute(
+        "SELECT role FROM workspace_members WHERE workspace_id = ? AND user_id = ?",
+        (workspace_id, user_id),
+    ).fetchone()
+    if existing["role"] != role:
+        raise ValueError("该账号已属于此工作区，添加成员不能更改其角色")
+    return False
 
 
 def list_platform_audit(connection: sqlite3.Connection, limit: int = 50) -> list[dict[str, Any]]:
     rows = connection.execute(
-        "SELECT * FROM audit_log WHERE workspace_id IS NULL ORDER BY id DESC LIMIT ?",
+        "SELECT a.*, u.username AS actor_username, u.display_name AS actor_display_name "
+        "FROM audit_log a LEFT JOIN users u ON u.id = a.actor "
+        "WHERE a.workspace_id IS NULL ORDER BY a.id DESC LIMIT ?",
         (limit,),
     ).fetchall()
     return [dict(row) for row in rows]

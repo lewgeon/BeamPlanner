@@ -6,9 +6,10 @@ Beamplanner helps an observatory scheduler select annual observation opportuniti
 
 ## Run and install
 
-The local server requires Python 3.11 or newer and uses the standard library. Its first launch seeds an empty workspace with synthetic equipment, targets and a baseline schedule.
+The local server requires Python 3.11 or newer and uses the standard library. Before first use, create a platform administrator on the host. Sign in and set a personal password to provision observer accounts and assign workspaces.
 
 ```powershell
+python scripts/create_admin.py --username admin
 python run.py
 ```
 
@@ -36,5 +37,9 @@ $env:BEAM_DB_PATH = "data/demo.db"
 python run.py
 python -m unittest discover -s tests -v
 ```
+
+`seed_demo.py` prints the demo credentials when it first prepares the demo database. To reuse it, set `BEAM_DB_PATH` and start the service. The [user manual](docs/用户使用手册.md) covers account names, workspace handovers, deactivation and host-assisted password recovery.
+
+See the [architecture](docs/架构与对象.md) and [data assumptions](docs/数据与假设.md).
 
 Code is available under the [MIT licence](LICENSE).

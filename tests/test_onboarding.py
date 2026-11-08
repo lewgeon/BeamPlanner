@@ -4,15 +4,14 @@ import shutil
 import tempfile
 import threading
 import unittest
-from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlencode
 
 import tests.support  # noqa: F401
 
 from app.onboarding import create_profile, create_station
-from app.server import CSRF_TOKEN, BeamHandler
+from tests.http_forms import FormClient
+from app.server import BeamHandler
 from beamplanner.auth import create_user
 from beamplanner.storage import (
     create_workspace,
@@ -102,7 +101,7 @@ class OnboardingServiceTests(unittest.TestCase):
                 create_profile(connection, "ws-empty", self.user["id"], FORM)
 
 
-class OnboardingHTTPTests(unittest.TestCase):
+class OnboardingHTTPTests(FormClient, unittest.TestCase):
     def setUp(self) -> None:
         self.directory = Path(tempfile.mkdtemp(prefix="beamplanner-onb-http-"))
         self.addCleanup(shutil.rmtree, self.directory, ignore_errors=True)
@@ -127,30 +126,8 @@ class OnboardingHTTPTests(unittest.TestCase):
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.cookie = ""
 
-    def request(self, path: str, fields: dict[str, str] | None = None):
-        connection = HTTPConnection(*self.server.server_address, timeout=20)
-        try:
-            headers = {}
-            if self.cookie:
-                headers["Cookie"] = self.cookie
-            body = None
-            if fields is not None:
-                body = urlencode(fields)
-                headers["Content-Type"] = "application/x-www-form-urlencoded"
-            connection.request("GET" if fields is None else "POST", path, body=body, headers=headers)
-            response = connection.getresponse()
-            set_cookie = response.getheader("Set-Cookie")
-            if set_cookie:
-                self.cookie = set_cookie.split(";", 1)[0]
-            return response.status, response.getheader("Location"), response.read().decode()
-        finally:
-            connection.close()
-
     def login(self):
-        return self.request(
-            "/actions/login",
-            {"csrf": CSRF_TOKEN, "username": "newuser", "password": "secret123"},
-        )
+        return self.sign_in("newuser", "secret123")
 
     def test_login_without_workspace_redirects_to_onboarding(self) -> None:
         status, location, _ = self.login()
@@ -165,7 +142,7 @@ class OnboardingHTTPTests(unittest.TestCase):
         self.assertIn('name="workspace_name"', body)
 
         status, location, _ = self.request(
-            "/actions/onboarding", {**FORM, "csrf": CSRF_TOKEN}
+            "/actions/onboarding", {**FORM, "csrf": self.csrf_at("/onboarding")}
         )
         self.assertEqual(status, 303)
         self.assertIn("workspace=", location)
@@ -181,7 +158,7 @@ class OnboardingHTTPTests(unittest.TestCase):
     def test_invalid_onboarding_returns_form_with_error(self) -> None:
         self.login()
         status, _, body = self.request(
-            "/actions/onboarding", {**FORM, "latitude_deg": "200", "csrf": CSRF_TOKEN}
+            "/actions/onboarding", {**FORM, "latitude_deg": "200", "csrf": self.csrf_at("/onboarding")}
         )
         self.assertEqual(status, 422)
         self.assertIn("纬度", body)

@@ -6,6 +6,7 @@ import hmac
 import re
 import secrets
 import sqlite3
+import unicodedata
 from datetime import timedelta
 from typing import Any, Mapping
 
@@ -17,7 +18,7 @@ SCRYPT_R = 8
 SCRYPT_P = 1
 SCRYPT_DKLEN = 32
 SESSION_TTL_SECONDS = 12 * 3600
-USER_COLUMNS = "id, username, display_name, role, status, created_at, last_login_at"
+USER_COLUMNS = "id, username, display_name, role, status, created_at, last_login_at, must_change_password, awaiting_assignment"
 USERNAME_PATTERN = re.compile(r"^[^\s]{1,32}$")
 
 
@@ -25,8 +26,15 @@ def normalize_username(value: str) -> str:
     return (value or "").strip().lower()
 
 
+def username_key(value: str) -> str:
+    """Caseless compatibility key shared by lookup, registration and throttling."""
+    normalized = unicodedata.normalize("NFKC", value or "").strip()
+    return unicodedata.normalize("NFKC", normalized.casefold()).strip()
+
+
 def validate_username(value: str) -> str:
-    name = normalize_username(value)
+    # Preserve the readable lowercase spelling (e.g. straße) as the login name.
+    name = normalize_username(unicodedata.normalize("NFKC", value or ""))
     if not USERNAME_PATTERN.fullmatch(name):
         raise ValueError("用户名需为 1 至 32 个非空白字符")
     if not all(char.isalnum() or char in "_-" for char in name):
@@ -38,6 +46,13 @@ def validate_password(value: str) -> str:
     if len(value or "") < 6:
         raise ValueError("密码至少 6 个字符")
     return value
+
+
+def validated_display_name(value: str | None, username: str) -> str:
+    label = (value or "").strip() or username
+    if len(label) > 60 or not label.isprintable():
+        raise ValueError("显示名最多 60 个字符，不能包含换行或控制字符")
+    return label
 
 
 def hash_password(password: str) -> str:
@@ -98,12 +113,25 @@ def get_user(connection: sqlite3.Connection, user_id: str) -> dict[str, Any] | N
     return _public_user(row)
 
 
-def get_user_by_username(connection: sqlite3.Connection, username: str) -> dict[str, Any] | None:
-    row = connection.execute(
-        f"SELECT {USER_COLUMNS} FROM users WHERE username = ?",
+def _find_login(connection: sqlite3.Connection, username: str, columns: str) -> sqlite3.Row | None:
+    exact = connection.execute(
+        f"SELECT {columns} FROM users WHERE username = ?",
         (normalize_username(username),),
     ).fetchone()
-    return _public_user(row)
+    if exact is not None:
+        return exact
+    # Older accounts can have distinct stored spellings of the same NFKC key.
+    # A third spelling must never pick one of those users by row order.
+    connection.create_function("beam_username_key", 1, username_key, deterministic=True)
+    matches = connection.execute(
+        f"SELECT {columns} FROM users WHERE beam_username_key(username) = ? LIMIT 2",
+        (username_key(username),),
+    ).fetchall()
+    return matches[0] if len(matches) == 1 else None
+
+
+def get_user_by_username(connection: sqlite3.Connection, username: str) -> dict[str, Any] | None:
+    return _public_user(_find_login(connection, username, USER_COLUMNS))
 
 
 def create_user(
@@ -114,25 +142,36 @@ def create_user(
     display_name: str | None = None,
     role: str = "member",
     user_id: str | None = None,
+    temporary_password: bool = False,
 ) -> dict[str, Any]:
     name = validate_username(username)
+    label = validated_display_name(display_name, name)
+    if role not in {"member", "admin"}:
+        raise ValueError("无效的账号角色")
     password_hash = hash_password(password)
     user_id = user_id or f"usr-{secrets.token_hex(8)}"
+    connection.create_function("beam_username_key", 1, username_key, deterministic=True)
     try:
-        connection.execute(
-            "INSERT INTO users(id, username, display_name, password_hash, role, status, created_at) "
-            "VALUES(?, ?, ?, ?, ?, 'active', ?)",
+        inserted = connection.execute(
+            "INSERT INTO users(id, username, display_name, password_hash, role, status, created_at, must_change_password) "
+            "SELECT ?, ?, ?, ?, ?, 'active', ?, ? "
+            "WHERE NOT EXISTS (SELECT 1 FROM users WHERE username = ? OR beam_username_key(username) = ?)",
             (
                 user_id,
                 name,
-                (display_name or name).strip() or name,
+                label,
                 password_hash,
                 role,
                 utcnow_iso(),
+                int(temporary_password),
+                normalize_username(username),
+                username_key(name),
             ),
         )
     except sqlite3.IntegrityError as exc:
         raise ValueError("用户名已存在") from exc
+    if not inserted.rowcount:
+        raise ValueError("用户名已存在")
     user = get_user(connection, user_id)
     if user is None:
         raise RuntimeError("用户创建失败")
@@ -142,17 +181,19 @@ def create_user(
 def authenticate(
     connection: sqlite3.Connection, username: str, password: str
 ) -> dict[str, Any] | None:
-    row = connection.execute(
-        f"SELECT {USER_COLUMNS}, password_hash FROM users WHERE username = ?",
-        (normalize_username(username),),
-    ).fetchone()
+    row = _find_login(connection, username, USER_COLUMNS + ", password_hash")
     if row is None or row["status"] != "active":
         return None
     if not verify_password(password, row["password_hash"]):
         return None
     now = utcnow_iso()
-    connection.execute("UPDATE users SET last_login_at = ? WHERE id = ?", (now, row["id"]))
-    return {key: row[key] for key in USER_COLUMNS.split(", ")}
+    # Status can change while scrypt is running. This write also holds the lock
+    # until the caller has issued the session in the same transaction.
+    updated = connection.execute(
+        "UPDATE users SET last_login_at = ? WHERE id = ? AND status = 'active' AND password_hash = ?",
+        (now, row["id"], row["password_hash"]),
+    )
+    return get_user(connection, row["id"]) if updated.rowcount else None
 
 
 def set_user_status(connection: sqlite3.Connection, user_id: str, status: str) -> None:
@@ -168,10 +209,13 @@ def create_session(
 ) -> tuple[str, str]:
     token = secrets.token_urlsafe(32)
     expires_at = iso(utcnow() + timedelta(seconds=ttl_seconds))
-    connection.execute(
-        "INSERT INTO sessions(token_hash, user_id, created_at, expires_at) VALUES(?, ?, ?, ?)",
-        (sha256_text(token), user_id, utcnow_iso(), expires_at),
+    issued = connection.execute(
+        "INSERT INTO sessions(token_hash, user_id, created_at, expires_at) "
+        "SELECT ?, id, ?, ? FROM users WHERE id = ? AND status = 'active'",
+        (sha256_text(token), utcnow_iso(), expires_at, user_id),
     )
+    if not issued.rowcount:
+        raise ValueError("账号无法登录")
     return token, expires_at
 
 

@@ -7,7 +7,7 @@ import sqlite3
 from copy import deepcopy
 from typing import Any, Mapping
 
-from beamplanner.storage import audit, get_workspace, is_member, latest_profile, save_profile
+from beamplanner.storage import audit, get_workspace, is_member, latest_profile, save_profile, write_transaction
 from beamplanner.events import reassess_workspace_events
 
 from .equipment_fields import FIELDS, can_edit_equipment
@@ -28,9 +28,8 @@ def _next_version(connection: sqlite3.Connection, workspace: str, profile_id: st
 
 def save_equipment_edit(connection: sqlite3.Connection, workspace_id: str, base_version: str,
                         form: Mapping[str, str], actor: str) -> dict[str, Any]:
-    """在独立事务中保存新版本，并使依赖上一份设备参数的活动方案失效。"""
-    connection.execute("BEGIN IMMEDIATE")
-    try:
+    """原子保存新版本，并使依赖上一份设备参数的活动方案失效。"""
+    with write_transaction(connection):
         if not is_member(connection, workspace_id, actor):
             raise PermissionError("当前用户不属于该工作区")
         profile = latest_profile(connection, workspace_id)
@@ -53,8 +52,4 @@ def save_equipment_edit(connection: sqlite3.Connection, workspace_id: str, base_
             reassess_workspace_events(connection, workspace_id, updated, actor)
             audit(connection, workspace_id, "equipment", updated["id"], "equipment_edited", actor,
                   f'{base_version} → {updated["version"]} · {", ".join(changes)}')
-        connection.commit()
         return updated if changes else profile
-    except Exception:
-        connection.rollback()
-        raise
