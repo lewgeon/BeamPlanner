@@ -5,10 +5,12 @@ from __future__ import annotations
 import math
 from typing import Any, Mapping, Sequence
 
-from ...equipment_fields import FIELDS, EquipmentField, can_edit_equipment
-from ..components import button, csrf_field, empty_state, field_list, hidden_fields, page_head, subnav
+from ...equipment_fields import FIELDS, can_edit_equipment
+from ..components import button, csrf_field, field_list, hidden_fields, page_head, subnav
+from ..equipment_inputs import equipment_inputs
 from ..format import MISSING, esc, fmt_text, label_of
 from ..nav import page_url
+from .onboarding import render_form
 
 
 def _quantity(value: Any, unit: str, *, divisor: float = 1) -> str:
@@ -156,58 +158,35 @@ def _references(profile: Mapping[str, Any]) -> str:
         </div></details></section>"""
 
 
-def _number_input(field: EquipmentField, value: str, *, error: str) -> str:
-    identifier = f"eq-{field.name}"
-    # Number inputs discard unparsable values on load. Keep rejected draft strings visible.
-    input_type = "text" if error else "number"
-    attributes = "" if error else f' min="{field.minimum}" max="{field.maximum}" step="{field.step}"'
-    if error.startswith((field.label, f"请填写{field.label}")):
-        attributes += ' aria-invalid="true"'
-    direction = "numeric" if field.integer else "decimal"
-    return f"""<div class="eq-edit-field">
-      <label for="{identifier}">{esc(field.label)}</label>
-      <div class="eq-edit-control"><input id="{identifier}" type="{input_type}" name="{esc(field.name)}"
-        value="{esc(value)}" inputmode="{direction}" required{attributes} aria-describedby="{identifier}-unit {identifier}-hint">
-        <span class="eq-edit-unit" id="{identifier}-unit">{esc(field.unit)}</span></div>
-      <small id="{identifier}-hint">{field.minimum:g} 至 {field.maximum:g}</small></div>"""
-
-
 def _edit_form(ctx: Mapping[str, Any], profile: Mapping[str, Any], workspace_id: str) -> str:
     url = page_url(workspace_id, "equipment")
     draft = ctx.get("equipment_draft") or {}
     error = ctx.get("equipment_error") or ""
+    field_errors = ctx.get("equipment_field_errors") or {}
     base = draft.get("base_version", "") if error else profile.get("version")
     stale = str(base) != str(profile.get("version"))
     original_name = profile.get("name") or "当前设备"
     version = base or MISSING
     header = page_head(kicker="", title="编辑设备参数", lede=f"{original_name} · 基于版本 {version}")
     error_html = ""
-    if error or stale:
+    if (error and not field_errors) or stale:
         reload = ""
         if stale:
             edit_url = page_url(workspace_id, "equipment", edit=1)
             reload = f' <a href="{edit_url}">重新载入当前配置</a>'
+        message = "设备配置已更新，请重新载入当前配置开始编辑。" if stale else error
         error_html = (
             '<div class="flash flash--error eq-edit-error" role="alert">'
-            + esc(error or "设备配置已更新，请重新载入当前配置开始编辑。") + reload + '</div>'
+            + esc(message) + reload + '</div>'
         )
-    groups = []
-    for key, title in (("station", "站址与几何"), ("radar", "雷达参数"), ("constraints", "观测约束")):
-        inputs = "".join(
-            _number_input(field, draft.get(field.name, "") if error else field.input_value(profile), error=error)
-            for field in FIELDS if field.group == key
-        )
-        groups.append(
-            f'<section class="eq-input-section" aria-labelledby="eq-group-{key}">'
-            f'<h2 id="eq-group-{key}">{title}</h2><div class="eq-input-grid">{inputs}</div></section>'
-        )
+    values = draft if error else {field.name: field.input_value(profile) for field in FIELDS}
     cancel = f'<a class="btn btn--secondary" href="{url}">取消</a>'
     save = button("保存配置", disabled=stale)
     fields = csrf_field(ctx.get("csrf") or "") + hidden_fields({"workspace": workspace_id, "base_version": base})
     return (
         f'<div class="equipment-file eq-editor">{header}{error_html}'
-        f'<form method="post" action="/actions/update_equipment">{fields}'
-        f'<div class="eq-edit-sheet">{"".join(groups)}</div>'
+        f'<form method="post" action="/actions/update_equipment" novalidate>{fields}'
+        f'<div class="eq-edit-sheet">{equipment_inputs(values, field_errors)}</div>'
         '<div class="eq-edit-bar"><p>保存后请生成新的年度目录，已有目录可按版本查看。</p>'
         f'<div class="eq-edit-actions">{cancel}{save}</div></div></form></div>'
     )
@@ -219,6 +198,16 @@ def render(ctx: Mapping[str, Any]) -> str:
     workspace_id = str(workspace.get("id") or "")
     catalog_url = page_url(workspace_id, "catalog")
     action = f'<a class="btn btn--secondary" href="{catalog_url}">查看年度目录 <span aria-hidden="true">→</span></a>'
+    if not profile:
+        return render_form(
+            "/actions/equipment_create",
+            str(ctx.get("csrf") or ""),
+            workspace_id=workspace_id,
+            workspace_name=str(workspace.get("name") or ""),
+            draft=ctx.get("equipment_draft"),
+            error=str(ctx.get("equipment_error") or ""),
+            field_errors=ctx.get("equipment_field_errors"),
+        )
     if can_edit_equipment(workspace, profile):
         if ctx.get("edit_equipment"):
             return _edit_form(ctx, profile, workspace_id)
@@ -226,11 +215,6 @@ def render(ctx: Mapping[str, Any]) -> str:
         action += f'<a class="btn btn--primary" href="{edit_url}">编辑参数</a>'
     header = page_head(kicker="", title="设备能力", actions=action,
                        lede="用于观测窗口筛选和任务排班的设备配置。")
-    if not profile:
-        return header + empty_state(
-            "工作区尚未载入设备配置",
-            "请管理员通过 BEAM_EQUIPMENT_CONFIG 指定设备 TOML 文件，并在初始化演示工作区时载入。"
-        )
     anchors = (("sec-radar", "雷达参数"), ("sec-constraints", "观测约束"), ("sec-source", "策略与来源"))
     return (
         '<div class="equipment-file">' + header + _station_sheet(profile) + subnav(anchors)

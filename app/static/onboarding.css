@@ -1,0 +1,29 @@
+/* Keep the first equipment record on the same reading grid as later edits. */
+.onb-record { max-width: 1020px; margin-inline: auto; }
+.onb-wait { max-width: 580px; margin: clamp(20px, 7vh, 75px) auto; }
+.onb-record .page__head { margin-bottom: 20px; }
+.onb-station {
+  border-top: 1px solid var(--line);
+  padding: 18px 0;
+  display: grid;
+  grid-template-columns: minmax(106px, .44fr) minmax(0, 2.6fr);
+  gap: 5px 20px;
+  align-items: baseline;
+}
+.onb-station label { font-size: 17px; font-weight: 600; }
+.onb-station input { width: min(100%, 28em); }
+.onb-station p { grid-column: 2; color: var(--muted); font-size: 13px; }
+.onb-status { color: var(--ok); font-size: 14px; }
+.onb-status:not(:empty) { margin: -8px 0 14px; }
+.onb-station [aria-invalid="true"] { border-color: var(--bad); }
+.onb-station .eq-field-error { margin: 0; color: var(--bad); }
+.onb-station input:focus { outline: 2px solid var(--focus-color, #45667b); outline-offset: -2px; }
+.onb-station input[aria-invalid="true"]:focus { outline-color: var(--bad); }
+.onb-record .eq-edit-bar { align-items: flex-end; justify-content: flex-end; }
+@container (max-width: 820px) {
+  .onb-station { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+  .onb-station p { grid-column: 1; }
+}
+@container (max-width: 380px) {
+  .onb-record .eq-input-grid { grid-template-columns: minmax(0, 1fr); }
+}

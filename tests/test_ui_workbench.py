@@ -13,6 +13,7 @@ from tests.support import ROOT, TempV2
 
 from app.render import render_page
 from app.server import BeamHandler
+from app.ui.pages.account import render_account
 from beamplanner.storage import latest_catalog, list_proposals, session
 
 try:  # pragma: no cover - 按用例报告导入失败
@@ -148,6 +149,7 @@ class UIWorkbenchTests(unittest.TestCase):
         self.temp = TempV2(target_count=8)
         self.handler = object.__new__(BeamHandler)
         self.handler.settings = self.temp.settings
+        self.handler._user = self.temp.user
         self.workspace_id = self.temp.settings.default_workspace
         with session(self.temp.settings.db_path) as connection:
             catalog = latest_catalog(connection, self.workspace_id)
@@ -230,7 +232,45 @@ class UIWorkbenchTests(unittest.TestCase):
 
                 brand, = doc.by_class("brand")
                 self.assertFalse(any(node.tag == "a" for node in brand.walk()))
-                self.assertEqual(len([n for n in topbars[0].walk() if n.tag == "a"]), 4)
+                self.assertEqual(len([n for n in nav[0].walk() if n.tag == "a"]), 4)
+                tools, = doc.by_class("shell-tools")
+                account, = [n for n in tools.walk() if n.tag == "a"]
+                target = urllib.parse.urlsplit(account.attrs["href"])
+                self.assertEqual(target.path, "/account")
+                origin, = urllib.parse.parse_qs(target.query)["return_to"]
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(origin).query)
+                self.assertEqual(query["workspace"], [self.workspace_id])
+                self.assertEqual(query["tab"], [tab])
+                if tab == "proposal" and self.proposal_id:
+                    self.assertEqual(query["proposal"], [self.proposal_id])
+                self.assertIn("账号设置", account.attrs["aria-label"])
+                self.assertTrue(any(n.tag == "svg" for n in account.walk()))
+                logout, = [n for n in tools.walk() if n.attrs.get("action") == "/actions/logout"]
+                self.assertLess(tools.children.index(toggles[0]), tools.children.index(account))
+                self.assertLess(tools.children.index(account), tools.children.index(logout))
+                self.assertIn("退出登录", logout.deep_text())
+
+    def test_account_settings_return_and_password_disclosure(self) -> None:
+        user = {"username": "test", "display_name": "台站值班员"}
+        for back, label in (("/?workspace=ws-main&tab=schedule", "返回工作台"),
+                            ("/admin?view=audit", "返回平台管理"), ("/onboarding", "返回工作区入口")):
+            with self.subTest(back=back):
+                doc = _Doc(render_account(user, "token", back=back))
+                link, = doc.by_class("account-back")
+                self.assertEqual((link.attrs["href"], link.deep_text()), (back, label))
+                self.assertFalse(doc.by_class("topbar__logout"))
+                self.assertNotIn("open", doc.tags("details")[0].attrs)
+                self.assertEqual([n.attrs["value"] for n in doc.tags("input") if n.attrs.get("name") == "return_to"],
+                                 [back, back])
+        invalid = _Doc(render_account(user, "token", section="password", error="当前密码不正确"))
+        self.assertIn("open", invalid.tags("details")[0].attrs)
+        self.assertIn("当前密码不正确", invalid.tags("details")[0].deep_text())
+        forced = _Doc(render_account({**user, "must_change_password": True}, "token"))
+        self.assertEqual(len(forced.by_class("topbar__logout")), 1)
+        self.assertFalse(forced.by_class("account-back"))
+        self.assertFalse(forced.tags("details"))
+        self.assertFalse(any(node.attrs.get("name") in {"display_name", "current_password", "return_to"}
+                             for node in forced.tags("input")))
 
     # ② 导航分组与未读角标
     def test_primary_navigation_and_unread(self) -> None:

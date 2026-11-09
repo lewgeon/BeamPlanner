@@ -6,11 +6,18 @@ import secrets
 import sys
 import traceback
 import urllib.parse
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 from beamplanner import __version__
+from beamplanner.auth import (
+    SESSION_TTL_SECONDS,
+    create_session,
+    resolve_session,
+    revoke_session,
+)
 from beamplanner.catalog import build_catalog, diff_catalogs
 from beamplanner.config import Settings, load_settings
 from beamplanner.events import ingest_fixture_events
@@ -46,26 +53,102 @@ from beamplanner.storage import (
 )
 from beamplanner.utils import parse_iso
 
+from .admin import (
+    add_member_as_admin,
+    change_member_role_as_admin,
+    create_user_as_admin,
+    create_workspace_as_admin,
+    overview,
+    remove_member_as_admin,
+    set_user_status_as_admin,
+)
+from .accounts import LoginThrottled, check_login, login_source, update_own_account
+from .feedback import remember_feedback, take_feedback
+from .onboarding import WorkspaceAlreadyAssigned, create_profile, create_station
 from .render import render_page
 from .equipment_edit import save_equipment_edit
+from .equipment_fields import EquipmentFormError
 from .ui.pages.catalog import render_results
 from .ui.tokens import DEFAULT_THEME, resolve_theme
 from .ui.pages.events import render_inbox, render_inspector
+from .ui.pages.admin import render_admin_page
+from .ui.pages.account import render_account
+from .ui.pages.login import render_login
+from .ui.pages.onboarding import render_document as render_onboarding
 from .ui.pages.schedule import render_calendar, render_schedule_view
 
 STATIC = Path(__file__).resolve().parent / "static"
 STATIC_TYPES = {
-    **{f"/static/{name}.css": "text/css; charset=utf-8" for name in ("theme", "style", "catalog", "operations", "equipment")},
+    **{f"/static/{name}.css": "text/css; charset=utf-8" for name in ("theme", "style", "catalog", "operations", "equipment", "login", "account", "onboarding", "admin")},
     **{f"/static/{name}.js": "application/javascript; charset=utf-8"
-       for name in ("app", "layout", "local-nav", "catalog", "operations")},
+       for name in ("app", "admin", "entry", "layout", "local-nav", "catalog", "operations")},
     "/static/desktop.webmanifest": "application/manifest+json",
     "/static/mark.svg": "image/svg+xml",
     "/static/icon-192.png": "image/png",
     "/static/icon-512.png": "image/png",
 }
-CSRF_TOKEN = secrets.token_urlsafe(32)
+_CSRF_SECRET = secrets.token_bytes(32)
 MAX_BODY = 1_048_576
 CATALOG_FILTERS = ("month", "track", "page", "view", "q")
+WORKBENCH_VIEW_FIELDS = {
+    "catalog": ("catalog", *CATALOG_FILTERS),
+    "schedule": ("version", "preview", "agenda_month"),
+    "events": ("event",),
+    "proposal": ("proposal",),
+    "equipment": ("edit",),
+}
+COOKIE_NAME = "beam_session"
+
+
+def _form_token(browser_token: str) -> str:
+    if not browser_token:
+        return ""
+    return hmac.digest(_CSRF_SECRET, browser_token.encode("utf-8"), "sha256").hex()
+
+
+def _can_open_workspace(connection: Any, user: dict[str, Any], workspace_id: str) -> bool:
+    return (user["role"] == "member" and not user.get("must_change_password")
+            and is_member(connection, workspace_id, user["id"]))
+
+
+def _landing(connection: Any, user: dict[str, Any] | None) -> str:
+    if not user:
+        return "/login"
+    if user.get("must_change_password"):
+        return "/account"
+    if user["role"] == "admin":
+        return "/admin"
+    return "/" if list_workspaces(connection, user["id"]) else "/onboarding"
+
+
+def _workbench_location(workspace: str, tab: str, fields: dict[str, list[str]]) -> str:
+    params = {"workspace": workspace, "tab": tab}
+    for key in (*WORKBENCH_VIEW_FIELDS[tab], "theme"):
+        if fields.get(key):
+            params[key] = fields[key][0]
+    return "/?" + urllib.parse.urlencode(params)
+
+
+def _account_back(connection: Any, user: dict[str, Any], origin: str) -> str:
+    """Rebuild a return link from the user's current access and known navigation fields."""
+    landing = _landing(connection, user)
+    path, _, search = origin.partition("?")
+    if path != landing:
+        return landing
+    query = urllib.parse.parse_qs(search)
+    fields = {key: values[0] for key, values in query.items()}
+    if path == "/":
+        workspace, tab = fields.get("workspace", ""), fields.get("tab", "")
+        if tab in WORKBENCH_VIEW_FIELDS and is_member(connection, workspace, user["id"]):
+            return _workbench_location(workspace, tab, query)
+    if path == "/admin" and fields.get("view") in {"users", "workspaces", "audit"}:
+        view = {"view": fields["view"]}
+        if view["view"] == "users" and fields.get("status") in {"active", "disabled"}:
+            view["status"] = fields["status"]
+        if view["view"] == "workspaces" and fields.get("expanded"):
+            view["expanded"] = fields["expanded"]
+        return "/admin?" + urllib.parse.urlencode(view)
+    return landing
 
 
 def _catalog_proposals(connection: Any, workspace_id: str, catalog_id: str) -> list[dict[str, Any]]:
@@ -80,6 +163,282 @@ class BeamHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         sys.stderr.write("%s - %s\n" % (self.address_string(), format % args))
 
+    def _session_token(self) -> str:
+        raw = getattr(self, "headers", {}).get("Cookie") or ""
+        jar = SimpleCookie()
+        try:
+            jar.load(raw)
+        except Exception:
+            return ""
+        morsel = jar.get(COOKIE_NAME)
+        return morsel.value if morsel else ""
+
+    def _current_user(self, connection: Any) -> dict[str, Any] | None:
+        override = getattr(self, "_user", None)
+        if override is not None:
+            return override
+        return resolve_session(connection, self._session_token())
+
+    def _begin_authorized_write(self, connection: Any, actor: str, role: str,
+                                workspace: str | None = None) -> None:
+        # Revocation or reassignment can finish after do_POST first reads the cookie.
+        # This lock is held through the mutation and commit by the surrounding session.
+        connection.execute("BEGIN IMMEDIATE")
+        current = resolve_session(connection, self._session_token())
+        if not current or current["id"] != actor or current["role"] != role or current["must_change_password"]:
+            raise PermissionError("登录状态或账号权限已变更，请重新进入平台")
+        if workspace is not None and not is_member(connection, workspace, actor):
+            raise PermissionError("当前用户不属于该工作区")
+
+    def _redirect(self, location: str, status: int = 303) -> None:
+        self.send_response(status)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def _set_session_cookie(self, token: str) -> None:
+        parts = [
+            f"{COOKIE_NAME}={token}",
+            "Path=/",
+            "HttpOnly",
+            "SameSite=Lax",
+            f"Max-Age={SESSION_TTL_SECONDS}",
+        ]
+        if self.settings.environment not in {"local", "dev"}:
+            parts.append("Secure")
+        self.send_header("Set-Cookie", "; ".join(parts))
+
+    def _clear_session_cookie(self) -> None:
+        self.send_header(
+            "Set-Cookie",
+            f"{COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0",
+        )
+
+    def _redirect_login_error(self, username: str, status: int, **messages: str) -> None:
+        # Never retain passwords or arbitrarily large submitted names between requests.
+        attempt = remember_feedback(_form_token(self._session_token()), "/login", status=status,
+                                    username=username if len(username) <= 256 else "", **messages)
+        self._redirect("/login?attempt=" + attempt)
+
+    def _show_login(self, attempt: str) -> None:
+        cookie = self._session_token()
+        nonce = cookie or secrets.token_urlsafe(32)
+        csrf = _form_token(nonce)
+        feedback = take_feedback(csrf, "/login", attempt)
+        page = render_login(csrf, account_contact=self.settings.account_contact,
+                            recovery_contact=self.settings.recovery_contact,
+                            **(feedback.fields if feedback else {}))
+        self._send_html(page, status=feedback.status if feedback else 200,
+                        session_cookie=nonce if not cookie else "")
+
+    def _login(self, form: dict[str, str]) -> None:
+        username = (form.get("username") or "").strip()
+        password = form.get("password") or ""
+        if not username or not password:
+            self._redirect_login_error(username, 422, username_error="" if username else "请输入用户名。",
+                                       password_error="" if password else "请输入密码。")
+            return
+        with session(self.settings.db_path) as connection:
+            try:
+                source = login_source(self.client_address[0], self.settings.trusted_proxy, self.headers.get("X-Real-IP", ""))
+                user = check_login(connection, source, username, password)
+            except LoginThrottled:
+                self._redirect_login_error(username, 429, notice="登录尝试过于频繁，请在五分钟后重试。")
+                return
+            if user:
+                revoke_session(connection, self._session_token())
+                token, _ = create_session(connection, user["id"])
+                location = _landing(connection, user)
+        if not user:
+            self._redirect_login_error(username, 422, password_error="用户名或密码不正确。")
+            return
+        self.send_response(303)
+        self._set_session_cookie(token)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def _logout(self) -> None:
+        token = self._session_token()
+        if token:
+            with session(self.settings.db_path) as connection:
+                revoke_session(connection, token)
+        self.send_response(303)
+        self._clear_session_cookie()
+        self.send_header("Location", "/login")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def _handle_onboarding(self, user: dict[str, Any], form: dict[str, str]) -> None:
+        draft = dict(form)
+        try:
+            with session(self.settings.db_path) as connection:
+                self._begin_authorized_write(connection, user["id"], "member")
+                result = create_station(
+                    connection,
+                    user["id"],
+                    form.get("workspace_name", ""),
+                    form,
+                )
+        except WorkspaceAlreadyAssigned:
+            self._redirect("/")
+            return
+        except PermissionError:
+            self._send_html("<h1>需要已启用的业务账号</h1>", status=403)
+            return
+        except (ValueError, KeyError) as exc:
+            self._send_html(
+                render_onboarding(_form_token(self._session_token()), error=str(exc), draft=draft,
+                                  field_errors=exc.fields if isinstance(exc, EquipmentFormError) else {},
+                                  username=user["username"], display_name=user["display_name"]),
+                status=422,
+            )
+            return
+        workspace_id = result["workspace"]["id"]
+        self._redirect("/?" + urllib.parse.urlencode({"workspace": workspace_id, "tab": "equipment"}))
+
+    def _handle_equipment_create(self, user: dict[str, Any], form: dict[str, str]) -> None:
+        workspace_id = (form.get("workspace") or "").strip()
+        draft = dict(form)
+        try:
+            with session(self.settings.db_path) as connection:
+                self._begin_authorized_write(connection, user["id"], "member", workspace_id)
+                create_profile(connection, workspace_id, user["id"], form)
+        except PermissionError:
+            self._send_html("<h1>403</h1><p>当前用户不属于该工作区</p>", status=403)
+            return
+        except (ValueError, KeyError) as exc:
+            try:
+                ctx = self._context({"workspace": [workspace_id], "tab": ["equipment"]})
+            except PermissionError:
+                self._send_html("<h1>此工作区的访问权限已变更</h1>", status=403)
+                return
+            ctx.update(equipment_draft=draft, equipment_error=str(exc),
+                       equipment_field_errors=exc.fields if isinstance(exc, EquipmentFormError) else {})
+            if ctx["profile"]:
+                ctx.update(msg=str(exc), msg_level="error")
+            self._send_html(render_page(ctx), status=422)
+            return
+        self._redirect("/?" + urllib.parse.urlencode({"workspace": workspace_id, "tab": "equipment"}))
+
+    def _handle_admin(self, action: str, user: dict[str, Any], form: dict[str, str]) -> None:
+        if user.get("role") != "admin":
+            self._send_html("<h1>需要平台管理员权限</h1>", status=403)
+            return
+        view = "users" if action in {"admin_create_user", "admin_user_status"} else "workspaces"
+        try:
+            with session(self.settings.db_path) as connection:
+                self._begin_authorized_write(connection, user["id"], "admin")
+                if action == "admin_create_user":
+                    created = create_user_as_admin(
+                        connection,
+                        user["id"],
+                        form.get("username", ""),
+                        form.get("password", ""),
+                        display_name=(form.get("display_name") or "").strip() or None,
+                        role=form.get("role", "member"),
+                    )
+                    message = f'用户 {created["username"]} 已创建。'
+                elif action == "admin_user_status":
+                    updated = set_user_status_as_admin(
+                        connection,
+                        user["id"],
+                        form.get("user_id", ""),
+                        form.get("status", ""),
+                        expected_impact=form.get("owner_impact", ""),
+                    )
+                    message = f'用户 {updated["username"]} 状态已更新。'
+                elif action == "admin_create_workspace":
+                    workspace = create_workspace_as_admin(
+                        connection,
+                        user["id"],
+                        form.get("name", ""),
+                        form.get("owner", ""),
+                    )
+                    message = f'工作区 {workspace["name"]} 已创建。'
+                elif action == "admin_add_member":
+                    add_member_as_admin(
+                        connection,
+                        user["id"],
+                        form.get("workspace", ""),
+                        form.get("username", ""),
+                        form.get("role", "member"),
+                    )
+                    message = "已分配工作区成员。"
+                elif action == "admin_change_member":
+                    change_member_role_as_admin(connection, user["id"], form.get("workspace", ""),
+                                                form.get("username", ""), form.get("role", ""))
+                    message = "工作区角色已更新。"
+                elif action == "admin_remove_member":
+                    remove_member_as_admin(connection, user["id"], form.get("workspace", ""), form.get("username", ""))
+                    message = "已移出工作区。"
+                else:
+                    self._send_html("<h1>未知管理操作</h1>", status=404)
+                    return
+        except PermissionError:
+            self._send_html("<h1>403</h1><p>需要平台管理员权限</p>", status=403)
+            return
+        except (ValueError, KeyError) as exc:
+            draft = {key: form[key] for key in ("username", "display_name", "workspace", "name", "owner", "role", "user_id", "status") if key in form}
+            self._admin_page(user, view, status=422, action=action, draft=draft, msg=str(exc), msg_level="error",
+                             status_filter=form.get("status_filter", "all"))
+            return
+        ticket = remember_feedback(_form_token(self._session_token()), "/admin", message=message)
+        target = {"view": view, "notice": ticket}
+        if action == "admin_user_status" and form.get("status_filter") in {"active", "disabled"}:
+            target["status"] = form["status_filter"]
+        if action in {"admin_add_member", "admin_change_member", "admin_remove_member"}:
+            target["expanded"] = form["workspace"]
+        self._redirect("/admin?" + urllib.parse.urlencode(target))
+
+    def _admin_page(self, user: dict[str, Any], view: str, *, status: int = 200, **feedback: Any) -> None:
+        with session(self.settings.db_path, read_snapshot=True) as connection:
+            current = self._current_user(connection)
+            if current is None or current["id"] != user["id"]:
+                self._redirect("/login")
+                return
+            user = current
+            try:
+                data = overview(connection, user["id"])
+            except PermissionError:
+                self._send_html("<h1>需要平台管理员权限</h1>", status=403)
+                return
+        body = render_admin_page({
+            **data, **feedback, "view": view, "user": user, "csrf": _form_token(self._session_token()),
+        })
+        self._send_html(body, status=status)
+
+    def _change_account(self, action: str, user: dict[str, Any], form: dict[str, str]) -> None:
+        cookie = self._session_token()
+        try:
+            with session(self.settings.db_path) as db:
+                previous, rotated = update_own_account(db, cookie, action, form)
+                if previous["must_change_password"]:
+                    location = _landing(db, {**previous, "must_change_password": False})
+                else:
+                    message = "密码已更新，其他会话已退出。" if rotated else "显示名已保存。"
+                    ticket = remember_feedback(_form_token(rotated or cookie), "/account", message=message)
+                    params = {"notice": ticket}
+                    if form.get("return_to"):
+                        params["return_to"] = _account_back(db, previous, form["return_to"])
+                    location = "/account?" + urllib.parse.urlencode(params)
+        except PermissionError:
+            self._redirect("/")
+            return
+        except ValueError as exc:
+            with session(self.settings.db_path) as db:
+                back = _account_back(db, user, form.get("return_to", ""))
+            self._send_html(render_account(user, _form_token(cookie), back=back, error=str(exc),
+                                           section="password" if action == "account_password" else "name",
+                                           draft_name=form.get("display_name")), status=422)
+            return
+        self.send_response(303)
+        if rotated:
+            self._set_session_cookie(rotated)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         query = urllib.parse.parse_qs(parsed.query)
@@ -92,6 +451,50 @@ class BeamHandler(BaseHTTPRequestHandler):
                     "storage": "sqlite",
                 }
             )
+            return
+        if parsed.path in {"/login", "/onboarding", "/", "/index.html"}:
+            with session(self.settings.db_path) as connection:
+                user = self._current_user(connection)
+                landing = _landing(connection, user)
+            current = "/" if parsed.path == "/index.html" else parsed.path
+            if current != landing:
+                self._redirect(landing)
+                return
+            if landing == "/login":
+                self._show_login(query.get("attempt", [""])[0])
+                return
+            if landing == "/onboarding":
+                self._send_html(render_onboarding(_form_token(self._session_token()), username=user["username"],
+                                                  display_name=user["display_name"],
+                                                  awaiting_assignment=bool(user["awaiting_assignment"])))
+                return
+            try:
+                self._send_html(render_page(self._context(query)))
+            except PermissionError as exc:
+                self._send_html(f"<h1>403</h1><p>{exc}</p>", status=403)
+            except Exception:
+                traceback.print_exc()
+                self._send_html("<h1>页面渲染失败</h1><p>请查看服务端日志。</p>", status=500)
+            return
+        if parsed.path in {"/admin", "/account"}:
+            with session(self.settings.db_path) as connection:
+                user = self._current_user(connection)
+                if user is None:
+                    self._redirect("/login")
+                    return
+                if parsed.path == "/account":
+                    back = _account_back(connection, user, query.get("return_to", [""])[0])
+                    csrf = _form_token(self._session_token())
+                    notice = take_feedback(csrf, "/account", query.get("notice", [""])[0])
+                    self._send_html(render_account(user, csrf, back=back, message=notice.fields["message"] if notice else ""))
+                    return
+            if user["must_change_password"]:
+                self._redirect("/account")
+                return
+            notice = take_feedback(_form_token(self._session_token()), "/admin", query.get("notice", [""])[0])
+            self._admin_page(user, query.get("view", ["users"])[0], msg=notice.fields["message"] if notice else "",
+                             status_filter=query.get("status", ["all"])[0],
+                             expanded_workspace=query.get("expanded", [""])[0])
             return
         if parsed.path in STATIC_TYPES:
             name = parsed.path.rsplit("/", 1)[-1]
@@ -114,16 +517,7 @@ class BeamHandler(BaseHTTPRequestHandler):
                 traceback.print_exc()
                 self._send_json({"error": "目录读取失败"}, status=500)
             return
-        if parsed.path not in {"/", "/index.html"}:
-            self._send_html("<h1>404</h1>", status=404)
-            return
-        try:
-            self._send_html(render_page(self._context(query)))
-        except PermissionError as exc:
-            self._send_html(f"<h1>403</h1><p>{exc}</p>", status=403)
-        except Exception:
-            traceback.print_exc()
-            self._send_html("<h1>页面渲染失败</h1><p>请查看服务端日志。</p>", status=500)
+        self._send_html("<h1>404</h1>", status=404)
 
     def do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
@@ -136,22 +530,64 @@ class BeamHandler(BaseHTTPRequestHandler):
             return
         raw = self.rfile.read(length).decode("utf-8", errors="replace")
         form = {key: values[0] for key, values in urllib.parse.parse_qs(raw, keep_blank_values=True).items()}
-        if not hmac.compare_digest(str(form.get("csrf", "")), CSRF_TOKEN):
-            self._send_html("<h1>CSRF 校验失败</h1>", status=403)
+        expected = _form_token(self._session_token())
+        if not expected or not hmac.compare_digest(form.get("csrf", "").encode("utf-8"), expected.encode("ascii")):
+            self._send_html('<h1>表单已失效</h1><p>请重新打开页面后提交。</p><a href="/">返回平台</a>', status=403)
             return
         action = parsed.path.rsplit("/", 1)[-1]
-        workspace_id = (form.get("workspace") or self.settings.default_workspace).strip()
+        if action == "login":
+            self._login(form)
+            return
+        if action == "logout":
+            self._logout()
+            return
+        with session(self.settings.db_path) as connection:
+            user = self._current_user(connection)
+        if user is None:
+            self._redirect("/login")
+            return
+        if action in {"account_name", "account_password"}:
+            self._change_account(action, user, form)
+            return
+        if user["must_change_password"]:
+            self._redirect("/account")
+            return
+        if action.startswith("admin_"):
+            self._handle_admin(action, user, form)
+            return
+        if user["role"] != "member":
+            self._send_html('<h1>此操作需要业务账号</h1><a href="/admin">返回平台管理</a>', status=403)
+            return
+        if action == "onboarding":
+            self._handle_onboarding(user, form)
+            return
+        if action == "equipment_create" or parsed.path == "/actions/equipment/create":
+            self._handle_equipment_create(user, form)
+            return
+        workspace_id = (form.get("workspace") or "").strip()
+        if not workspace_id:
+            with session(self.settings.db_path) as connection:
+                memberships = list_workspaces(connection, user["id"])
+            workspace_id = memberships[0]["id"] if memberships else ""
         try:
             with session(self.settings.db_path) as connection:
-                if not is_member(connection, workspace_id, self.settings.demo_user):
+                if action != "survey":
+                    self._begin_authorized_write(connection, user["id"], "member", workspace_id)
+                elif not _can_open_workspace(connection, user, workspace_id):
                     raise PermissionError("当前用户不属于该工作区")
-                tab, message, level = self._dispatch(action, form, connection, workspace_id)
+                tab, message, level = self._dispatch(action, form, connection, workspace_id, user["id"])
         except PermissionError as exc:
-            tab, message, level = "equipment", str(exc), "error"
+            self._send_html(f'<h1>操作未获授权</h1><p>{exc}</p><a href="/">返回平台</a>', status=403)
+            return
         except (ValueError, KeyError) as exc:
             if action == "update_equipment":
-                ctx = self._context({"workspace": [workspace_id], "tab": ["equipment"], "edit": ["1"]})
-                ctx.update(equipment_draft=form, equipment_error=str(exc))
+                try:
+                    ctx = self._context({"workspace": [workspace_id], "tab": ["equipment"], "edit": ["1"]})
+                except PermissionError:
+                    self._send_html("<h1>此工作区的访问权限已变更</h1>", status=403)
+                    return
+                ctx.update(equipment_draft=form, equipment_error=str(exc),
+                           equipment_field_errors=exc.fields if isinstance(exc, EquipmentFormError) else {})
                 self._send_html(render_page(ctx), status=422)
                 return
             tab, message, level = self._fallback(action), str(exc), "error"
@@ -173,10 +609,10 @@ class BeamHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
-    def _dispatch(self, action: str, form: dict[str, str], connection: Any, workspace_id: str) -> tuple[str, str, str]:
+    def _dispatch(self, action: str, form: dict[str, str], connection: Any, workspace_id: str, actor: str) -> tuple[str, str, str]:
         if action == "update_equipment":
             base_version = form.get("base_version", "")
-            profile = save_equipment_edit(connection, workspace_id, base_version, form, self.settings.demo_user)
+            profile = save_equipment_edit(connection, workspace_id, base_version, form, actor)
             if profile["version"] == base_version:
                 return "equipment", "参数与当前配置相同。", "info"
             return "equipment", "已保存设备参数。请在年度机会目录中生成适用于新配置的目录。", "info"
@@ -203,8 +639,7 @@ class BeamHandler(BaseHTTPRequestHandler):
                 refine_step_s=int(survey["refine_step_s"]),
                 max_proposals=int(survey["max_proposals"]),
             )
-            # An edit may finish while the annual geometry is being computed.
-            connection.execute("BEGIN IMMEDIATE")
+            self._begin_authorized_write(connection, actor, "member", workspace_id)
             if latest_profile(connection, workspace_id)["version"] != profile["version"]:
                 raise ValueError("计算期间设备参数已更新，请重新生成目录")
             insert_catalog(connection, built)
@@ -219,7 +654,6 @@ class BeamHandler(BaseHTTPRequestHandler):
             )
 
         if action == "inject_event":
-            connection.execute("BEGIN IMMEDIATE")
             profile = latest_profile(connection, workspace_id)
             if not profile:
                 raise ValueError("设备配置不存在")
@@ -243,7 +677,6 @@ class BeamHandler(BaseHTTPRequestHandler):
             )
 
         if action == "preview":
-            connection.execute("BEGIN IMMEDIATE")
             proposal = get_proposal(connection, workspace_id, form.get("proposal_id", ""))
             if not proposal:
                 raise ValueError("方案不存在或不属于当前工作区")
@@ -257,7 +690,7 @@ class BeamHandler(BaseHTTPRequestHandler):
                 profile=profile,
                 proposal=proposal,
                 base_version=base,
-                actor="研究者（demo）",
+                actor=actor,
             )
             self._last_preview_id = preview["id"]
             return (
@@ -274,7 +707,7 @@ class BeamHandler(BaseHTTPRequestHandler):
                 profile=profile,
                 preview_id=form.get("preview_id", ""),
                 idempotency_key=form.get("idempotency_key", ""),
-                actor="研究者（demo）",
+                actor=actor,
                 note=(form.get("note") or "").strip(),
             )
             return (
@@ -288,7 +721,7 @@ class BeamHandler(BaseHTTPRequestHandler):
                 connection,
                 workspace_id=workspace_id,
                 preview_id=form.get("preview_id", ""),
-                actor="研究者（demo）",
+                actor=actor,
                 note=(form.get("note") or "").strip(),
             )
             return "schedule", "已拒绝/暂缓；正式日程未改变。", "info"
@@ -305,9 +738,13 @@ class BeamHandler(BaseHTTPRequestHandler):
         return "schedule"
 
     def _context(self, query: dict[str, list[str]]) -> dict[str, Any]:
-        workspace_id = (query.get("workspace", [self.settings.default_workspace])[0] or "").strip()
-        with session(self.settings.db_path) as connection:
-            workspaces = list_workspaces(connection, self.settings.demo_user)
+        requested_workspace = (query.get("workspace", [""])[0] or "").strip()
+        with session(self.settings.db_path, read_snapshot=True) as connection:
+            user = self._current_user(connection)
+            if user is None or user["role"] != "member" or user.get("must_change_password"):
+                raise PermissionError("需要业务账号")
+            workspaces = list_workspaces(connection, user["id"])
+            workspace_id = requested_workspace or (workspaces[0]["id"] if workspaces else "")
             if not any(item["id"] == workspace_id for item in workspaces):
                 raise PermissionError("当前用户不属于该工作区")
             workspace = next(item for item in workspaces if item["id"] == workspace_id)
@@ -349,7 +786,7 @@ class BeamHandler(BaseHTTPRequestHandler):
             unread = unread_notifications(connection, workspace_id)
             cursor = max((item["id"] for item in notifications), default=0)
         tab = (query.get("tab", ["catalog"])[0] or "catalog").strip()
-        if tab not in {"equipment", "catalog", "events", "proposal", "schedule"}:
+        if tab not in WORKBENCH_VIEW_FIELDS:
             tab = "catalog"
         if tab == "catalog" and requested_catalog and (catalog or {}).get("id") != requested_catalog:
             message, level = "指定的目录版本不可用。此页显示当前工作区的最新目录。", "warn"
@@ -364,9 +801,12 @@ class BeamHandler(BaseHTTPRequestHandler):
         theme = resolve_theme((query.get("theme") or [""])[0])
         return {
             "settings": self.settings,
-            "csrf": CSRF_TOKEN,
+            "user": user,
+            "csrf": _form_token(self._session_token()),
             "workspaces": workspaces,
             "workspace": workspace,
+            "account_origin": _workbench_location(workspace_id, tab, query),
+            "account_view_fields": (*WORKBENCH_VIEW_FIELDS[tab], "theme"),
             "tab": tab,
             "edit_equipment": query.get("edit", [""])[0] == "1",
             **{key: query.get(key, [""])[0] for key in (*CATALOG_FILTERS, "agenda_month")},
@@ -409,8 +849,12 @@ class BeamHandler(BaseHTTPRequestHandler):
         if not workspace_id or not catalog_id:
             self._send_json({"error": "需要指定工作区与目录版本"}, status=400)
             return
-        with session(self.settings.db_path) as connection:
-            if not is_member(connection, workspace_id, self.settings.demo_user):
+        with session(self.settings.db_path, read_snapshot=True) as connection:
+            user = self._current_user(connection)
+            if user is None:
+                self._send_json({"error": "unauthorized"}, status=401)
+                return
+            if not _can_open_workspace(connection, user, workspace_id):
                 self._send_json({"error": "forbidden"}, status=403)
                 return
             catalog = get_catalog(connection, workspace_id, catalog_id)
@@ -429,8 +873,12 @@ class BeamHandler(BaseHTTPRequestHandler):
         if not workspace:
             self._send_json({"error": "需要指定工作区"}, status=400)
             return
-        with session(self.settings.db_path) as db:
-            if not is_member(db, workspace, self.settings.demo_user):
+        with session(self.settings.db_path, read_snapshot=True) as db:
+            user = self._current_user(db)
+            if user is None:
+                self._send_json({"error": "unauthorized"}, status=401)
+                return
+            if not _can_open_workspace(db, user, workspace):
                 self._send_json({"error": "forbidden"}, status=403)
                 return
             ctx = {"workspace": {"id": workspace}}
@@ -470,8 +918,12 @@ class BeamHandler(BaseHTTPRequestHandler):
             since = int(query.get("since", ["0"])[0] or 0)
         except ValueError:
             since = 0
-        with session(self.settings.db_path) as connection:
-            if not is_member(connection, workspace_id, self.settings.demo_user):
+        with session(self.settings.db_path, read_snapshot=True) as connection:
+            user = self._current_user(connection)
+            if user is None:
+                self._send_json({"error": "unauthorized"}, status=401)
+                return
+            if not _can_open_workspace(connection, user, workspace_id):
                 self._send_json({"error": "forbidden"}, status=403)
                 return
             items = list_notifications(connection, workspace_id, since, 30)
@@ -479,8 +931,8 @@ class BeamHandler(BaseHTTPRequestHandler):
         cursor = max((item["id"] for item in items), default=since)
         self._send_json({"items": items, "cursor": cursor, "unread": unread})
 
-    def _send_html(self, body: str, status: int = 200) -> None:
-        self._send_bytes(body.encode("utf-8"), "text/html; charset=utf-8", status)
+    def _send_html(self, body: str, status: int = 200, *, session_cookie: str = "") -> None:
+        self._send_bytes(body.encode("utf-8"), "text/html; charset=utf-8", status, session_cookie=session_cookie)
 
     def _send_json(self, payload: dict[str, Any], status: int = 200) -> None:
         self._send_bytes(
@@ -489,8 +941,12 @@ class BeamHandler(BaseHTTPRequestHandler):
             status,
         )
 
-    def _send_bytes(self, payload: bytes, content_type: str, status: int = 200) -> None:
+    def _send_bytes(self, payload: bytes, content_type: str, status: int = 200, *, session_cookie: str = "") -> None:
         self.send_response(status)
+        if session_cookie:
+            self._set_session_cookie(session_cookie)
+        if content_type.startswith(("text/html", "application/json")):
+            self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -503,15 +959,15 @@ class BeamHandler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
 
-def serve(host: str = "127.0.0.1", port: int = 8000, settings: Settings | None = None) -> None:
-    settings = settings or load_settings()
-    from beamplanner.demo import ensure_seeded
+def prepare_database(settings: Settings) -> None:
     from beamplanner.storage import init_db
 
     init_db(settings.db_path)
-    with session(settings.db_path) as connection:
-        if settings.auto_seed:
-            ensure_seeded(connection, settings)
+
+
+def serve(host: str = "127.0.0.1", port: int = 8000, settings: Settings | None = None) -> None:
+    settings = settings or load_settings()
+    prepare_database(settings)
     BeamHandler.settings = settings
     httpd = ThreadingHTTPServer((host, port), BeamHandler)
     try:

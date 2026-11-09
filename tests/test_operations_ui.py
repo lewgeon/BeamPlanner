@@ -41,6 +41,7 @@ class OperationsUITests(unittest.TestCase):
                        (json.dumps(["bad entry", {"label": "readable task"}]), workspace))
         handler = object.__new__(BeamHandler)
         handler.settings = temp.settings
+        handler._user = temp.user
         for tab, params, expected in [
             ("proposal", {"proposal": [entry["id"]]}, "没有可核算的数值分量"),
             ("events", {"event": [entry["event_id"]]}, "候选观测方案"),

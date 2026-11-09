@@ -6,9 +6,10 @@ Beamplanner 供观测站的计划负责人筛选年度观测机会、评估新�
 
 ## 运行与安装
 
-本地服务使用 Python 3.11 或以上版本，仅依赖标准库。空工作区首次启动时会载入合成设备、目标和基准日程。
+本地服务使用 Python 3.11 或以上版本及标准库。首次使用时，先在主机创建平台管理员，设置个人密码后即可开通业务账号和分配工作区。
 
 ```powershell
+python scripts/create_admin.py --username admin
 python run.py
 ```
 
@@ -31,12 +32,15 @@ python run.py
 ## 开发与资料
 
 ```powershell
-python scripts/seed_demo.py --targets 8
+python scripts/seed_demo.py --db data/demo.db --targets 8
+$env:BEAM_DB_PATH = "data/demo.db"
+python run.py
 python -m unittest discover -s tests -v
 ```
 
-在空演示库中运行 seed 可建立较小的目标集。设置 `BEAM_DB_PATH` 可以指定独立演示数据库。
+`seed_demo.py` 首次准备演示库时打印演示账号。使用已有演示库时，仅需设置 `BEAM_DB_PATH` 并启动。账号开通、成员交接、禁用和密码恢复操作见用户手册。
 
+- [用户使用手册](docs/用户使用手册.md)
 - [架构、对象与公式](docs/架构与对象.md)
 - [数据、许可与假设](docs/数据与假设.md)
 

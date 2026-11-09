@@ -14,6 +14,7 @@ class UITests(unittest.TestCase):
         self.temp = TempV2(target_count=8)
         self.handler = object.__new__(BeamHandler)
         self.handler.settings = self.temp.settings
+        self.handler._user = self.temp.user
 
     def tearDown(self) -> None:
         self.temp.cleanup()

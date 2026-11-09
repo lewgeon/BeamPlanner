@@ -1,0 +1,133 @@
+body.login {
+  min-height: 100vh;
+  min-height: 100dvh;
+  display: flex;
+  padding: 20px 16px;
+  background: var(--chrome);
+}
+.login__panel {
+  width: min(100%, 424px);
+  margin: auto;
+  padding: 30px clamp(22px, 4vw, 36px) 21px;
+  border: 1px solid #cbd5db;
+  border-radius: 9px;
+  background: var(--surface);
+  container-type: inline-size;
+}
+.login__heading, .login__label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.login__heading { margin-bottom: 24px; }
+.login__heading h1 { font-size: 27px; letter-spacing: -.025em; }
+.login__heading .brand { gap: 5px; color: var(--muted); font-size: 14px; letter-spacing: -.35px; }
+.login__form, .login__field { display: grid; }
+.login__form { gap: 3px; }
+.login__field { gap: 4px; min-width: 0; }
+.login__field label { font-weight: 550; }
+.login__field .input {
+  width: 100%;
+  min-width: 0;
+  height: 43px;
+  padding: 7px 12px;
+  font-size: 16px;
+}
+.login__field .input:focus, .login__field .input:focus-visible {
+  outline: 2px solid #45667b;
+  outline-offset: -2px;
+  border-color: #45667b;
+  box-shadow: none;
+}
+.login__field .input[aria-invalid="true"] { border-color: var(--bad); }
+.login__field .input[aria-invalid="true"]:focus { outline-color: var(--bad); }
+@media (forced-colors: active) {
+  .login__field .input:focus, .login__field .input[aria-invalid="true"]:focus {
+    border-color: Highlight;
+    outline-color: Highlight;
+  }
+}
+.login__error { min-block-size: 1.5em; color: var(--bad); font-size: 14px; line-height: 1.5; }
+@container (max-width: 18rem) {
+  .login__error { font-size: 13px; }
+}
+@container (max-width: 15rem) {
+  #login-password-error { min-block-size: 3em; }
+}
+.login__password { position: relative; }
+.login__password:has(button:not([hidden])) input { padding-right: 45px; }
+.login__password:has(button:not([hidden])) input::-ms-reveal { display: none; }
+.login__password button {
+  position: absolute;
+  inset: 4px 4px 4px auto;
+  display: grid;
+  place-items: center;
+  width: 35px;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--muted);
+}
+.login__password button:hover { background: var(--paper); color: var(--ink); }
+.login__password input[type="password"] + button .eye-closed,
+.login__password input[type="text"] + button .eye-open { display: none; }
+.login__form .btn { width: 100%; min-height: 43px; font-size: 16px; }
+.login__panel footer { margin-top: 16px; text-align: center; }
+.login__link {
+  display: inline-block;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #45667b;
+  font-size: 14px;
+  line-height: 1.65;
+  text-decoration: none;
+}
+.login__link:hover { text-decoration: underline; text-underline-offset: 3px; }
+.login-help {
+  display: none;
+  position: fixed;
+  z-index: 5;
+  inset: 0;
+  height: fit-content;
+  max-height: calc(100vh - 24px);
+  max-height: calc(100dvh - 24px);
+  overflow: auto;
+  width: min(20rem, calc(100% - 32px));
+  padding: 20px 22px 16px;
+  margin: auto;
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid #bdc9d0;
+  border-radius: 7px;
+  box-shadow: 0 5px 24px #25333f29;
+}
+.login-help:target:not([popover]) { display: block; }
+.login-help:popover-open { display: block; }
+.login-help h2 { margin-bottom: 6px; font-size: 18px; }
+.login-help p { line-height: 1.65; }
+.login-help__contact { margin-top: 8px; overflow-wrap: anywhere; }
+.login-help__contact a { color: #45667b; text-decoration: underline; text-underline-offset: 3px; }
+.login-help .login__link { margin-top: 12px; }
+@supports (position-area: bottom) {
+  @media (min-height: 620px) {
+    #open-link { anchor-name: --login-open; }
+    #recover-link { anchor-name: --login-recover; }
+    .login-help[popover] {
+      inset: auto;
+      position-area: block-end;
+      position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+      margin: 7px 0;
+      justify-self: anchor-center;
+      max-height: calc(50dvh - 32px);
+    }
+    #open-account[popover] { position-anchor: --login-open; }
+    #recover-account[popover] {
+      position-anchor: --login-recover;
+      position-area: block-end span-inline-start;
+      justify-self: end;
+    }
+  }
+}

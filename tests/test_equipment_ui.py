@@ -50,7 +50,11 @@ class EquipmentFileTests(unittest.TestCase):
 
     def test_missing_profile_shows_config_route_without_fake_limits(self):
         page = render({"profile": None})
-        self.assertIn("BEAM_EQUIPMENT_CONFIG", page)
+        self.assertIn('action="/actions/equipment_create"', page)
+        fields = _FormFields(page).inputs
+        self.assertEqual(fields["frequency_ghz"]["value"], "")
+        self.assertEqual(fields["frequency_ghz"]["data-example"], "8.56")
+        self.assertIn("创建设备配置", page)
         self.assertNotIn("eq-plot__limit", page)
 
 
@@ -94,12 +98,18 @@ class EquipmentEditUITests(unittest.TestCase):
         self.assertEqual(fields["base_version"]["value"], "initial")
         self.assertEqual(fields["frequency_ghz"]["value"], "8.56")
         self.assertEqual(fields["tx_power_kw"]["value"], "1000")
-        self.assertEqual(fields["latitude_deg"]["min"], "-90")
-        self.assertEqual(fields["setup_seconds"]["step"], "1")
+        self.assertEqual(fields["latitude_deg"]["inputmode"], "decimal")
+        self.assertEqual(fields["setup_seconds"]["inputmode"], "numeric")
+        self.assertNotIn(" 至 ", page)
+        for field in FIELDS:
+            self.assertEqual(fields[field.name]["aria-describedby"], f"eq-{field.name}-unit")
+            self.assertNotIn("placeholder", fields[field.name])
+            self.assertNotIn("title", fields[field.name])
 
     def test_rejected_values_stay_visible_and_are_escaped(self):
         draft = {"base_version": "initial", "latitude_deg": 'bad"><script>', "longitude_deg": ""}
-        page = render({**self.context, "equipment_draft": draft, "equipment_error": "纬度需要有限数值"})
+        page = render({**self.context, "equipment_draft": draft, "equipment_error": "纬度需要有限数值",
+                       "equipment_field_errors": {"latitude_deg": "纬度需要有限数值"}})
         form = _FormFields(page)
         self.assertEqual(form.inputs["latitude_deg"]["value"], draft["latitude_deg"])
         self.assertEqual(form.inputs["latitude_deg"]["type"], "text")

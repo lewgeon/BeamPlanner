@@ -1,8 +1,34 @@
-// Run against a seeded local demo. Playwright and Chromium are development tools only.
+// Set BEAM_TEST_USERNAME and BEAM_TEST_PASSWORD to a business account in the seeded local demo.
 const assert = require("node:assert/strict");
 const { chromium } = require("playwright");
 
 const base = new URL(process.argv[2] || "http://127.0.0.1:8017/");
+
+async function login(page) {
+  const username = process.env.BEAM_TEST_USERNAME;
+  const password = process.env.BEAM_TEST_PASSWORD;
+  if (!username || !password) throw new Error("Set BEAM_TEST_USERNAME and BEAM_TEST_PASSWORD for the seeded workspace.");
+  const loginURL = new URL("/login", base);
+  await page.goto(loginURL.href);
+  assert.equal(page.url(), loginURL.href, "Expected the local login page");
+  const form = page.locator('form[method="post"][action="/actions/login"]');
+  await form.waitFor();
+  let response;
+  try {
+    await form.locator('[name="username"]').fill(username);
+    await form.locator('[name="password"]').fill(password);
+    [response] = await Promise.all([
+      page.waitForResponse(r => r.url() === new URL("/actions/login", base).href && r.request().method() === "POST"),
+      form.getByRole("button", {name: "登录", exact: true}).click(),
+    ]);
+  } catch {
+    // Playwright's diagnostic call log can include the argument passed to fill().
+    throw new Error("Could not submit the workbench login form.");
+  }
+  assert.equal(response.status(), 303, "The supplied test credentials were not accepted");
+  assert.equal(response.headers().location, "/", "Use a business account with a personal password and a workspace");
+  await page.waitForURL(url => url.origin === base.origin && url.pathname === "/");
+}
 
 async function checkCatalogue(page) {
   const documents = [];
@@ -12,6 +38,11 @@ async function checkCatalogue(page) {
   await page.goto(base.href);
   const version = await page.locator("#catalog-results").getAttribute("data-catalog");
   assert.ok(version, "Load the seeded annual catalogue first");
+  const account = page.getByRole("link", {name: /账号设置/});
+  async function accountView() {
+    const accountURL = new URL(await account.getAttribute("href"), base);
+    return new URL(accountURL.searchParams.get("return_to"), base).searchParams;
+  }
   await page.evaluate(() => {
     window.originalNav = document.querySelector("#primary-nav");
     window.originalYear = document.querySelector("#window-year");
@@ -42,6 +73,7 @@ async function checkCatalogue(page) {
   release();
   await page.unrouteAll({behavior: "wait"});
   assert.equal(await page.locator(".cat-month[aria-current]").getAttribute("data-month"), second);
+  assert.equal((await accountView()).get("month"), second);
   assert.equal(new URL(page.url()).searchParams.get("view"), "windows");
 
   const search = page.locator(".cat-search input[type=search]");
@@ -52,8 +84,10 @@ async function checkCatalogue(page) {
   await page.goBack();
   await page.waitForFunction(() => !new URL(location.href).searchParams.has("q") &&
     document.querySelector(".cat-search input[type=search]").value === "");
+  assert.equal((await accountView()).get("q"), null);
   await page.goForward();
   await page.waitForFunction(() => document.querySelector(".cat-search input[type=search]").value === "no-matching-target");
+  assert.equal((await accountView()).get("q"), "no-matching-target");
   await page.locator(".cat-clear").click();
   await page.waitForFunction(() => document.querySelector("#catalog-results").dataset.month === "");
   await page.locator('[data-focus-key="next"]').click();
@@ -62,9 +96,49 @@ async function checkCatalogue(page) {
   assert.equal(await page.evaluate(() => originalNav === document.querySelector("#primary-nav") &&
     originalYear === document.querySelector("#window-year")), true);
   assert.equal(documents.length, 1, "filter actions and history must preserve the document");
+  await account.click();
+  await page.getByRole("link", {name: "返回工作台"}).click();
+  const returned = new URL(page.url()).searchParams;
+  assert.equal(returned.get("page"), "2", "Return to the same result page after changing filters");
+  assert.equal(returned.get("catalog"), version);
 }
 
 async function checkLayout(page) {
+  await page.evaluate(() => window.scrollTo(0, 0));
+  const identity = page.locator(".topbar__user span");
+  const name = await identity.textContent();
+  await identity.evaluate(el => { el.textContent = "台站联合观测值班组".repeat(6); });
+  for (const width of [1441, 1321, 1161, 991, 860, 390, 320]) {
+    await page.setViewportSize({width, height: 900});
+    const obstructed = await page.locator(".topbar :is(a,button,select):visible").evaluateAll(controls =>
+      controls.filter(control => {
+        const rect = control.getBoundingClientRect();
+        return !control.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+      }).map(control => control.textContent.trim()));
+    assert.deepEqual(obstructed, [], "Top navigation targets must remain reachable at " + width);
+    if (width >= 1321) assert.ok(await page.locator("#layout-toggle span").isVisible(),
+      "Keep the layout control labelled when there is room for both navigation and station selection");
+    const drawings = await page.locator("#primary-nav svg").evaluateAll(icons => icons.map(icon => {
+      const ink = icon.getBBox();
+      const box = icon.getBoundingClientRect();
+      const target = icon.closest("a").getBoundingClientRect();
+      return ink.width >= 16 && ink.height >= 16 && box.width >= 16 && box.width <= 17 &&
+        box.height === box.width && target.height >= 40;
+    }));
+    assert.deepEqual(drawings, [true, true, true, true], "Check all four icon footprints at " + width);
+  }
+  await identity.evaluate((el, text) => { el.textContent = text; }, name);
+  await page.setViewportSize({width: 1440, height: 900});
+  await page.mouse.move(0, 200);
+  const tools = await page.locator(".layout-toggle, .topbar__user, .session-exit").evaluateAll(controls =>
+    controls.map(control => {
+      const style = getComputedStyle(control);
+      return [style.backgroundColor, style.fontSize, style.gap, control.querySelector("svg").getBoundingClientRect().width];
+    }));
+  assert.equal(tools.length, 3);
+  assert.deepEqual(tools[0], tools[1]);
+  assert.deepEqual(tools[1], tools[2]);
+  assert.equal(tools[0][0], "rgba(0, 0, 0, 0)", "Resting toolbar actions share the shell background");
   const toggle = page.locator("#layout-toggle");
   await toggle.focus();
   await page.keyboard.press("Space");
@@ -152,6 +226,7 @@ async function main() {
     const page = await browser.newPage({viewport: {width: 1440, height: 900}});
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
+    await login(page);
     await checkCatalogue(page);
     await checkHistory(page);
     await checkLayout(page);
@@ -159,6 +234,7 @@ async function main() {
     assert.deepEqual(errors, []);
 
     const noJs = await browser.newPage({javaScriptEnabled: false});
+    await login(noJs);
     await noJs.goto(base.href);
     assert.equal(await noJs.locator("#layout-toggle").isVisible(), false);
     await noJs.locator('[data-focus-key="view-windows"]').click();

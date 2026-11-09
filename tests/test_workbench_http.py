@@ -3,17 +3,17 @@ from __future__ import annotations
 
 import threading
 import unittest
-from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
-from urllib.parse import urlencode, urlsplit, parse_qs
+from urllib.parse import urlsplit, parse_qs, urlencode
 
 from tests.support import TempV2
 from tests.test_ui_workbench import _Doc
-from app.server import BeamHandler, CSRF_TOKEN
+from tests.http_forms import FormClient
+from app.server import BeamHandler
 from beamplanner.storage import latest_catalog, latest_schedule, list_proposals, session
 
 
-class WorkbenchHTTPTests(unittest.TestCase):
+class WorkbenchHTTPTests(FormClient, unittest.TestCase):
     def setUp(self):
         self.temp = TempV2(target_count=8)
         self.addCleanup(self.temp.cleanup)
@@ -27,17 +27,28 @@ class WorkbenchHTTPTests(unittest.TestCase):
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
         self.workspace = self.temp.settings.default_workspace
+        self.assertEqual(self.sign_in(self.temp.user["username"], self.temp.password)[0], 303)
 
-    def request(self, path, fields=None):
-        conn = HTTPConnection(*self.server.server_address, timeout=20)
-        try:
-            conn.request("GET" if fields is None else "POST", path,
-                         body=None if fields is None else urlencode(fields),
-                         headers={"Content-Type": "application/x-www-form-urlencoded"})
-            response = conn.getresponse()
-            return response.status, response.getheader("Location"), response.read().decode()
-        finally:
-            conn.close()
+    def test_account_return_links_are_local_and_scoped_to_current_membership(self):
+        origin = "/?" + urlencode({"workspace": self.workspace, "tab": "equipment"})
+        for request_origin, expected in (
+            (origin + "&msg=untrusted", origin),
+            (origin + "&edit=1&q=unused", origin + "&edit=1"),
+            ("/?workspace=" + self.workspace + "&tab=catalog&month=09&q=Ryugu",
+             "/?workspace=" + self.workspace + "&tab=catalog&month=09&q=Ryugu"),
+            ("/?workspace=other&tab=equipment", "/"),
+            ("/admin?view=audit", "/"),
+            ("//external.invalid/", "/"),
+        ):
+            with self.subTest(origin=request_origin):
+                status, _, page = self.request("/account?" + urlencode({"return_to": request_origin}))
+                self.assertEqual(status, 200)
+                link = next(link for link in _Doc(page).tags("a") if "返回工作台" in link.deep_text())
+                self.assertEqual(link.attrs["href"], expected)
+        fields = {"csrf": self.csrf_at("/account"), "return_to": origin, "display_name": "值班调度员"}
+        status, redirect, _ = self.request("/actions/account_name", fields)
+        self.assertEqual(status, 303)
+        self.assertEqual(parse_qs(urlsplit(redirect).query)["return_to"], [origin])
 
     def test_edit_uses_form_units_invalidates_open_preview_and_builds_new_catalogue(self):
         ok, _, home = self.request("/")
@@ -50,7 +61,7 @@ class WorkbenchHTTPTests(unittest.TestCase):
             self.assertTrue(any(p["duration_s"] > 300 for p in proposals))
             selected = next(p for p in proposals if p["ranking_mode"] == "utility")
 
-        fields = {"workspace": self.workspace, "csrf": CSRF_TOKEN}
+        fields = {"workspace": self.workspace, "csrf": self.csrf_at("/")}
         status, location, _ = self.request("/actions/preview", {**fields, "proposal_id": selected["id"]})
         self.assertEqual(status, 303)
         preview_id = parse_qs(urlsplit(location).query)["preview"][0]
@@ -63,11 +74,14 @@ class WorkbenchHTTPTests(unittest.TestCase):
         self.assertEqual(float(values["frequency_ghz"]), 8.56)
         update = "/actions/update_equipment"
         self.assertEqual(self.request(update, {**values, "csrf": "invalid"})[0], 403)
-        status, _, invalid = self.request(update, {**values, "frequency_ghz": "", "min_elevation_deg": "25"})
+        status, _, invalid = self.request(update, {**values, "frequency_ghz": "", "loss_db": "-2", "min_elevation_deg": "25"})
         self.assertEqual(status, 422)
         draft = {n.attrs.get("name"): n.attrs.get("value") for n in _Doc(invalid).tags("input")}
         self.assertEqual(draft["frequency_ghz"], "")
         self.assertEqual(draft["min_elevation_deg"], "25")
+        errors = [node.attrs["name"] for node in _Doc(invalid).tags("input") if node.attrs.get("aria-invalid") == "true"]
+        self.assertEqual(errors, ["frequency_ghz", "loss_db"])
+        self.assertIn('id="eq-frequency_ghz-error"', invalid)
 
         saved, _, _ = self.request(update, {**values, "max_continuous_seconds": "300"})
         self.assertEqual(saved, 303)
