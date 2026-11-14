@@ -20,6 +20,7 @@ from app.server import BeamHandler
 from app.accounts import login_source
 from app.feedback import remember_feedback, take_feedback
 from tests.support import TempV2
+from beamplanner.auth import create_user
 from beamplanner.config import load_settings
 from beamplanner.storage import session
 
@@ -142,12 +143,12 @@ class LoginHTTPTests(FormClient, unittest.TestCase):
             self.assertNotIn("private-password", body + url)
             return url
 
-        first, second = fail("台站一组"), fail("台站二组")
+        first, second = fail("station-one"), fail("station-two")
         self.assertNotEqual(first, second)
         self.cookie = ""
         self.assertEqual(self.request(first)[0], 200)
         self.cookie = first_browser
-        for url, name in [(second, "台站二组"), (first, "台站一组")]:
+        for url, name in [(second, "station-two"), (first, "station-one")]:
             status, _, body = self.request(url)
             self.assertEqual(status, 422)
             self.assertIn(f'value="{name}"', body)
@@ -179,6 +180,24 @@ class LoginHTTPTests(FormClient, unittest.TestCase):
                         self.assertNotRegex(body, rf'<input id="{field}"[^>]*aria-invalid="true"')
         with session(self.temp.settings.db_path) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM login_failures").fetchone()[0], 0)
+
+    def test_login_rejects_illegal_characters_before_any_attempt(self) -> None:
+        for name in ("观测员", "ａｂ", " admin ", "ad min", "bad!", "a" * 33):
+            with self.subTest(name=name):
+                status, _, body = self.sign_in(name, "private-password")
+                self.assertEqual(status, 422)
+                self.assertIn("用户名只允许英文字母、数字、下划线、连字符", body)
+                self.assertIn(f'value="{name}"', body)
+                self.assertRegex(body, r'<input id="login-user"[^>]*aria-invalid="true"')
+                self.assertNotIn("private-password", body)
+        with session(self.temp.settings.db_path) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM login_failures").fetchone()[0], 0)
+
+    def test_login_accepts_32_character_username(self) -> None:
+        name = "b" * 32
+        with session(self.temp.settings.db_path) as db:
+            create_user(db, name, "secret123")
+        self.assertEqual(self.sign_in(name, "secret123")[:2], (303, "/onboarding"))
 
     def test_logout_revokes_session(self) -> None:
         self.login()
@@ -244,19 +263,18 @@ class LoginHTTPTests(FormClient, unittest.TestCase):
             for _ in range(10):
                 self.assertEqual(self.sign_in(name, "incorrect")[0], 422)
             self.assertEqual(self.login()[0], 429)
-            self.assertEqual(self.sign_in("其他账号", "incorrect")[0], 422)
+            self.assertEqual(self.sign_in("other-account", "incorrect")[0], 422)
         with patch("app.accounts.time.time", return_value=1300):
             self.assertEqual(self.login()[0], 303)
 
-    def test_legacy_and_compatibility_spellings_share_failure_limit(self) -> None:
-        with session(self.temp.settings.db_path) as db:
-            db.execute("UPDATE users SET username=? WHERE id=?", ("ϲ", self.temp.user["id"]))
+    def test_case_variants_share_failure_limit(self) -> None:
+        name = self.temp.user["username"]
         with patch("app.accounts.time.time", return_value=1000):
-            for name in ["Ϲ", "ς"] * 5:
-                self.assertEqual(self.sign_in(name, "incorrect")[0], 422)
-            self.assertEqual(self.sign_in("σ", self.temp.password)[0], 429)
+            for variant in [name.upper(), name.lower()] * 5:
+                self.assertEqual(self.sign_in(variant, "incorrect")[0], 422)
+            self.assertEqual(self.sign_in(name.upper(), self.temp.password)[0], 429)
         with patch("app.accounts.time.time", return_value=1300):
-            self.assertEqual(self.sign_in("Ϲ", self.temp.password)[0], 303)
+            self.assertEqual(self.sign_in(name.upper(), self.temp.password)[0], 303)
 
     def test_ip_failure_limit_is_shared_across_attempted_names(self) -> None:
         with patch("app.accounts.time.time", return_value=1000):

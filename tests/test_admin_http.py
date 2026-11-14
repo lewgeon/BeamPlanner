@@ -167,15 +167,26 @@ class AdminHTTPTests(FormClient, unittest.TestCase):
         self.login("member", "member123")
         self.assertEqual(self.request("/actions/admin_create_workspace", {"csrf": self.csrf_at("/onboarding"), "name": "站", "owner": "member"})[0], 403)
 
+    def test_create_user_rejects_non_ascii_username_with_actionable_message(self) -> None:
+        self.login("admin", "admin123")
+        status, _, body = self.request(
+            "/actions/admin_create_user",
+            {"csrf": self.csrf_at("/admin"), "username": "观测一组", "password": "initial-pass"},
+        )
+        self.assertEqual(status, 422)
+        self.assertIn("用户名只允许英文字母、数字、下划线、连字符", body)
+        self.assertIn('value="观测一组"', body)
+        self.assertNotIn("initial-pass", body)
+
     def test_first_password_restricts_all_entry_points_and_rotates_session(self) -> None:
         self.login("admin", "admin123")
         csrf = self.csrf_at("/admin")
-        created = self.request("/actions/admin_create_user", {"csrf": csrf, "username": "观测一组", "password": "initial-pass"})
+        created = self.request("/actions/admin_create_user", {"csrf": csrf, "username": "observer-01", "password": "initial-pass"})
         self.assertEqual(created[0], 303)
-        allocated = self.request("/actions/admin_create_workspace", {"csrf": csrf, "name": "一号站", "owner": "观测一组"})
+        allocated = self.request("/actions/admin_create_workspace", {"csrf": csrf, "name": "一号站", "owner": "observer-01"})
         self.assertEqual(allocated[0], 303)
         self.cookie = ""
-        self.assertEqual(self.login("观测一组", "initial-pass")[:2], (303, "/account"))
+        self.assertEqual(self.login("observer-01", "initial-pass")[:2], (303, "/account"))
         with session(self.db_path) as db:
             workspace = db.execute("SELECT id FROM workspaces WHERE name='一号站'").fetchone()[0]
         restricted_cookie = self.cookie

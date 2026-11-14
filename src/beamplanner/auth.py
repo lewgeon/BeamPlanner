@@ -6,7 +6,6 @@ import hmac
 import re
 import secrets
 import sqlite3
-import unicodedata
 from datetime import timedelta
 from typing import Any, Mapping
 
@@ -19,27 +18,27 @@ SCRYPT_P = 1
 SCRYPT_DKLEN = 32
 SESSION_TTL_SECONDS = 12 * 3600
 USER_COLUMNS = "id, username, display_name, role, status, created_at, last_login_at, must_change_password, awaiting_assignment"
-USERNAME_PATTERN = re.compile(r"^[^\s]{1,32}$")
+USERNAME_PATTERN = re.compile(r"^[a-z0-9_-]+$")
+LOGIN_USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
 
 def normalize_username(value: str) -> str:
     return (value or "").strip().lower()
 
 
-def username_key(value: str) -> str:
-    """Caseless compatibility key shared by lookup, registration and throttling."""
-    normalized = unicodedata.normalize("NFKC", value or "").strip()
-    return unicodedata.normalize("NFKC", normalized.casefold()).strip()
-
-
 def validate_username(value: str) -> str:
-    # Preserve the readable lowercase spelling (e.g. straße) as the login name.
-    name = normalize_username(unicodedata.normalize("NFKC", value or ""))
+    name = normalize_username(value)
+    if not 1 <= len(name) <= 32:
+        raise ValueError("用户名需为 1 至 32 个字符")
     if not USERNAME_PATTERN.fullmatch(name):
-        raise ValueError("用户名需为 1 至 32 个非空白字符")
-    if not all(char.isalnum() or char in "_-" for char in name):
-        raise ValueError("用户名只允许字母、数字、下划线、连字符")
+        raise ValueError("用户名只允许英文字母、数字、下划线、连字符")
     return name
+
+
+def validate_login_username(value: str) -> str:
+    if not LOGIN_USERNAME_PATTERN.fullmatch(value or ""):
+        raise ValueError("用户名只允许英文字母、数字、下划线、连字符")
+    return value
 
 
 def validate_password(value: str) -> str:
@@ -114,20 +113,10 @@ def get_user(connection: sqlite3.Connection, user_id: str) -> dict[str, Any] | N
 
 
 def _find_login(connection: sqlite3.Connection, username: str, columns: str) -> sqlite3.Row | None:
-    exact = connection.execute(
+    return connection.execute(
         f"SELECT {columns} FROM users WHERE username = ?",
         (normalize_username(username),),
     ).fetchone()
-    if exact is not None:
-        return exact
-    # Older accounts can have distinct stored spellings of the same NFKC key.
-    # A third spelling must never pick one of those users by row order.
-    connection.create_function("beam_username_key", 1, username_key, deterministic=True)
-    matches = connection.execute(
-        f"SELECT {columns} FROM users WHERE beam_username_key(username) = ? LIMIT 2",
-        (username_key(username),),
-    ).fetchall()
-    return matches[0] if len(matches) == 1 else None
 
 
 def get_user_by_username(connection: sqlite3.Connection, username: str) -> dict[str, Any] | None:
@@ -150,12 +139,11 @@ def create_user(
         raise ValueError("无效的账号角色")
     password_hash = hash_password(password)
     user_id = user_id or f"usr-{secrets.token_hex(8)}"
-    connection.create_function("beam_username_key", 1, username_key, deterministic=True)
     try:
         inserted = connection.execute(
             "INSERT INTO users(id, username, display_name, password_hash, role, status, created_at, must_change_password) "
             "SELECT ?, ?, ?, ?, ?, 'active', ?, ? "
-            "WHERE NOT EXISTS (SELECT 1 FROM users WHERE username = ? OR beam_username_key(username) = ?)",
+            "WHERE NOT EXISTS (SELECT 1 FROM users WHERE username = ?)",
             (
                 user_id,
                 name,
@@ -164,8 +152,7 @@ def create_user(
                 role,
                 utcnow_iso(),
                 int(temporary_password),
-                normalize_username(username),
-                username_key(name),
+                name,
             ),
         )
     except sqlite3.IntegrityError as exc:

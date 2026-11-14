@@ -17,6 +17,7 @@ from beamplanner.auth import (
     create_session,
     resolve_session,
     revoke_session,
+    validate_login_username,
 )
 from beamplanner.catalog import build_catalog, diff_catalogs
 from beamplanner.config import Settings, load_settings
@@ -232,11 +233,17 @@ class BeamHandler(BaseHTTPRequestHandler):
                         session_cookie=nonce if not cookie else "")
 
     def _login(self, form: dict[str, str]) -> None:
-        username = (form.get("username") or "").strip()
+        raw_username = form.get("username") or ""
+        username = raw_username.strip()
         password = form.get("password") or ""
         if not username or not password:
             self._redirect_login_error(username, 422, username_error="" if username else "请输入用户名。",
                                        password_error="" if password else "请输入密码。")
+            return
+        try:
+            validate_login_username(raw_username)
+        except ValueError as exc:
+            self._redirect_login_error(raw_username, 422, username_error=str(exc))
             return
         with session(self.settings.db_path) as connection:
             try:

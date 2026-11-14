@@ -20,7 +20,7 @@ from beamplanner.auth import (
     revoke_session,
     revoke_user_sessions,
     set_user_status,
-    username_key,
+    validate_login_username,
     validate_password,
     validate_username,
     verify_password,
@@ -52,13 +52,37 @@ class AuthTests(unittest.TestCase):
     def test_username_normalization_and_validation(self) -> None:
         self.assertEqual(normalize_username("  Alice  "), "alice")
         self.assertEqual(validate_username("a"), "a")
-        self.assertEqual(validate_username("观测员-01"), "观测员-01")
+        self.assertEqual(validate_username("Observer-01"), "observer-01")
         with self.assertRaises(ValueError):
             validate_username("   ")
         with self.assertRaises(ValueError):
             validate_username("a" * 33)
         with self.assertRaises(ValueError):
             validate_username("bad name")
+        for name in ("观测员-01", "ＡＢＣ", "straße", "bad!"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                validate_username(name)
+
+    def test_login_username_validation_rejects_anything_outside_ascii_letters_digits_dash_underscore(self) -> None:
+        self.assertEqual(validate_login_username("Observer-01"), "Observer-01")
+        self.assertEqual(validate_login_username("a" * 32), "a" * 32)
+        for name in ("观测员", "ａｂ", "straße", "bad!", "a b", " admin ", "admin\t", "", "a" * 33):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "英文字母"):
+                validate_login_username(name)
+
+    def test_registration_accepts_32_character_boundary(self) -> None:
+        self.assertEqual(validate_username("c" * 32), "c" * 32)
+        with session(self.db_path) as connection:
+            self.assertEqual(create_user(connection, "d" * 32, "secret123")["username"], "d" * 32)
+
+    def test_legacy_non_ascii_account_case_variants_at_auth_layer(self) -> None:
+        with session(self.db_path) as connection:
+            legacy = create_user(connection, "legacy", "legacy123")
+            connection.execute("UPDATE users SET username='ａｂ' WHERE id=?", (legacy["id"],))
+            self.assertEqual(authenticate(connection, "ａｂ", "legacy123")["id"], legacy["id"])
+            self.assertEqual(authenticate(connection, "ＡＢ", "legacy123")["id"], legacy["id"])
+            self.assertIsNone(authenticate(connection, "AB", "legacy123"))
+            self.assertIsNone(get_user_by_username(connection, "ab"))
 
     def test_create_user_rejects_duplicate_case_insensitive(self) -> None:
         with session(self.db_path) as connection:
@@ -100,47 +124,15 @@ class AuthTests(unittest.TestCase):
             self.assertIsNone(get_user_by_username(connection, "alice")["last_login_at"])
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM sessions").fetchone()[0], 0)
 
-    def test_width_normalization_preserves_legacy_login_ownership(self) -> None:
+    def test_registration_rejects_non_ascii_and_fullwidth(self) -> None:
         with session(self.db_path) as connection:
-            chinese = create_user(connection, "林工－０１", "chinese123")
-            self.assertEqual(chinese["username"], "林工-01")
-            self.assertEqual(authenticate(connection, "林工－０１", "chinese123")["id"], chinese["id"])
-            with self.assertRaises(ValueError):
-                create_user(connection, "林工-01", "another123")
-
-            wide = create_user(connection, "wide", "wide-password")
-            connection.execute("UPDATE users SET username='ａｂ' WHERE id=?", (wide["id"],))
-            self.assertEqual(authenticate(connection, "AB", "wide-password")["id"], wide["id"])
-            with self.assertRaises(ValueError):
-                create_user(connection, "ab", "another123")
-            narrow = create_user(connection, "narrow", "narrow-password")
-            connection.execute("UPDATE users SET username='ab' WHERE id=?", (narrow["id"],))
-            self.assertEqual(authenticate(connection, "ＡＢ", "wide-password")["id"], wide["id"])
-            self.assertEqual(authenticate(connection, "AB", "narrow-password")["id"], narrow["id"])
-            self.assertIsNone(authenticate(connection, "ab", "wide-password"))
-            self.assertIsNone(authenticate(connection, "ａb", "narrow-password"))
-            self.assertIsNone(get_user_by_username(connection, "ａb"))
-
-    def test_caseless_key_preserves_legacy_sigma_and_is_idempotent(self) -> None:
-        for spelling, equivalent in (("Ϲ", "ϲ"), ("ΟΣ", "οσ"), ("常用Ａ组", "常用a组"),
-                                     ("Straße", "strasse"), ("ꭰ", "Ꭰ")):
-            with self.subTest(spelling=spelling):
-                key = username_key(spelling)
-                self.assertEqual(key, username_key(equivalent))
-                self.assertEqual(key, username_key(key))
-        with session(self.db_path) as connection:
-            legacy = create_user(connection, "legacy", "original123")
-            # v0.4.3 stored the lunate sigma in lower case, without NFKC.
-            connection.execute("UPDATE users SET username=? WHERE id=?", ("ϲ", legacy["id"]))
-            self.assertEqual(authenticate(connection, "Ϲ", "original123")["id"], legacy["id"])
-            for spelling in ("Ϲ", "σ", "ς"):
-                with self.subTest(spelling=spelling), self.assertRaisesRegex(ValueError, "已存在"):
-                    create_user(connection, spelling, "different123")
-            created = create_user(connection, "ΟΣ", "accepted123")
-            self.assertEqual(created["username"], "ος")
-            self.assertEqual(authenticate(connection, "οσ", "accepted123")["id"], created["id"])
+            for name in ("观测员", "林工－０１", "ＡＢＣ", "straße"):
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, "英文字母"):
+                    create_user(connection, name, "secret123")
+            created = create_user(connection, "Lin-Gong-01", "secret123")
+            self.assertEqual(created["username"], "lin-gong-01")
             with self.assertRaisesRegex(ValueError, "已存在"):
-                create_user(connection, "οσ", "different123")
+                create_user(connection, "lin-gong-01", "different123")
 
     def test_authenticate_success_and_failure(self) -> None:
         with session(self.db_path) as connection:

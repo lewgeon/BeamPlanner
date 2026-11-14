@@ -159,7 +159,7 @@ def _users(ctx: Mapping[str, Any]) -> str:
         + '<div class="admin-inputs">'
         '<label>用户名<input id="new-username" name="username" required '
         f'autocomplete="off" spellcheck="false" value="{esc(values.get("username"))}">'
-        '<small>1–32 个字符，可用中文、字母、数字、下划线和连字符。英文字母不区分大小写。</small></label>'
+        '<small>1–32 个字符，仅限英文字母、数字、下划线和连字符。英文字母不区分大小写。</small></label>'
         '<label>显示名<input name="display_name" '
         f'autocomplete="off" value="{esc(values.get("display_name"))}">'
         '<small>留空时使用用户名。</small></label>'

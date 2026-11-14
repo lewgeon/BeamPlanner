@@ -9,7 +9,7 @@ from typing import Any
 
 from beamplanner.auth import (
     authenticate, create_session, get_user_by_username, hash_password, resolve_session, revoke_user_sessions,
-    username_key, validated_display_name, verify_password,
+    normalize_username, validated_display_name, verify_password,
 )
 from beamplanner.storage import audit
 from beamplanner.utils import sha256_text
@@ -32,7 +32,7 @@ def check_login(db: sqlite3.Connection, source: str, username: str, password: st
     # Serialize counting and authentication so a burst cannot pass the limit in parallel.
     db.execute("BEGIN IMMEDIATE")
     now = int(time.time())
-    key = sha256_text(username_key(username))
+    key = sha256_text(normalize_username(username))
     db.execute("DELETE FROM login_failures WHERE attempted_at <= ?", (now - 300,))
     total, same_account = db.execute(
         "SELECT COUNT(*), COALESCE(SUM(account_key=?), 0) FROM login_failures WHERE source=?", (key, source)

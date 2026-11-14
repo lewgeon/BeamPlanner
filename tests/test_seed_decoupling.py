@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import os
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from dataclasses import replace
@@ -41,6 +44,27 @@ class SeedDecouplingTests(unittest.TestCase):
     def test_demo_loader_defaults_to_separate_database(self) -> None:
         source = (ROOT / "scripts" / "seed_demo.py").read_text(encoding="utf-8")
         self.assertIn('"--db", default="data/demo.db"', source)
+
+    def test_demo_loader_distinguishes_duplicate_from_invalid_username(self) -> None:
+        directory = Path(tempfile.mkdtemp(prefix="beamplanner-seed-"))
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        db_path = directory / "seed.db"
+        script = ROOT / "scripts" / "seed_demo.py"
+        env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+        common = [sys.executable, str(script), "--db", str(db_path), "--targets", "0", "--no-catalog"]
+        created = subprocess.run(common + ["--username", "demo-ops"], capture_output=True, encoding="utf-8", env=env)
+        self.assertEqual(created.returncode, 0, created.stdout + created.stderr)
+        duplicate = subprocess.run(common + ["--username", "demo-ops"], capture_output=True, encoding="utf-8", env=env)
+        self.assertEqual(duplicate.returncode, 0, duplicate.stdout + duplicate.stderr)
+        self.assertIn("已存在，未修改密码", duplicate.stdout)
+        invalid = subprocess.run(common + ["--username", "观测组"], capture_output=True, encoding="utf-8", env=env)
+        self.assertEqual(invalid.returncode, 1)
+        self.assertIn("创建失败", invalid.stdout)
+        self.assertIn("英文字母", invalid.stdout)
+        self.assertNotIn("已存在", invalid.stdout)
+        with session(db_path) as connection:
+            names = [row[0] for row in connection.execute("SELECT username FROM users")]
+        self.assertEqual(names, ["demo-ops"])
 
 
 if __name__ == "__main__":

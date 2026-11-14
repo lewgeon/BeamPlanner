@@ -31,6 +31,21 @@ with ThreadingHTTPServer(("127.0.0.1", 0), BeamHandler) as server:
     server.serve_forever()
 `;
 
+// Poll via fresh evaluate so a submit navigation can't strand the wait (waitForFunction races it).
+async function waitForCondition(page, condition, timeout = 30000) {
+  const deadline = Date.now() + timeout;
+  for (;;) {
+    try {
+      if (await page.evaluate(condition)) return;
+    } catch (error) {
+      // Retry only on navigation context loss; rethrow real failures so a crash isn't masked as a timeout.
+      if (!/Execution context was destroyed|Cannot find context/.test(error.message)) throw error;
+    }
+    if (Date.now() >= deadline) throw new Error(`waitForCondition timed out after ${timeout}ms`);
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+}
+
 async function snapshot(page, folder, name) {
   await page.evaluate(() => window.scrollTo(0, 0));
   await page.evaluate(() => document.fonts.ready);
@@ -112,7 +127,7 @@ async function checkLoginErrors(page, base, folder) {
   await page.emulateMedia({forcedColors: "none"});
   await username.fill("station_admin");
   await submit.click();
-  await page.waitForFunction(() => document.activeElement?.id === "login-password", null, {timeout: 5000});
+  await waitForCondition(page, () => document.activeElement?.id === "login-password", 5000);
   assert.deepEqual(await geometry(), initial);
   await password.fill("intentionally-wrong");
   await submit.click();
@@ -127,6 +142,13 @@ async function checkLoginErrors(page, base, folder) {
   assert.ok(requests.includes("GET") && !requests.includes("POST"));
   assert.equal(await page.getByText(/用户名或密码不正确/).count(), 0);
   assert.deepEqual(await geometry(), initial);
+  await username.fill("观测员");
+  await password.fill("intentionally-wrong");
+  await submit.click();
+  await page.getByText(/用户名只允许英文字母、数字、下划线、连字符/).waitFor();
+  assert.equal(await username.getAttribute("aria-invalid"), "true");
+  assert.equal(await username.inputValue(), "观测员");
+  assert.equal(await password.inputValue(), "");
   const attemptedName = "throttle-" + randomBytes(6).toString("hex");
   const csrf = await page.locator("input[name=csrf]").inputValue();
   for (let i = 0; i < 10; i++) {
@@ -241,7 +263,7 @@ async function checkAccounts(browser, base, password, folder, viewport) {
   const draft = admin.locator('[action="/actions/admin_create_user"]');
   await draft.locator("[name=username]").fill("observer_lin");
   await admin.getByRole("link", {name: /^已禁用/}).click();
-  await admin.waitForFunction(() => document.querySelector('[action="/actions/admin_create_user"] [name=status_filter]').value === "disabled");
+  await waitForCondition(admin, () => document.querySelector('[action="/actions/admin_create_user"] [name=status_filter]').value === "disabled");
   assert.equal(await draft.locator("[name=username]").inputValue(), "observer_lin");
   await draft.locator("[name=password]").fill(password);
   await draft.getByRole("button", {name: "创建账号"}).click();
@@ -406,17 +428,19 @@ async function checkAccounts(browser, base, password, folder, viewport) {
   await snapshot(admin, folder, "audit");
   assert.deepEqual(errors, []);
 
-  // HTML maxlength counts UTF-16 units. A supplementary Han character counts once in our name policy.
+  // Usernames are ASCII-only (1–32 chars); display names may use Chinese up to 60 chars,
+  // including supplementary-plane Han characters that count as one character each.
   await admin.getByRole("link", {name: "账号", exact: true}).click();
   await admin.locator("summary").filter({hasText: "创建业务账号"}).click();
   const extra = admin.locator('form[action="/actions/admin_create_user"]');
-  const han = "𠮷".repeat(32);
-  await extra.locator("[name=username]").fill(han);
-  await extra.locator("[name=display_name]").fill("𠮷".repeat(60));
+  const boundaryName = "observer-" + "x".repeat(23);
+  const hanDisplay = "𠮷".repeat(60);
+  await extra.locator("[name=username]").fill(boundaryName);
+  await extra.locator("[name=display_name]").fill(hanDisplay);
   await extra.locator("[name=password]").fill(password);
   await extra.getByRole("button", {name: "创建账号"}).click();
-  await admin.getByText(han, {exact: true}).waitFor();
-  await admin.getByText("𠮷".repeat(60), {exact: true}).waitFor();
+  await admin.getByText(boundaryName, {exact: true}).waitFor();
+  await admin.getByText(hanDisplay, {exact: true}).waitFor();
 
   const plain = await browser.newPage({viewport, javaScriptEnabled: false});
   await checkEdgeReveal(plain, base, false);
@@ -436,7 +460,7 @@ async function checkAccounts(browser, base, password, folder, viewport) {
   await frequencyInput.fill("8e");
   await profile.getByRole("button", {name: "保存设备配置"}).click();
   await profile.locator("#eq-frequency_ghz-error").waitFor();
-  await plain.waitForFunction(() => document.activeElement?.id === "eq-longitude_deg");
+  await waitForCondition(plain, () => document.activeElement?.id === "eq-longitude_deg");
   assert.equal(await profile.locator('[aria-invalid="true"]').count(), 2);
   assert.equal(await frequencyInput.inputValue(), "8e");
   await longitude.fill("116");

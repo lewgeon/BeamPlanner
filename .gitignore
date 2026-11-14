@@ -17,6 +17,7 @@ env/
 .vscode/
 .DS_Store
 Thumbs.db
+~$*
 data/cache/
 data/exports/
 data/runtime/
@@ -26,3 +27,5 @@ archived
 tmp/
 *.db-wal
 *.db-shm
+*.db.bak-*
+node_modules/

@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "src"))
 
-from beamplanner.auth import create_user  # noqa: E402
+from beamplanner.auth import create_user, get_user_by_username  # noqa: E402
 from beamplanner.config import load_settings  # noqa: E402
 from beamplanner.demo import seed_workspace  # noqa: E402
 from beamplanner.storage import init_db, session  # noqa: E402
@@ -50,17 +50,20 @@ def main() -> None:
             with_catalog=not args.no_catalog,
             target_count=args.targets,
         )
-        try:
-            create_user(
-                connection,
-                username,
-                password,
-                display_name=username,
-                user_id=settings.demo_user,
-            )
-        except ValueError:
+        if get_user_by_username(connection, username) is not None:
             print(f"演示账号：{username} 已存在，未修改密码")
         else:
+            try:
+                create_user(
+                    connection,
+                    username,
+                    password,
+                    display_name=username,
+                    user_id=settings.demo_user,
+                )
+            except ValueError as exc:
+                print(f"演示账号创建失败：{exc}")
+                raise SystemExit(1)
             print(f"演示账号：{username} / {password}")
     for key, value in summary.items():
         print(f"{key}: {value}")
