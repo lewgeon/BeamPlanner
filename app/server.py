@@ -20,7 +20,7 @@ from beamplanner.auth import (
     validate_login_username,
 )
 from beamplanner.catalog import build_catalog, diff_catalogs
-from beamplanner.config import Settings, load_settings
+from beamplanner.config import Settings
 from beamplanner.events import ingest_fixture_events
 from beamplanner.models import FEASIBILITY_LABELS, MODE_LABELS, RANKING_LABELS
 from beamplanner.proposals import rank_proposals
@@ -972,8 +972,7 @@ def prepare_database(settings: Settings) -> None:
     init_db(settings.db_path)
 
 
-def serve(host: str = "127.0.0.1", port: int = 8000, settings: Settings | None = None) -> None:
-    settings = settings or load_settings()
+def serve(host: str = "127.0.0.1", port: int = 8000, *, settings: Settings) -> None:
     prepare_database(settings)
     BeamHandler.settings = settings
     httpd = ThreadingHTTPServer((host, port), BeamHandler)

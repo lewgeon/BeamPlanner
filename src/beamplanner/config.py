@@ -118,9 +118,8 @@ def load_settings() -> Settings:
     )
 
 
-def load_equipment(path: Path | None = None) -> dict[str, Any]:
-    target = path or load_settings().equipment_path
-    with target.open("rb") as handle:
+def load_equipment(path: Path) -> dict[str, Any]:
+    with path.open("rb") as handle:
         return tomllib.load(handle)
 
 def equipment_profile_payload(config: dict[str, Any]) -> dict[str, Any]:

@@ -493,10 +493,7 @@ def upsert_target(connection: sqlite3.Connection, target: dict[str, Any]) -> Non
     )
 
 
-def get_target(connection: sqlite3.Connection, target_id: str) -> dict[str, Any] | None:
-    row = connection.execute("SELECT * FROM targets WHERE id = ?", (target_id,)).fetchone()
-    if not row:
-        return None
+def _target_from_row(row: sqlite3.Row) -> dict[str, Any]:
     data = dict(row)
     for key in ("aliases", "elements", "physical", "covariance"):
         data[key] = json_loads(data[key], [] if key == "aliases" else {})
@@ -504,19 +501,19 @@ def get_target(connection: sqlite3.Connection, target_id: str) -> dict[str, Any]
     return data
 
 
+def get_target(connection: sqlite3.Connection, target_id: str) -> dict[str, Any] | None:
+    row = connection.execute("SELECT * FROM targets WHERE id = ?", (target_id,)).fetchone()
+    if not row:
+        return None
+    return _target_from_row(row)
+
+
 def list_targets(connection: sqlite3.Connection, limit: int | None = None) -> list[dict[str, Any]]:
     sql = "SELECT * FROM targets ORDER BY canonical_id"
     if limit:
         sql += " LIMIT ?"
     rows = connection.execute(sql, (limit,) if limit else ()).fetchall()
-    results = []
-    for row in rows:
-        data = dict(row)
-        for key in ("aliases", "elements", "physical", "covariance"):
-            data[key] = json_loads(data[key], [] if key == "aliases" else {})
-        data["is_synthetic"] = bool(data["is_synthetic"])
-        results.append(data)
-    return results
+    return [_target_from_row(row) for row in rows]
 
 
 def insert_snapshot(

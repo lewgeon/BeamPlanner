@@ -32,7 +32,7 @@ def build_proposal(
     duration_s: int,
     catalog_version_id: str | None,
     event_id: str | None = None,
-    now: datetime | None = None,
+    now: datetime,
     nominal: bool = False,
 ) -> dict[str, Any] | None:
     if duration_s > int(profile.get("constraints", {}).get("max_continuous_seconds", 3600)):
@@ -44,7 +44,6 @@ def build_proposal(
     end = start + timedelta(seconds=duration_s)
     if end > window.end:
         return None
-    now = now or datetime.now(tz=window.start.tzinfo)
     radar = profile["radar"]
     physical = target.get("physical", {})
     quality = evaluate_quality(
