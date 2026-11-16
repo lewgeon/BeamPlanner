@@ -114,10 +114,10 @@ def visibility(
         return None
     up = _norm(station_position)
     altitude = math.degrees(math.asin(max(-1.0, min(1.0, _dot(topocentric, station_position) / (range_au * up)))))
-    station_cfg = profile["station"]
+    station_section = profile["station"]
     visible = (
-        altitude >= float(station_cfg.get("min_elevation_deg", 15.0))
-        and range_au <= float(station_cfg.get("max_range_au", 0.5))
+        altitude >= float(station_section.get("min_elevation_deg", 15.0))
+        and range_au <= float(station_section.get("max_range_au", 0.5))
     )
     return {"visible": visible, "altitude_deg": altitude, "range_au": range_au}
 

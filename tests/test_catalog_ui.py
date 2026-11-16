@@ -31,7 +31,7 @@ class CatalogViewTests(unittest.TestCase):
                         "coverage": {"range_start": "2028-01-15T00:00:00Z",
                                      "range_end": "2028-03-01T00:00:00Z"}}
         self.ctx = {"catalog": self.catalog, "workspace": {"id": "w-1"}, "catalogs": [self.catalog],
-                    "proposals": items, "profile": {"id": "eq-1"}, "csrf": "test"}
+                    "proposals": items, "profile": {"identity": {"id": "eq-1"}}, "csrf": "test"}
 
     def page(self, **query):
         return _Doc(render({**self.ctx, **query}))
@@ -119,8 +119,8 @@ class CatalogViewTests(unittest.TestCase):
 
     def test_historical_equipment_catalog_shows_both_versions(self):
         catalog = {**self.catalog, "equipment_profile_id": "eq-1", "profile_version": "original"}
-        page = self.page(catalog=catalog, profile={"id": "eq-1", "version": "edit-0001"})
+        page = self.page(catalog=catalog, profile={"identity": {"id": "eq-1", "version": "edit-0001"}})
         self.assertIn("历史设备配置 original", page.text())
         self.assertIn("当前配置 edit-0001", page.text())
-        current = self.page(catalog=catalog, profile={"id": "eq-1", "version": "original"})
+        current = self.page(catalog=catalog, profile={"identity": {"id": "eq-1", "version": "original"}})
         self.assertNotIn("历史设备配置 original", current.text())

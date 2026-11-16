@@ -76,6 +76,7 @@ def _elevation_diagram(raw: Any) -> str:
 
 def _station_sheet(profile: Mapping[str, Any]) -> str:
     station = profile.get("station") or {}
+    identity = profile.get("identity") or {}
     angle = station.get("min_elevation_deg")
     coords = field_list([
         ("纬度", _quantity(station.get("latitude_deg"), "°")),
@@ -83,12 +84,12 @@ def _station_sheet(profile: Mapping[str, Any]) -> str:
         ("海拔", _quantity(station.get("altitude_m"), "m")),
         ("名义距离上限", _quantity(station.get("max_range_au"), "AU")),
     ])
-    nature = profile.get("data_nature")
+    nature = identity.get("data_nature")
     profile_type = "合成设备配置" if nature == "simulation" else fmt_text(nature, "设备配置")
     return f"""<section class="eq-station" id="sec-station">
         <div class="eq-station__record"><p class="eq-record-label">{profile_type}</p>
-          <h2>{fmt_text(profile.get("name"), "设备档案")}</h2>
-          <p class="eq-ident">{fmt_text(profile.get("id"))} <span>/</span> {fmt_text(profile.get("version"))}</p>
+          <h2>{fmt_text(identity.get("name"), "设备档案")}</h2>
+          <p class="eq-ident">{fmt_text(identity.get("id"))} <span>/</span> {fmt_text(identity.get("version"))}</p>
           {coords}
         </div>
         <figure class="eq-figure"><figcaption><span>站址仰角剖面</span>
@@ -130,29 +131,31 @@ def _constraints(constraints: Mapping[str, Any], labels: Any) -> str:
 def _references(profile: Mapping[str, Any]) -> str:
     policy = profile.get("policy") or {}
     weights = policy.get("weights") or {}
+    refs = policy.get("refs") or {}
     radar = profile.get("radar") or {}
     station = profile.get("station") or {}
+    identity = profile.get("identity") or {}
     policy_weights = field_list([
         (label, fmt_text(weights.get(key)))
         for label, key in (("信息增益", "w_g"), ("紧迫性", "w_u"), ("时间成本", "w_t"),
                            ("能耗成本", "w_e"), ("费用成本", "w_c"))
     ])
     references = field_list([
-        ("信息增益基准", _quantity(policy.get("g_ref_nats"), "nats")),
-        ("时间基准", _quantity(policy.get("t_ref_seconds"), "s")),
-        ("能耗基准", _quantity(policy.get("e_ref_kwh"), "kWh")),
-        ("费用基准", fmt_text(policy.get("c_ref_money"))),
+        ("信息增益基准", _quantity(refs.get("g_ref_nats"), "nats")),
+        ("时间基准", _quantity(refs.get("t_ref_seconds"), "s")),
+        ("能耗基准", _quantity(refs.get("e_ref_kwh"), "kWh")),
+        ("费用基准", fmt_text(refs.get("c_ref_money"))),
         ("整机用电假设", _quantity(radar.get("site_power_kw"), "kW")),
     ])
     sources = field_list([
-        ("设备来源", fmt_text(profile.get("provenance"))),
+        ("设备来源", fmt_text(identity.get("provenance"))),
         ("站址参考", fmt_text(station.get("reference"))),
         ("用电口径", fmt_text(radar.get("power_note"))),
     ], columns=1)
     return f"""<section class="eq-spec eq-references" id="sec-source"><h2>策略与来源</h2>
         <details><summary>效用权重与参考值 <small>{fmt_text(policy.get("version"))}</small></summary>
           <div class="eq-disclosure">{policy_weights}{references}
-          <p>{fmt_text(policy.get("policy_note"), "当前配置未提供策略说明。")}</p></div></details>
+          <p>{fmt_text(refs.get("policy_note"), "当前配置未提供策略说明。")}</p></div></details>
         <details><summary>参数来源与配置文件</summary><div class="eq-disclosure">{sources}
         <p>演示工作区由管理员通过 <code>BEAM_EQUIPMENT_CONFIG</code> 指定 TOML 文件，在初始化工作区时运行 <code>python scripts/seed_demo.py</code> 载入配置。默认文件为 <code>configs/equipment_demo.toml</code>。</p>
         </div></details></section>"""
@@ -163,9 +166,10 @@ def _edit_form(ctx: Mapping[str, Any], profile: Mapping[str, Any], workspace_id:
     draft = ctx.get("equipment_draft") or {}
     error = ctx.get("equipment_error") or ""
     field_errors = ctx.get("equipment_field_errors") or {}
-    base = draft.get("base_version", "") if error else profile.get("version")
-    stale = str(base) != str(profile.get("version"))
-    original_name = profile.get("name") or "当前设备"
+    identity = profile.get("identity") or {}
+    base = draft.get("base_version", "") if error else identity.get("version")
+    stale = str(base) != str(identity.get("version"))
+    original_name = identity.get("name") or "当前设备"
     version = base or MISSING
     header = page_head(kicker="", title="编辑设备参数", lede=f"{original_name} · 基于版本 {version}")
     error_html = ""

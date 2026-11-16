@@ -8,7 +8,7 @@ from pathlib import Path
 
 import tests.support  # noqa: F401
 
-from beamplanner.config import load_settings
+from beamplanner.config import EQUIPMENT_SCHEMA_VERSION, load_settings
 from beamplanner.demo import seed_workspace
 from beamplanner.storage import (
     init_db,
@@ -52,6 +52,22 @@ class SeedWithoutEventFixtureTests(unittest.TestCase):
             self.assertIsNotNone(latest_profile(connection, workspace))
             self.assertIsNotNone(latest_catalog(connection, workspace))
             self.assertIsNotNone(latest_schedule(connection, workspace))
+
+    def test_seeded_equipment_payload_is_profile_shaped(self) -> None:
+        with session(self.settings.db_path) as connection:
+            seed_workspace(connection, self.settings, target_count=4)
+            profile = latest_profile(connection, self.settings.default_workspace)
+        self.assertEqual(profile["schema_version"], EQUIPMENT_SCHEMA_VERSION)
+        self.assertIsInstance(profile["identity"], dict)
+        self.assertIn("id", profile["identity"])
+        self.assertIn("version", profile["identity"])
+        for section in ("station", "radar", "constraints", "survey", "policy"):
+            self.assertIn(section, profile)
+        policy = profile["policy"]
+        self.assertIn("refs", policy)
+        self.assertGreater(policy["refs"]["g_ref_nats"], 0)
+        for flat_key in ("g_ref_nats", "t_ref_seconds", "e_ref_kwh", "c_ref_money"):
+            self.assertNotIn(flat_key, policy)
 
 
 if __name__ == "__main__":

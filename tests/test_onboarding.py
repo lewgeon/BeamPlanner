@@ -65,7 +65,7 @@ class OnboardingServiceTests(unittest.TestCase):
             self.assertEqual(workspaces[0]["role"], "owner")
             profile = latest_profile(connection, workspace_id)
             self.assertIsNotNone(profile)
-            self.assertEqual(profile["version"], "1")
+            self.assertEqual(profile["identity"]["version"], "1")
             self.assertEqual(profile["station"]["latitude_deg"], 40.0)
             self.assertEqual(profile["radar"]["frequency_hz"], 8.56e9)
 
@@ -95,7 +95,7 @@ class OnboardingServiceTests(unittest.TestCase):
 
         with session(self.db_path) as connection:
             result = create_profile(connection, "ws-empty", self.user["id"], FORM)
-            self.assertEqual(result["profile"]["version"], "1")
+            self.assertEqual(result["profile"]["identity"]["version"], "1")
 
         with session(self.db_path) as connection:
             with self.assertRaises(ValueError):

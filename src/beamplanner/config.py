@@ -10,6 +10,8 @@ from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
+EQUIPMENT_SCHEMA_VERSION = 3
+
 
 def _read_dotenv(path: Path) -> None:
     if not path.is_file():
@@ -119,14 +121,8 @@ def load_settings() -> Settings:
 
 
 def load_equipment(path: Path) -> dict[str, Any]:
+    """
+    打开一个 TOML 文件，解析成 Python 字典返回。
+    """
     with path.open("rb") as handle:
         return tomllib.load(handle)
-
-def equipment_profile_payload(config: dict[str, Any]) -> dict[str, Any]:
-    profile = dict(config.get("profile", {}))
-    for key in ("station", "radar", "constraints", "survey"):
-        profile[key] = config[key]
-    policy = dict(config["policy"])
-    policy.update(config["policy"].get("refs", {}))
-    profile["policy"] = policy
-    return profile

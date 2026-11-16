@@ -18,8 +18,9 @@ def validate_policy(policy: dict[str, Any]) -> None:
         raise ValueError("策略权重归一后总和必须为 1")
     if float(weights.get("w_g", 0.0)) <= 0:
         raise ValueError("正常收益策略要求 w_g > 0")
+    refs = policy.get("refs", {})
     for key in ("g_ref_nats", "t_ref_seconds", "e_ref_kwh", "c_ref_money"):
-        if float(policy.get(key, 0.0)) <= 0:
+        if float(refs.get(key, 0.0)) <= 0:
             raise ValueError(f"参考量 {key} 必须大于零")
 
 
@@ -44,9 +45,9 @@ def compute_utility(
             unknown=["G 不可用，不能进入收益量化轨"],
             policy_version=policy.get("version", ""),
         )
-    g_norm = f_bounded(g_nats / float(policy["g_ref_nats"]))
+    g_norm = f_bounded(g_nats / float(policy["refs"]["g_ref_nats"]))
     h_norm = 1.0 / (1.0 + max(0.0, remaining_seconds) / 86400.0)
-    t_norm = f_bounded((duration_s + setup_s) / float(policy["t_ref_seconds"]))
+    t_norm = f_bounded((duration_s + setup_s) / float(policy["refs"]["t_ref_seconds"]))
     unknown: list[str] = []
     e_norm = None
     c_norm = None
@@ -54,12 +55,12 @@ def compute_utility(
         if energy_kwh is None:
             unknown.append("能耗未知")
         else:
-            e_norm = f_bounded(energy_kwh / float(policy["e_ref_kwh"]))
+            e_norm = f_bounded(energy_kwh / float(policy["refs"]["e_ref_kwh"]))
     if float(weights.get("w_c", 0.0)) > 0:
         if money_cost is None:
             unknown.append("费用未知")
         else:
-            c_norm = f_bounded(money_cost / float(policy["c_ref_money"]))
+            c_norm = f_bounded(money_cost / float(policy["refs"]["c_ref_money"]))
     if unknown:
         return UtilityResult(
             value=None,

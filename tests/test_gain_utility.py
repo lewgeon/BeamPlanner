@@ -11,10 +11,12 @@ from beamplanner.utility import compute_utility, validate_policy
 POLICY = {
     "version": "test",
     "weights": {"w_g": 0.5, "w_u": 0.2, "w_t": 0.3, "w_e": 0.0, "w_c": 0.0},
-    "g_ref_nats": 1.0,
-    "t_ref_seconds": 3600.0,
-    "e_ref_kwh": 1000.0,
-    "c_ref_money": 1000.0,
+    "refs": {
+        "g_ref_nats": 1.0,
+        "t_ref_seconds": 3600.0,
+        "e_ref_kwh": 1000.0,
+        "c_ref_money": 1000.0,
+    },
 }
 
 

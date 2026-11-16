@@ -620,7 +620,7 @@ class BeamHandler(BaseHTTPRequestHandler):
         if action == "update_equipment":
             base_version = form.get("base_version", "")
             profile = save_equipment_edit(connection, workspace_id, base_version, form, actor)
-            if profile["version"] == base_version:
+            if profile["identity"]["version"] == base_version:
                 return "equipment", "参数与当前配置相同。", "info"
             return "equipment", "已保存设备参数。请在年度机会目录中生成适用于新配置的目录。", "info"
         if action == "read_notifications":
@@ -647,7 +647,7 @@ class BeamHandler(BaseHTTPRequestHandler):
                 max_proposals=int(survey["max_proposals"]),
             )
             self._begin_authorized_write(connection, actor, "member", workspace_id)
-            if latest_profile(connection, workspace_id)["version"] != profile["version"]:
+            if latest_profile(connection, workspace_id)["identity"]["version"] != profile["identity"]["version"]:
                 raise ValueError("计算期间设备参数已更新，请重新生成目录")
             insert_catalog(connection, built)
             insert_proposals(connection, proposals)

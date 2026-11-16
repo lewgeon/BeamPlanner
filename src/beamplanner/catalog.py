@@ -78,7 +78,7 @@ def build_catalog(
         for window in windows[:4]:
             opportunities.append(_opportunity(target, window))
     input_payload = {
-        "profile": {"id": profile["id"], "version": profile["version"]},
+        "identity": {"id": profile["identity"]["id"], "version": profile["identity"]["version"]},
         "targets": [
             {
                 "id": target["id"],
@@ -100,8 +100,8 @@ def build_catalog(
     catalog = {
         "id": catalog_id,
         "workspace_id": workspace_id,
-        "equipment_profile_id": profile["id"],
-        "profile_version": profile["version"],
+        "equipment_profile_id": profile["identity"]["id"],
+        "profile_version": profile["identity"]["version"],
         "parent_id": parent["id"] if parent else None,
         "generated_at": iso(generated_at),
         "input_hash": input_hash,

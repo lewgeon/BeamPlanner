@@ -1,6 +1,6 @@
-schema_version = 2
+schema_version = 3
 
-[profile]
+[identity]
 id = "eq-demo-1"
 version = "2026.11-demo"
 name = "DEMO-1 合成地基雷达"

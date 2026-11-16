@@ -149,7 +149,7 @@ def _event_proposals(*, workspace_id: str, profile: dict[str, Any], event: dict[
             if any(not math.isfinite(v) for v in readings if v is not None):
                 return [], "事件资料无法给出有限的质量或收益估计。"
             # build_proposal 的原始 ID 刻画事件、窗口和时长；设备修订也参与新方案的身份。
-            proposal["id"] = stable_id("prop", proposal["id"], profile["id"], profile["version"])
+            proposal["id"] = stable_id("prop", proposal["id"], profile["identity"]["id"], profile["identity"]["version"])
             proposals.append(proposal)
     if not proposals:
         return [], "准备时间、窗口长度或连续观测上限无法容纳候选时长。"
@@ -177,7 +177,7 @@ def _assess(connection: Any, workspace: str, profile: dict[str, Any], event_id: 
         state = {"ranking_mode": "information_needed", "g_status": "unknown", "feasibility_status": "unknown"}
     insert_proposals(connection, proposals)
     update_event(connection, workspace, event_id, **state, payload={
-        **event, "source_snapshot_id": snapshot_id, "profile_version": profile["version"], "equipment_profile_id": profile["id"],
+        **event, "source_snapshot_id": snapshot_id, "profile_version": profile["identity"]["version"], "equipment_profile_id": profile["identity"]["id"],
         "proposal_ids": [p["id"] for p in proposals], "assessment_note": note,
     })
     return proposals, {**state, "assessment_note": note}
@@ -214,7 +214,7 @@ def reassess_workspace_events(connection: Any, workspace_id: str, profile: dict[
         payload = json_loads(row["payload"], {})
         if not isinstance(payload, dict):
             payload = {}
-        if (payload.get("profile_version"), payload.get("equipment_profile_id")) == (profile["version"], profile["id"]):
+        if (payload.get("profile_version"), payload.get("equipment_profile_id")) == (profile["identity"]["version"], profile["identity"]["id"]):
             continue
         snapshot_id = payload.get("source_snapshot_id", legacy_by_key.get(row["dedupe_key"]))
         event = snapshots_by_id.get(snapshot_id) if isinstance(snapshot_id, int) else None
@@ -222,7 +222,7 @@ def reassess_workspace_events(connection: Any, workspace_id: str, profile: dict[
             snapshot_id, event = None, payload
         assessed, _ = _assess(connection, workspace_id, profile, row["id"], target_id, event, snapshot_id)
         audit(connection, workspace_id, "event", row["id"], "equipment_reassessed", actor,
-              f'{profile["version"]} · {len(assessed)} 个方案')
+              f'{profile["identity"]["version"]} · {len(assessed)} 个方案')
 
 
 def _notification_body(event: dict[str, Any], proposals: list[dict[str, Any]], note: str) -> str:

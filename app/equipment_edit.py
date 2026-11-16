@@ -35,7 +35,7 @@ def save_equipment_edit(connection: sqlite3.Connection, workspace_id: str, base_
         profile = latest_profile(connection, workspace_id)
         if not can_edit_equipment(get_workspace(connection, workspace_id), profile):
             raise PermissionError("该工作区的设备配置只读")
-        if not base_version or base_version != profile["version"]:
+        if not base_version or base_version != profile["identity"]["version"]:
             raise ValueError("设备配置版本已变化，请重新载入设备配置后编辑")
         updated = deepcopy(profile)
         changes = []
@@ -44,11 +44,11 @@ def save_equipment_edit(connection: sqlite3.Connection, workspace_id: str, base_
                 updated[field.group][field.key] = value
                 changes.append(field.label)
         if changes:
-            updated["version"] = _next_version(connection, workspace_id, profile["id"])
+            updated["identity"]["version"] = _next_version(connection, workspace_id, profile["identity"]["id"])
             save_profile(connection, workspace_id, updated)
             connection.execute("UPDATE proposals SET status='profile_changed' WHERE workspace_id=? AND status='active'",
                                (workspace_id,))
             reassess_workspace_events(connection, workspace_id, updated, actor)
-            audit(connection, workspace_id, "equipment", updated["id"], "equipment_edited", actor,
-                  f'{base_version} → {updated["version"]} · {", ".join(changes)}')
+            audit(connection, workspace_id, "equipment", updated["identity"]["id"], "equipment_edited", actor,
+                  f'{base_version} → {updated["identity"]["version"]} · {", ".join(changes)}')
         return updated if changes else profile

@@ -29,7 +29,7 @@ class EventReassessmentTests(unittest.TestCase):
         self.temp.cleanup()
 
     def edit(self, con, **changes):
-        base = latest_profile(con, self.workspace)["version"]
+        base = latest_profile(con, self.workspace)["identity"]["version"]
         return save_equipment_edit(con, self.workspace, base, {**self.base_inputs, **changes}, self.temp.settings.demo_user)
 
     def test_gates_and_restoration_keep_old_records_without_new_notifications(self):
@@ -51,7 +51,7 @@ class EventReassessmentTests(unittest.TestCase):
                         self.assertEqual(event["ranking_mode"], "information_needed")
                         self.assertEqual(event["payload"]["proposal_ids"], [])
                         self.assertIn(reason, event["payload"]["assessment_note"])
-                        self.assertEqual(event["payload"]["profile_version"], p["version"])
+                        self.assertEqual(event["payload"]["profile_version"], p["identity"]["version"])
                     self.assertFalse(any(prop["status"] == "active" for prop in list_proposals(con, self.workspace)))
             new = self.edit(con)
             proposals = list_proposals(con, self.workspace)

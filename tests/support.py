@@ -43,9 +43,3 @@ class TempV2:
 
     def cleanup(self) -> None:
         shutil.rmtree(self.directory, ignore_errors=True)
-
-
-def profile_for(connection, settings):
-    from beamplanner.storage import latest_profile
-
-    return latest_profile(connection, settings.default_workspace)

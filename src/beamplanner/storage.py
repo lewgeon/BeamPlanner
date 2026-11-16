@@ -430,15 +430,16 @@ def save_profile(
     workspace_id: str,
     profile: dict[str, Any],
 ) -> None:
+    identity = profile["identity"]
     connection.execute(
         "INSERT INTO equipment_profiles(id, workspace_id, version, name, payload, created_at) "
         "VALUES(?, ?, ?, ?, ?, ?) "
         "ON CONFLICT(workspace_id, id, version) DO UPDATE SET name = excluded.name, payload = excluded.payload",
         (
-            profile["id"],
+            identity["id"],
             workspace_id,
-            profile["version"],
-            profile["name"],
+            identity["version"],
+            identity["name"],
             json_dumps(profile),
             utcnow_iso(),
         ),

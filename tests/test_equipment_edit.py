@@ -40,12 +40,13 @@ class EquipmentFieldTests(unittest.TestCase):
                 self.assertEqual(field.parse({field.name: raw}), internal)
 
     def test_permission_flags_must_explicitly_allow_simulated_equipment(self):
-        profile = {"is_real_facility": False, "upload_allowed": True, "data_nature": "simulation"}
+        identity = {"is_real_facility": False, "upload_allowed": True, "data_nature": "simulation"}
+        profile = {"identity": identity}
         self.assertTrue(can_edit_equipment({"simulation": 1}, profile))
         self.assertFalse(can_edit_equipment({"simulation": 0}, profile))
-        for key in profile:
-            self.assertFalse(can_edit_equipment({"simulation": 1}, {**profile, key: None}))
-        self.assertFalse(can_edit_equipment({"simulation": 1}, {**profile, "is_real_facility": True}))
+        for key in identity:
+            self.assertFalse(can_edit_equipment({"simulation": 1}, {"identity": {**identity, key: None}}))
+        self.assertFalse(can_edit_equipment({"simulation": 1}, {"identity": {**identity, "is_real_facility": True}}))
 
 
 class EquipmentSaveTests(unittest.TestCase):
@@ -56,7 +57,7 @@ class EquipmentSaveTests(unittest.TestCase):
         self.actor = self.settings.demo_user
         with session(self.settings.db_path) as con:
             self.profile = latest_profile(con, self.workspace)
-        self.version = self.profile["version"]
+        self.version = self.profile["identity"]["version"]
         self.form = {field.name: field.input_value(self.profile) for field in FIELDS}
 
     def tearDown(self):
@@ -105,7 +106,7 @@ class EquipmentSaveTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.save(con, changes)
             for key, value in (("is_real_facility", True), ("upload_allowed", False), ("data_nature", "measured")):
-                save_profile(con, self.workspace, {**self.profile, key: value})
+                save_profile(con, self.workspace, {**self.profile, "identity": {**self.profile["identity"], key: value}})
                 con.commit()
                 with self.assertRaises(PermissionError):
                     self.save(con, {"latitude_deg": "20"})
@@ -128,7 +129,7 @@ class EquipmentSaveTests(unittest.TestCase):
             self.assertEqual(list_profiles(con, self.workspace), [self.profile])
             self.assertEqual(list_proposals(con, self.workspace), original)
             con.execute("DROP TRIGGER force_audit_failure")
-            self.assertNotEqual(self.save(con, {"setup_seconds": "60"})["version"], self.version)
+            self.assertNotEqual(self.save(con, {"setup_seconds": "60"})["identity"]["version"], self.version)
 
     def test_concurrent_forms_allow_one_success_and_one_version_conflict(self):
         gate = Barrier(2)

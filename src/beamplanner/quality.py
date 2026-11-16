@@ -107,10 +107,10 @@ def evaluate_quality(
 def estimate_energy(
     duration_s: int,
     setup_s: int,
-    equipment: dict[str, Any],
+    radar: dict[str, Any],
 ) -> dict[str, Any]:
-    power_kw = equipment.get("site_power_kw")
-    tariff = equipment.get("electricity_price_per_kwh")
+    power_kw = radar.get("site_power_kw")
+    tariff = radar.get("electricity_price_per_kwh")
     if power_kw is None:
         return {"status": "unknown", "reason": "缺少整机用电功率模型", "energy_kwh": None, "money": None}
     hours = (duration_s + setup_s) / 3600.0

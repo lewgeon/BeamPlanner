@@ -306,6 +306,7 @@ def render(ctx: Mapping[str, Any]) -> str:
     catalog = ctx.get("catalog") or {}
     workspace = (ctx.get("workspace") or {}).get("id")
     profile = ctx.get("profile") or {}
+    identity = profile.get("identity") or {}
     generate = form("/actions/survey", csrf_field(ctx.get("csrf") or "") + hidden_fields({"workspace": workspace})
                     + button("生成新目录" if catalog else "生成年度目录", disabled=not bool(profile)))
     version_link = '<a class="btn btn--secondary" href="#catalog-versions">目录版本</a>' if catalog else ""
@@ -317,10 +318,10 @@ def render(ctx: Mapping[str, Any]) -> str:
         hint = "使用上方按钮按当前设备配置计算观测机会。" if profile else "请先配置设备能力，再生成年度目录。"
         return head + empty_state("尚未生成年度目录", hint, action=action)
     saved_version = catalog.get("profile_version")
-    current_version = profile.get("version")
+    current_version = identity.get("version")
     snapshot_note = ""
     if saved_version and current_version and (
-        saved_version != current_version or catalog.get("equipment_profile_id") != profile.get("id")
+        saved_version != current_version or catalog.get("equipment_profile_id") != identity.get("id")
     ):
         snapshot_note = (
             f'<p class="notice">此目录按历史设备配置 {esc(saved_version)} 生成。'

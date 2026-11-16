@@ -8,6 +8,7 @@ from copy import deepcopy
 from typing import Any, Mapping
 
 from beamplanner.auth import get_user
+from beamplanner.config import EQUIPMENT_SCHEMA_VERSION
 from beamplanner.storage import (
     audit,
     create_workspace,
@@ -53,20 +54,21 @@ DEFAULT_SURVEY = {
 
 
 def _policy() -> dict[str, Any]:
-    policy = deepcopy(DEFAULT_POLICY)
-    policy.update(deepcopy(DEFAULT_POLICY["refs"]))
-    return policy
+    return deepcopy(DEFAULT_POLICY)
 
 
 def build_profile(form: Mapping[str, str], name: str, workspace_id: str, *, new_station: bool = False) -> dict[str, Any]:
     profile: dict[str, Any] = {
-        "id": f"eq-{workspace_id}",
-        "version": "1",
-        "name": name,
-        "is_real_facility": False,
-        "upload_allowed": True,
-        "provenance": "用户在首次引导中录入；未校验真实台站信息",
-        "data_nature": "simulation",
+        "schema_version": EQUIPMENT_SCHEMA_VERSION,
+        "identity": {
+            "id": f"eq-{workspace_id}",
+            "version": "1",
+            "name": name,
+            "is_real_facility": False,
+            "upload_allowed": True,
+            "provenance": "用户在首次引导中录入；未校验真实台站信息",
+            "data_nature": "simulation",
+        },
         "station": {"reference": "用户录入；UTC；简化二体几何"},
         "radar": {"power_note": "未填写整机用电假设，能耗按未知处理"},
         "constraints": {
@@ -107,7 +109,7 @@ def create_station(
         )
         save_profile(connection, workspace_id, profile)
         audit(connection, workspace_id, "workspace", workspace_id, "workspace_created", user_id, f"首次引导创建观测站：{name}")
-        audit(connection, workspace_id, "equipment", profile["id"], "equipment_created", user_id, "版本 1")
+        audit(connection, workspace_id, "equipment", profile["identity"]["id"], "equipment_created", user_id, "版本 1")
     return {"workspace": get_workspace(connection, workspace_id), "profile": profile}
 
 
@@ -126,5 +128,5 @@ def create_profile(
             raise ValueError("该工作区已有设备配置，请使用编辑参数")
         profile = build_profile(form, workspace["name"], workspace_id)
         save_profile(connection, workspace_id, profile)
-        audit(connection, workspace_id, "equipment", profile["id"], "equipment_created", user_id, "版本 1")
+        audit(connection, workspace_id, "equipment", profile["identity"]["id"], "equipment_created", user_id, "版本 1")
     return {"workspace": workspace, "profile": profile}

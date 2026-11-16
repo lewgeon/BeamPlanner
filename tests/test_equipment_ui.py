@@ -10,7 +10,8 @@ from app.ui.pages.equipment import render
 
 
 def equipment_page(angle, **sections):
-    profile = {"station": {"min_elevation_deg": angle}, **sections}
+    identity = {key: sections.pop(key) for key in ("id", "name", "version", "data_nature", "provenance") if key in sections}
+    profile = {"identity": identity, "station": {"min_elevation_deg": angle}, **sections}
     return render({"profile": profile, "workspace": {"id": "site / one"}})
 
 
@@ -48,7 +49,7 @@ class EquipmentFileTests(unittest.TestCase):
         self.assertIn("workspace=site+%2F+one&amp;tab=catalog", page)
         self.assertNotIn("— GHz", page)
 
-    def test_missing_profile_shows_config_route_without_fake_limits(self):
+    def test_missing_profile_shows_creation_route_without_fake_limits(self):
         page = render({"profile": None})
         self.assertIn('action="/actions/equipment_create"', page)
         fields = _FormFields(page).inputs
@@ -79,8 +80,10 @@ class EquipmentEditUITests(unittest.TestCase):
             "workspace": {"id": "site-one", "simulation": 1},
             "csrf": "sample-token",
             "profile": {
-                "id": "radar-one", "name": "合成雷达", "version": "initial",
-                "data_nature": "simulation", "upload_allowed": True, "is_real_facility": False,
+                "identity": {
+                    "id": "radar-one", "name": "合成雷达", "version": "initial",
+                    "data_nature": "simulation", "upload_allowed": True, "is_real_facility": False,
+                },
                 "radar": {"frequency_hz": 8_560_000_000, "tx_power_w": 1_000_000},
             },
             "edit_equipment": True,
@@ -130,8 +133,8 @@ class EquipmentEditUITests(unittest.TestCase):
 
     def test_direct_edit_link_only_works_for_editable_simulation_profiles(self):
         for patch in ({"workspace": {"simulation": 0}},
-                      {"profile": {**self.context["profile"], "is_real_facility": True}},
-                      {"profile": {**self.context["profile"], "upload_allowed": False}},
+                      {"profile": {**self.context["profile"], "identity": {**self.context["profile"]["identity"], "is_real_facility": True}}},
+                      {"profile": {**self.context["profile"], "identity": {**self.context["profile"]["identity"], "upload_allowed": False}}},
                       {"profile": None}):
             with self.subTest(patch=patch):
                 page = render({**self.context, **patch})

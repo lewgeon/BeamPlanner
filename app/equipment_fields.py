@@ -103,6 +103,7 @@ def parse_equipment_form(
 
 
 def can_edit_equipment(workspace: Mapping[str, Any] | None, profile: Mapping[str, Any] | None) -> bool:
+    identity = (profile or {}).get("identity") or {}
     return bool(workspace and profile and workspace.get("simulation") == 1
-                and profile.get("is_real_facility") is False and profile.get("upload_allowed") is True
-                and profile.get("data_nature") == "simulation")
+                and identity.get("is_real_facility") is False and identity.get("upload_allowed") is True
+                and identity.get("data_nature") == "simulation")

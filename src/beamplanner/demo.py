@@ -9,7 +9,6 @@ from .catalog import build_catalog
 from .config import (
     PROJECT_ROOT,
     Settings,
-    equipment_profile_payload,
     load_equipment,
 )
 from .events import ingest_fixture_events
@@ -99,8 +98,7 @@ def seed_workspace(
     with_catalog: bool = True,
     target_count: int = 100,
 ) -> dict[str, Any]:
-    config = load_equipment(settings.equipment_path)
-    profile = equipment_profile_payload(config)
+    profile = load_equipment(settings.equipment_path)
     create_workspace(
         connection,
         settings.default_workspace,
