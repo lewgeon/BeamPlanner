@@ -1,0 +1,260 @@
+from __future__ import annotations
+
+import unittest
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+from tests.support import TempV2
+
+from beamplanner.config import PROJECT_ROOT, load_equipment
+from beamplanner.demo import synthetic_target
+from beamplanner.live_event import build_event_from_target
+from beamplanner.models import Window
+from beamplanner.proposals import build_proposal, setup_plan
+from beamplanner.schedule import validate_items
+from beamplanner.storage import get_proposal, insert_proposals, latest_profile, list_targets, session
+from beamplanner.utils import iso
+
+_PROFILE = load_equipment(PROJECT_ROOT / "configs" / "equipment_demo.toml")
+
+
+def _profile(scope: str | None) -> dict:
+    profile = deepcopy(_PROFILE)
+    if scope is None:
+        profile["constraints"].pop("setup_scope", None)
+    else:
+        profile["constraints"]["setup_scope"] = scope
+    return profile
+
+
+def _window(seconds: int = 600) -> Window:
+    start = datetime(2030, 1, 1, tzinfo=timezone.utc)
+    return Window(
+        start=start,
+        end=start + timedelta(seconds=seconds),
+        max_elevation_deg=45.0,
+        min_range_au=0.1,
+        coarse_step_s=60,
+    )
+
+
+def _proposal(profile: dict, target: dict, seconds: int = 600, workspace: str = "ws-test"):
+    window = _window(seconds)
+    return build_proposal(
+        workspace_id=workspace,
+        profile=profile,
+        target=target,
+        window=window,
+        duration_s=300,
+        catalog_version_id=None,
+        now=window.start - timedelta(days=1),
+    )
+
+
+class SetupPlanTests(unittest.TestCase):
+    def test_known_target_with_pre_scope_uses_short_window(self) -> None:
+        target = synthetic_target(2)
+        proposal = _proposal(_profile("pre"), target)
+        self.assertIsNotNone(proposal)
+        self.assertEqual(proposal["duration_s"], 300)
+        self.assertEqual(proposal["start_utc"], iso(_window().start))
+        self.assertEqual(proposal["setup_scope"], "pre")
+        self.assertEqual(proposal["setup_seconds"], 480)
+
+    def test_same_window_is_rejected_under_window_scope(self) -> None:
+        target = synthetic_target(2)
+        self.assertIsNone(_proposal(_profile("window"), target))
+
+    def test_window_scope_overrides_known_covariance(self) -> None:
+        target = synthetic_target(2)
+        self.assertEqual(setup_plan(_profile("window"), target)[1], "window")
+        self.assertIsNone(_proposal(_profile("window"), target))
+
+    def test_unknown_covariance_falls_back_to_window_scope(self) -> None:
+        target = synthetic_target(0)
+        self.assertEqual(target["covariance_status"], "unknown")
+        self.assertEqual(setup_plan(_profile("pre"), target)[1], "window")
+        self.assertIsNone(_proposal(_profile("pre"), target))
+
+    def test_unknown_covariance_keeps_setup_inside_window(self) -> None:
+        target = synthetic_target(0)
+        proposal = _proposal(_profile("pre"), target, seconds=800)
+        self.assertIsNotNone(proposal)
+        self.assertEqual(proposal["setup_scope"], "window")
+        self.assertEqual(
+            proposal["start_utc"], iso(_window().start + timedelta(seconds=480))
+        )
+
+    def test_known_covariance_without_values_falls_back_to_window_scope(self) -> None:
+        target = dict(synthetic_target(2))
+        target["covariance"] = {}
+        self.assertEqual(setup_plan(_profile("pre"), target)[1], "window")
+
+    def test_profile_without_scope_defaults_to_window(self) -> None:
+        target = synthetic_target(2)
+        self.assertEqual(setup_plan(_profile(None), target)[1], "window")
+        self.assertIsNone(_proposal(_profile(None), target))
+
+
+class EventWindowTests(unittest.TestCase):
+    def _build(self, profile: dict, target: dict, seconds: int):
+        window = _window(seconds)
+        with patch("beamplanner.live_event.coarse_windows", return_value=[window]), patch(
+            "beamplanner.live_event.refine_window", return_value=window
+        ):
+            return build_event_from_target(target, profile, window.start, window.end)
+
+    def test_pre_scope_accepts_window_shorter_than_setup_plus_floor(self) -> None:
+        event = self._build(_profile("pre"), synthetic_target(2), 600)
+        self.assertEqual(event["nominal_window"]["start_utc"], iso(_window().start))
+        self.assertEqual(event["nominal_window"]["end_utc"],
+                         iso(_window().start + timedelta(seconds=600)))
+
+    def test_window_scope_rejects_same_window_with_scope_message(self) -> None:
+        with self.assertRaisesRegex(ValueError, "窗口内准备口径.*不足 780 秒"):
+            self._build(_profile("window"), synthetic_target(2), 600)
+
+    def test_pre_scope_with_unknown_covariance_uses_window_message(self) -> None:
+        with self.assertRaisesRegex(ValueError, "窗口内准备口径.*不足 780 秒"):
+            self._build(_profile("pre"), synthetic_target(0), 600)
+
+
+class SetupOverlapTests(unittest.TestCase):
+    profile = {"constraints": {"max_continuous_seconds": 3600}}
+
+    def _task(self, **overrides) -> dict:
+        item = {
+            "id": "task-1",
+            "kind": "task",
+            "label": "观测任务 A",
+            "start_utc": "2030-01-01T02:00:00+00:00",
+            "end_utc": "2030-01-01T02:30:00+00:00",
+            "locked": False,
+            "setup_seconds": 480,
+            "setup_scope": "pre",
+        }
+        item.update(overrides)
+        return item
+
+    def _codes(self, validation: dict) -> set[str]:
+        return {item["code"] for item in validation["violations"]}
+
+    def test_setup_interval_conflicts_with_locked_reservation(self) -> None:
+        items = [
+            self._task(),
+            {
+                "id": "reservation-1",
+                "kind": "reservation",
+                "label": "合作观测（锁定）",
+                "start_utc": "2030-01-01T01:50:00+00:00",
+                "end_utc": "2030-01-01T01:55:00+00:00",
+                "locked": True,
+            },
+        ]
+        validation = validate_items(items, self.profile)
+        self.assertFalse(validation["ok"])
+        self.assertIn("setup_overlap", self._codes(validation))
+        self.assertNotIn("locked_conflict", self._codes(validation))
+        message = next(
+            item["message"] for item in validation["violations"]
+            if item["code"] == "setup_overlap"
+        )
+        self.assertIn("合作观测（锁定）", message)
+
+    def test_setup_interval_conflicts_with_another_task(self) -> None:
+        items = [
+            self._task(),
+            {
+                "id": "task-2",
+                "kind": "task",
+                "label": "观测任务 B",
+                "start_utc": "2030-01-01T01:40:00+00:00",
+                "end_utc": "2030-01-01T01:55:00+00:00",
+                "locked": False,
+            },
+        ]
+        validation = validate_items(items, self.profile)
+        self.assertFalse(validation["ok"])
+        self.assertIn("setup_overlap", self._codes(validation))
+        self.assertNotIn("resource_overlap", self._codes(validation))
+
+    def test_free_setup_interval_passes(self) -> None:
+        validation = validate_items([self._task()], self.profile)
+        self.assertTrue(validation["ok"])
+        self.assertEqual(validation["violations"], [])
+
+    def test_window_scope_does_not_trigger_setup_overlap(self) -> None:
+        items = [
+            self._task(setup_scope="window"),
+            {
+                "id": "reservation-1",
+                "kind": "reservation",
+                "label": "合作观测（锁定）",
+                "start_utc": "2030-01-01T01:50:00+00:00",
+                "end_utc": "2030-01-01T01:55:00+00:00",
+                "locked": True,
+            },
+        ]
+        validation = validate_items(items, self.profile)
+        self.assertTrue(validation["ok"])
+
+    def test_legacy_item_without_scope_does_not_trigger_setup_overlap(self) -> None:
+        item = self._task()
+        item.pop("setup_scope")
+        items = [
+            item,
+            {
+                "id": "reservation-1",
+                "kind": "reservation",
+                "label": "合作观测（锁定）",
+                "start_utc": "2030-01-01T01:50:00+00:00",
+                "end_utc": "2030-01-01T01:55:00+00:00",
+                "locked": True,
+            },
+        ]
+        self.assertTrue(validate_items(items, self.profile)["ok"])
+
+
+class SetupPersistenceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = TempV2(target_count=2)
+        self.addCleanup(self.temp.cleanup)
+
+    def test_proposal_setup_fields_round_trip(self) -> None:
+        with session(self.temp.settings.db_path) as connection:
+            workspace = self.temp.settings.default_workspace
+            profile = latest_profile(connection, workspace)
+            target = next(
+                item for item in list_targets(connection, 2)
+                if item["covariance_status"] == "known"
+            )
+            proposal = _proposal(profile, target, workspace=workspace)
+            self.assertIsNotNone(proposal)
+            insert_proposals(connection, [proposal])
+            stored = get_proposal(connection, workspace, proposal["id"])
+        self.assertEqual(stored["setup_scope"], "pre")
+        self.assertEqual(stored["setup_seconds"], 480)
+
+
+class SetupLabelTests(unittest.TestCase):
+    def test_labels_cover_pre_window_and_legacy_rows(self) -> None:
+        from app.ui.pages.proposal import _setup_label
+
+        self.assertEqual(
+            _setup_label({"setup_scope": "pre", "setup_seconds": 480}),
+            "准备：窗口前 480 秒（星历充分）",
+        )
+        self.assertEqual(
+            _setup_label({"setup_scope": "window", "setup_seconds": 480}),
+            "准备：窗口内 480 秒",
+        )
+        self.assertEqual(
+            _setup_label({"setup_scope": "pre"}), "准备：窗口前（星历充分）"
+        )
+        self.assertEqual(_setup_label({}), "准备：窗口内")
+
+
+if __name__ == "__main__":
+    unittest.main()

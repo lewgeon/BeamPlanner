@@ -27,6 +27,17 @@ def _clock(value: Any, caption: str) -> str:
     )
 
 
+def _setup_label(proposal: Mapping[str, Any]) -> str:
+    scope = proposal.get("setup_scope") or "window"
+    seconds = proposal.get("setup_seconds")
+    duration = f"{fmt_text(seconds)} 秒" if seconds else ""
+    if scope == "pre":
+        if duration:
+            return f"准备：窗口前 {duration}（星历充分）"
+        return "准备：窗口前（星历充分）"
+    return f"准备：窗口内 {duration}" if duration else "准备：窗口内"
+
+
 def _window(proposal: Mapping[str, Any], target: Mapping[str, Any], method: str) -> str:
     return (
         '<section class="op-window"><div class="op-section-head"><h2>观测时段</h2><small>UTC</small></div>'
@@ -35,7 +46,8 @@ def _window(proposal: Mapping[str, Any], target: Mapping[str, Any], method: str)
         + '<span class="op-window-arrow" aria-hidden="true">→</span>'
         + _clock(proposal.get("end_utc"), "结束")
         + '</div><div class="op-band">'
-        f'<span>{esc(method)}</span><span>积分 {fmt_text(proposal.get("duration_s"))} s</span></div>'
+        f'<span>{esc(method)}</span><span>积分 {fmt_text(proposal.get("duration_s"))} s</span>'
+        f'<span>{_setup_label(proposal)}</span></div>'
         + '<details class="op-details"><summary>方案记录与目标档案</summary>'
         + field_list((
             ("方案标识", fmt_text(proposal.get("id"))),

@@ -72,6 +72,7 @@ def build_profile(form: Mapping[str, str], name: str, workspace_id: str, *, new_
         "station": {"reference": "用户录入；UTC；简化二体几何"},
         "radar": {"power_note": "未填写整机用电假设，能耗按未知处理"},
         "constraints": {
+            "setup_scope": "window",
             "switch_seconds": 300,
             "supported_methods": ["range_rate"],
             "unsupported_methods": ["imaging", "speckle", "period"],

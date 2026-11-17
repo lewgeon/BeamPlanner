@@ -28,27 +28,47 @@ def _overlap(first: dict[str, Any], second: dict[str, Any]) -> bool:
     return a_start < b_end and a_end > b_start
 
 
+def _overlaps(item: dict[str, Any], start: datetime, end: datetime) -> bool:
+    item_start, item_end = _interval(item)
+    return start < item_end and end > item_start
+
+
 def validate_items(items: list[dict[str, Any]], profile: dict[str, Any]) -> dict[str, Any]:
     violations: list[dict[str, Any]] = []
     max_continuous_s = int(profile.get("constraints", {}).get("max_continuous_seconds", 3600))
     locked = [item for item in items if item.get("locked")]
+    blocking = [item for item in locked if item.get("kind") in {"reservation", "outage"}]
     active = [item for item in items if item.get("kind") in {"task", "proposal"}]
     for index, item in enumerate(active):
         start, end = _interval(item)
         duration = (end - start).total_seconds()
+        setup_s = int(item.get("setup_seconds") or 0)
+        setup_start = (
+            start - timedelta(seconds=setup_s)
+            if item.get("setup_scope") == "pre" and setup_s > 0
+            else None
+        )
         if duration <= 0:
             violations.append({"code": "non_positive_duration", "item_id": item["id"], "message": "计划项时长非正"})
         if duration > max_continuous_s:
             violations.append(
                 {"code": "continuous_limit", "item_id": item["id"], "message": "超过连续运行上限"}
             )
-        for reservation in [value for value in locked if value.get("kind") in {"reservation", "outage"}]:
+        for reservation in blocking:
             if _overlap(item, reservation):
                 violations.append(
                     {
                         "code": "locked_conflict",
                         "item_id": item["id"],
                         "message": f"与锁定/停机项“{reservation['label']}”冲突",
+                    }
+                )
+            if setup_start is not None and _overlaps(reservation, setup_start, start):
+                violations.append(
+                    {
+                        "code": "setup_overlap",
+                        "item_id": item["id"],
+                        "message": f"准备时段与“{reservation['label']}”冲突",
                     }
                 )
         for other in active[index + 1 :]:
@@ -60,11 +80,20 @@ def validate_items(items: list[dict[str, Any]], profile: dict[str, Any]) -> dict
                         "message": f"与计划项 {other['id']} 资源重叠",
                     }
                 )
+            if setup_start is not None and _overlaps(other, setup_start, start):
+                label = other.get("label") or other["id"]
+                violations.append(
+                    {
+                        "code": "setup_overlap",
+                        "item_id": item["id"],
+                        "message": f"准备时段与“{label}”冲突",
+                    }
+                )
     return {
         "ok": not violations,
         "checked": len(items),
         "violations": violations,
-        "validator": "independent_schedule_validator_v0.2",
+        "validator": "independent_schedule_validator_v0.3",
     }
 
 
@@ -142,6 +171,8 @@ def preview_proposal(
         "end_utc": proposal["end_utc"],
         "locked": False,
         "proposal_id": proposal["id"],
+        "setup_seconds": int(proposal.get("setup_seconds") or 0),
+        "setup_scope": proposal.get("setup_scope") or "window",
         "source": "proposal",
     }
     locked = [item for item in base_items if item.get("kind") in {"reservation", "outage"}]

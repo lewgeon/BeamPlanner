@@ -149,6 +149,8 @@ CREATE TABLE IF NOT EXISTS proposals (
     version INTEGER NOT NULL DEFAULT 1,
     method TEXT NOT NULL DEFAULT 'range_rate',
     duration_s INTEGER NOT NULL,
+    setup_seconds INTEGER NOT NULL DEFAULT 0,
+    setup_scope TEXT NOT NULL DEFAULT 'window',
     start_utc TEXT NOT NULL,
     end_utc TEXT NOT NULL,
     g_nats REAL,
@@ -257,8 +259,13 @@ def init_db(path: Path | str) -> None:
         for flag in ("must_change_password", "awaiting_assignment"):
             if flag not in columns:
                 connection.execute(f"ALTER TABLE users ADD COLUMN {flag} INTEGER NOT NULL DEFAULT 0")
+        proposal_columns = {row["name"] for row in connection.execute("PRAGMA table_info(proposals)")}
+        if "setup_seconds" not in proposal_columns:
+            connection.execute("ALTER TABLE proposals ADD COLUMN setup_seconds INTEGER NOT NULL DEFAULT 0")
+        if "setup_scope" not in proposal_columns:
+            connection.execute("ALTER TABLE proposals ADD COLUMN setup_scope TEXT NOT NULL DEFAULT 'window'")
         connection.execute(
-            "INSERT INTO meta(key, value) VALUES('schema_version', '4') "
+            "INSERT INTO meta(key, value) VALUES('schema_version', '5') "
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
         )
 
@@ -309,6 +316,23 @@ def audit(
     actor: str = "system",
     note: str = "",
 ) -> None:
+    """向 audit_log 表写入一条审计记录。
+
+    本函数只负责插入，不提交事务；提交或回滚由调用方的 session() 统一处理，
+    因此审计写入失败时会与同一事务内的业务变更一起回滚。
+
+    Args:
+        connection: 已打开的 SQLite 连接，需处于调用方的事务内。
+        workspace_id: 动作所属工作区 ID；平台级动作（如账号管理）传 None。
+        entity_type: 操作对象类型，如 "equipment"、"schedule"、"user"。
+        entity_id: 操作对象 ID。
+        action: 动作标识，如 "schedule_published"；使用稳定的英文键便于检索。
+        actor: 操作者，取用户 ID，或 "system"、"cli"、"seed" 等来源标记。
+        note: 可直接展示给使用者的中文说明，可为空字符串。
+
+    Returns:
+        None
+    """
     connection.execute(
         "INSERT INTO audit_log(workspace_id, entity_type, entity_id, action, actor, note, created_at) "
         "VALUES(?, ?, ?, ?, ?, ?, ?)",
@@ -430,6 +454,22 @@ def save_profile(
     workspace_id: str,
     profile: dict[str, Any],
 ) -> None:
+    """向 equipment_profiles 表写入一份设备配置快照。
+
+    以 (workspace_id, id, version) 为唯一键做幂等写入：同一版本重复保存只覆盖
+    name 与 payload，不会新增行。整份配置序列化为 JSON 存入 payload，供
+    latest_profile() 等读取方还原。
+
+    本函数不提交事务，提交或回滚由调用方的 session() 统一处理。
+
+    Args:
+        connection: 已打开的 SQLite 连接，需处于调用方的事务内。
+        workspace_id: 配置所属的工作区 ID。
+        profile: 设备配置字典，须包含 identity 子字典（含 id、version、name）。
+
+    Returns:
+        None
+    """
     identity = profile["identity"]
     connection.execute(
         "INSERT INTO equipment_profiles(id, workspace_id, version, name, payload, created_at) "
@@ -680,14 +720,16 @@ def insert_proposals(connection: sqlite3.Connection, proposals: list[dict[str, A
     for proposal in proposals:
         connection.execute(
             "INSERT INTO proposals(id, workspace_id, catalog_version_id, event_id, target_id, opportunity_id, "
-            "version, method, duration_s, start_utc, end_utc, g_nats, g_status, g_dim, u_value, ranking_mode, "
+            "version, method, duration_s, setup_seconds, setup_scope, start_utc, end_utc, "
+            "g_nats, g_status, g_dim, u_value, ranking_mode, "
             "feasibility_status, quality, cost, components, assumptions, evidence, expires_at, status, created_at) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(id) DO UPDATE SET status = excluded.status, g_nats = excluded.g_nats, "
             "g_status = excluded.g_status, u_value = excluded.u_value, ranking_mode = excluded.ranking_mode, "
             "feasibility_status = excluded.feasibility_status, quality = excluded.quality, "
             "cost = excluded.cost, components = excluded.components, assumptions = excluded.assumptions, "
-            "evidence = excluded.evidence, expires_at = excluded.expires_at",
+            "evidence = excluded.evidence, expires_at = excluded.expires_at, "
+            "setup_seconds = excluded.setup_seconds, setup_scope = excluded.setup_scope",
             (
                 proposal["id"],
                 proposal["workspace_id"],
@@ -698,6 +740,8 @@ def insert_proposals(connection: sqlite3.Connection, proposals: list[dict[str, A
                 proposal.get("version", 1),
                 proposal.get("method", "range_rate"),
                 proposal["duration_s"],
+                proposal.get("setup_seconds", 0),
+                proposal.get("setup_scope", "window"),
                 proposal["start_utc"],
                 proposal["end_utc"],
                 proposal.get("g_nats"),

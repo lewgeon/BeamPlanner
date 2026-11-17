@@ -122,6 +122,7 @@ def _constraints(constraints: Mapping[str, Any], labels: Any) -> str:
     return _spec_section("sec-constraints", "观测约束", [
         ("支持方式", _mode_names(constraints.get("supported_methods"), labels)),
         ("准备时间", _quantity(constraints.get("setup_seconds"), "s")),
+        ("准备口径", "窗口前（星历充分）" if constraints.get("setup_scope") == "pre" else "窗口内"),
         ("连续观测上限", _quantity(constraints.get("max_continuous_seconds"), "s")),
         ("切换时间", _quantity(constraints.get("switch_seconds"), "s")),
         ("不支持方式", _mode_names(constraints.get("unsupported_methods"), labels)),

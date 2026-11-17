@@ -15,6 +15,31 @@ def _setup_seconds(profile: dict[str, Any]) -> int:
     return int(profile.get("constraints", {}).get("setup_seconds", 600))
 
 
+def setup_plan(profile: dict[str, Any], target: dict[str, Any]) -> tuple[int, str]:
+    """返回本次观测的准备时长与准备口径。
+
+    `pre` 口径要求设备配置显式启用，且目标协方差状态为 known、协方差非空；
+    其余情况一律回退到窗口内准备，保证旧 profile 与星历不足的目标行为不变。
+
+    Args:
+        profile: 设备配置，缺少 constraints 或 setup_scope 时按窗口内准备。
+        target: 目标档案，读取 covariance_status 与 covariance。
+
+    Returns:
+        (准备时长秒数, "pre" 或 "window")。
+    """
+    constraints = profile.get("constraints") or {}
+    covariance = target.get("covariance")
+    if (
+        constraints.get("setup_scope") == "pre"
+        and target.get("covariance_status") == "known"
+        and isinstance(covariance, dict)
+        and covariance
+    ):
+        return _setup_seconds(profile), "pre"
+    return _setup_seconds(profile), "window"
+
+
 def _quality_status_to_feasibility(status: str) -> str:
     if status == "qualified":
         return "qualified"
@@ -37,10 +62,16 @@ def build_proposal(
 ) -> dict[str, Any] | None:
     if duration_s > int(profile.get("constraints", {}).get("max_continuous_seconds", 3600)):
         return None
-    setup_s = _setup_seconds(profile)
-    if (window.end - window.start).total_seconds() < duration_s + setup_s:
-        return None
-    start = window.start + timedelta(seconds=setup_s)
+    setup_s, setup_scope = setup_plan(profile, target)
+    available_s = (window.end - window.start).total_seconds()
+    if setup_scope == "pre":
+        if available_s < duration_s:
+            return None
+        start = window.start
+    else:
+        if available_s < duration_s + setup_s:
+            return None
+        start = window.start + timedelta(seconds=setup_s)
     end = start + timedelta(seconds=duration_s)
     if end > window.end:
         return None
@@ -121,6 +152,8 @@ def build_proposal(
         "version": 1,
         "method": window.method,
         "duration_s": duration_s,
+        "setup_seconds": setup_s,
+        "setup_scope": setup_scope,
         "start_utc": iso(start),
         "end_utc": iso(end),
         "g_nats": gain.g_nats if gain else None,

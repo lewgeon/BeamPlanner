@@ -32,6 +32,7 @@ power_note = "site_power_kw 是整机仿真用电假设，不是 tx_power_w 射�
 
 [constraints]
 setup_seconds = 480
+setup_scope = "pre"
 switch_seconds = 300
 max_continuous_seconds = 1800
 supported_methods = ["range_rate"]
