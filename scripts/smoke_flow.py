@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "src"))
 
+from beamplanner_status import IDEMPOTENT, READY, UTILITY  # noqa: E402
 from app.render import render_page  # noqa: E402
 from app.server import BeamHandler, COOKIE_NAME  # noqa: E402
 from beamplanner.auth import create_session, create_user  # noqa: E402
@@ -58,7 +59,7 @@ def main() -> None:
         print(tab, "page", len(page))
 
     ctx = handler._context({"tab": ["catalog"], "workspace": [DEMO_WORKSPACE_ID]})
-    utility = [item for item in ctx["proposals"] if item["ranking_mode"] == "utility"]
+    utility = [item for item in ctx["proposals"] if item["ranking_mode"] == UTILITY]
     if not utility:
         raise AssertionError("没有收益轨方案")
     proposal = utility[0]
@@ -75,7 +76,7 @@ def main() -> None:
             actor="smoke",
         )
         print("preview:", preview["status"], preview["validation"]["ok"])
-        if preview["status"] == "ready":
+        if preview["status"] == READY:
             result = confirm_preview(
                 connection,
                 workspace_id=DEMO_WORKSPACE_ID,
@@ -92,7 +93,7 @@ def main() -> None:
                 idempotency_key="smoke-key",
                 actor="smoke",
             )
-            assert again["status"] == "idempotent"
+            assert again["status"] == IDEMPOTENT
             print("confirmed:", result["version"]["id"])
         else:
             print("proposal blocked by locked schedule; preview retained")

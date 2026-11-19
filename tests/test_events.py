@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 from tests.support import TempV2
 
+from beamplanner_status import FEASIBILITY_URGENCY, KNOWN, UTILITY
 from beamplanner.events import ingest_event, ingest_fixture_events, load_fixture_events
 from beamplanner.proposals import rank_proposals
 from beamplanner.storage import (
@@ -26,19 +27,19 @@ class EventTests(unittest.TestCase):
             return dict(id=id_, target_id="A", ranking_mode=mode, duration_s=duration,
                         expires_at="2027-01-01T00:00:00Z", u_value=u)
         groups = rank_proposals([
-            option("negative", "utility", 300, -0.2), option("zero", "utility", 300, 0),
-            option("unknown", "utility", 300, None),
-            option("short", "feasibility_urgency", 300, None),
-            option("long", "feasibility_urgency", 1800, None),
+            option("negative", UTILITY, 300, -0.2), option("zero", UTILITY, 300, 0),
+            option("unknown", UTILITY, 300, None),
+            option("short", FEASIBILITY_URGENCY, 300, None),
+            option("long", FEASIBILITY_URGENCY, 1800, None),
         ])
-        self.assertEqual([p["id"] for p in groups["utility"]], ["zero", "negative", "unknown"])
-        self.assertEqual([p["id"] for p in groups["feasibility_urgency"]], ["long", "short"])
+        self.assertEqual([p["id"] for p in groups[UTILITY]], ["zero", "negative", "unknown"])
+        self.assertEqual([p["id"] for p in groups[FEASIBILITY_URGENCY]], ["long", "short"])
         options = [
-            {**option("later", "feasibility_urgency", 900, None), "expires_at": "2027-01-31T23:00Z"},
-            {**option("unknown", "feasibility_urgency", 900, None), "expires_at": None},
-            {**option("earlier", "feasibility_urgency", 900, None), "expires_at": "2027-02-01T00:30+08:00"},
+            {**option("later", FEASIBILITY_URGENCY, 900, None), "expires_at": "2027-01-31T23:00Z"},
+            {**option("unknown", FEASIBILITY_URGENCY, 900, None), "expires_at": None},
+            {**option("earlier", FEASIBILITY_URGENCY, 900, None), "expires_at": "2027-02-01T00:30+08:00"},
         ]
-        self.assertEqual([p["id"] for p in rank_proposals(options)["feasibility_urgency"]], ["earlier", "later", "unknown"])
+        self.assertEqual([p["id"] for p in rank_proposals(options)[FEASIBILITY_URGENCY]], ["earlier", "later", "unknown"])
     def setUp(self) -> None:
         self.temp = TempV2(target_count=8)
 
@@ -158,9 +159,9 @@ class EventTests(unittest.TestCase):
                 actor="test",
             )
             event = next(item for item in list_events(connection, workspace) if item["event_type"] == "orbit_update")
-            self.assertEqual(event["ranking_mode"], "utility")
+            self.assertEqual(event["ranking_mode"], UTILITY)
             proposals = list_proposals(connection, workspace, event_id=event["id"])
-            self.assertTrue(any(item["g_status"] == "known" for item in proposals))
+            self.assertTrue(any(item["g_status"] == KNOWN for item in proposals))
 
 
 if __name__ == "__main__":

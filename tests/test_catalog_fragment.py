@@ -10,6 +10,7 @@ from urllib.parse import urlencode
 
 from tests.support import TempV2
 from app.server import BeamHandler
+from beamplanner_status import UTILITY
 from beamplanner.storage import insert_catalog, latest_catalog, session
 
 
@@ -62,7 +63,7 @@ class CatalogFragmentTests(unittest.TestCase):
     def test_fragment_uses_same_results_and_scoped_links_as_full_page(self):
         variants = (
             ({"view": "windows"}, "最近距离 / AU"),
-            ({"track": "utility"}, "效用 U"),
+            ({"track": UTILITY}, "效用 U"),
             ({"month": "2027-01", "q": "<nonexistent>"}, "没有符合条件的记录"),
         )
         fragments = []

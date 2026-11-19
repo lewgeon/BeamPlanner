@@ -13,6 +13,7 @@ import tests.support  # noqa: F401
 
 from tests.http_forms import FormClient
 from app.server import BeamHandler
+from beamplanner_status import ACTIVE, DISABLED
 from beamplanner.auth import create_user
 from beamplanner.config import load_settings
 from beamplanner.storage import add_workspace_member, create_workspace, init_db, list_workspaces, session
@@ -146,7 +147,7 @@ class AdminHTTPTests(FormClient, unittest.TestCase):
         self.cookie = member_cookie
         self.assertEqual(self.request("/account")[0], 200)
         with session(self.db_path) as db:
-            self.assertEqual(db.execute("SELECT status FROM users WHERE id=?", (self.member["id"],)).fetchone()[0], "active")
+            self.assertEqual(db.execute("SELECT status FROM users WHERE id=?", (self.member["id"],)).fetchone()[0], ACTIVE)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM audit_log WHERE action='user_disabled'").fetchone()[0], 0)
         self.cookie = admin_cookie
         self.assertEqual(self.request("/actions/admin_user_status", new_fields)[0], 303)
@@ -170,7 +171,7 @@ class AdminHTTPTests(FormClient, unittest.TestCase):
         for action in ("onboarding", "equipment_create", "survey"):
             self.assertEqual(self.request("/actions/" + action, {**FORM, "workspace": "legacy", "csrf": csrf})[0], 403)
         for target in (peer, self.admin):
-            result = self.request("/actions/admin_user_status", {"csrf": csrf, "user_id": target["id"], "status": "disabled"})
+            result = self.request("/actions/admin_user_status", {"csrf": csrf, "user_id": target["id"], "status": DISABLED})
             self.assertEqual(result[0], 422)
         bad = self.request("/actions/admin_create_user", {"csrf": csrf, "username": "injected", "password": "do-not-echo", "role": "admin"})
         self.assertEqual(bad[0], 422)

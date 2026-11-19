@@ -14,6 +14,7 @@ from tests.support import ROOT, TempV2
 from app.render import render_page
 from app.server import BeamHandler
 from app.ui.pages.account import render_account
+from beamplanner_status import BLOCKED, QUALIFIED, READY, UTILITY
 from beamplanner.storage import latest_catalog, list_proposals, session
 
 try:  # pragma: no cover - 按用例报告导入失败
@@ -159,7 +160,7 @@ class UIWorkbenchTests(unittest.TestCase):
                 else []
             )
         self.proposal_id = next(
-            (item["id"] for item in proposals if item["ranking_mode"] == "utility"), ""
+            (item["id"] for item in proposals if item["ranking_mode"] == UTILITY), ""
         )
         if not self.proposal_id and proposals:
             self.proposal_id = proposals[0]["id"]
@@ -519,7 +520,7 @@ class UIWorkbenchTests(unittest.TestCase):
             dict,
             "C-CTX@1/C-CTX-LABELS@1 要求 service 注入 labels 映射",
         )
-        status_html = components.status_badge("qualified", labels=labels)
+        status_html = components.status_badge(QUALIFIED, labels=labels)
         self.assertEqual(
             _squash(_Doc(status_html).text()),
             "有依据满足能力条件",
@@ -527,8 +528,8 @@ class UIWorkbenchTests(unittest.TestCase):
         )
         self.assertIn("badge--ok", status_html)
         self.assertEqual(
-            _squash(_Doc(components.status_badge("qualified")).text()),
-            "qualified",
+            _squash(_Doc(components.status_badge(QUALIFIED)).text()),
+            QUALIFIED,
             "labels 缺失时必须回退原值，证明 UI 未硬编码中文标签",
         )
 
@@ -573,9 +574,9 @@ class UIWorkbenchTests(unittest.TestCase):
             }
 
         cases: tuple[tuple[str, bool, bool], ...] = (
-            ("blocked", False, True),
-            ("ready", True, False),
-            ("ready", False, True),
+            (BLOCKED, False, True),
+            (READY, True, False),
+            (READY, False, True),
         )
         for status, validation_ok, expect_disabled in cases:
             with self.subTest(status=status, validation_ok=validation_ok):

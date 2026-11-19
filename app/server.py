@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from beamplanner_status import ACTIVE, DISABLED, DUPLICATE, READY
 from beamplanner import __version__
 from beamplanner.auth import (
     SESSION_TTL_SECONDS,
@@ -155,7 +156,7 @@ def _account_back(connection: Any, user: dict[str, Any], origin: str) -> str:
             return _workbench_location(workspace, tab, query)
     if path == "/admin" and fields.get("view") in {"users", "workspaces", "audit"}:
         view = {"view": fields["view"]}
-        if view["view"] == "users" and fields.get("status") in {"active", "disabled"}:
+        if view["view"] == "users" and fields.get("status") in {ACTIVE, DISABLED}:
             view["status"] = fields["status"]
         if view["view"] == "workspaces" and fields.get("expanded"):
             view["expanded"] = fields["expanded"]
@@ -411,7 +412,7 @@ class BeamHandler(BaseHTTPRequestHandler):
             return
         ticket = remember_feedback(_form_token(self._session_token()), "/admin", message=message)
         target = {"view": view, "notice": ticket}
-        if action == "admin_user_status" and form.get("status_filter") in {"active", "disabled"}:
+        if action == "admin_user_status" and form.get("status_filter") in {ACTIVE, DISABLED}:
             target["status"] = form["status_filter"]
         if action in {"admin_add_member", "admin_change_member", "admin_remove_member"}:
             target["expanded"] = form["workspace"]
@@ -723,7 +724,7 @@ class BeamHandler(BaseHTTPRequestHandler):
                 "events",
                 f"事件注入 {key}：{item['status']}；生成方案 {item.get('proposals', 0)} 个，"
                 f"通知 {item.get('notifications', 0)} 个，轨道 {item.get('ranking_mode', '—')}。",
-                "info" if item["status"] != "duplicate" else "warn",
+                "info" if item["status"] != DUPLICATE else "warn",
             )
 
         if action == "preview":
@@ -745,8 +746,8 @@ class BeamHandler(BaseHTTPRequestHandler):
             self._last_preview_id = preview["id"]
             return (
                 "schedule",
-                f"预览 {preview['id']} 已生成：{'可确认' if preview['status'] == 'ready' else '存在锁定冲突，保留待处理'}。",
-                "info" if preview["status"] == "ready" else "warn",
+                f"预览 {preview['id']} 已生成：{'可确认' if preview['status'] == READY else '存在锁定冲突，保留待处理'}。",
+                "info" if preview["status"] == READY else "warn",
             )
 
         if action == "confirm":

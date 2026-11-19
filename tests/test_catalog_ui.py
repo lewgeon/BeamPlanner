@@ -6,6 +6,7 @@ import unittest
 from urllib.parse import parse_qs, urlsplit
 
 from tests.test_ui_workbench import _Doc
+from beamplanner_status import FEASIBILITY_URGENCY, INFORMATION_NEEDED, UTILITY
 from app.ui.pages.catalog import render
 from app.ui.pages.proposal import render as render_proposal
 
@@ -22,9 +23,9 @@ class CatalogViewTests(unittest.TestCase):
             window("t-a", "Alpha", "2028-01-31T20:00:00Z", "2028-02-01T00:00:00Z"),
             window("t-b", "Beta", "2028-02-29T10:00:00Z", "2028-02-29T16:00:00Z"),
         ]
-        items = [{**self.windows[0], "id": f"p-{i:02d}", "ranking_mode": "utility",
+        items = [{**self.windows[0], "id": f"p-{i:02d}", "ranking_mode": UTILITY,
                   "g_nats": 0., "u_value": 0.} for i in range(12)]
-        for i, track in enumerate(("feasibility_urgency", "information_needed")):
+        for i, track in enumerate((FEASIBILITY_URGENCY, INFORMATION_NEEDED)):
             items.append({**self.windows[2], "id": f"secondary-{i}", "ranking_mode": track})
         self.catalog = {"id": "c-a", "target_count": 3, "n_visible": 2, "opportunity_count": 3,
                         "opportunities": self.windows,
@@ -55,13 +56,13 @@ class CatalogViewTests(unittest.TestCase):
                          (["2028-02"], ["c-a"], ["w-1"]))
 
     def test_month_track_search_and_raw_window_records(self):
-        feasibility = self.results(self.page(month="2028-02", q="beTa", track="feasibility_urgency"))
+        feasibility = self.results(self.page(month="2028-02", q="beTa", track=FEASIBILITY_URGENCY))
         links = [n.attrs.get("href") or "" for n in feasibility.walk() if n.tag == "a"]
         self.assertTrue(any("proposal=secondary-0" in url for url in links))
         self.assertFalse(any("proposal=secondary-1" in url or "proposal=p-" in url for url in links))
         self.assertNotIn("效用 U", feasibility.deep_text())
         self.assertIn("窗口截止（UTC）", feasibility.deep_text())
-        info = self.results(self.page(month="2028-02", track="information_needed"))
+        info = self.results(self.page(month="2028-02", track=INFORMATION_NEEDED))
         self.assertIn("secondary-1", "".join(n.attrs.get("href") or "" for n in info.walk()))
         january = self.results(self.page(month="2028-01", view="windows"))
         self.assertIn("Alpha", january.deep_text())
@@ -84,7 +85,7 @@ class CatalogViewTests(unittest.TestCase):
         self.assertIn("没有符合条件的记录", self.results(doc).deep_text())
 
     def test_detail_returns_to_filtered_page_of_selected_version(self):
-        doc = self.page(q="Alpha", month="2028-01", track="utility", page="2")
+        doc = self.page(q="Alpha", month="2028-01", track=UTILITY, page="2")
         href = next(n.attrs["href"] for n in self.results(doc).walk()
                     if n.tag == "a" and "proposal=p-10" in n.attrs.get("href", ""))
         query = {k: v[0] for k, v in parse_qs(urlsplit(href).query).items()}
@@ -94,7 +95,7 @@ class CatalogViewTests(unittest.TestCase):
         self.assertEqual(back.fragment, "catalog-results")
         actual = parse_qs(back.query)
         self.assertEqual([actual[k][0] for k in ("catalog", "month", "q", "track", "page")],
-                         ["c-a", "2028-01", "Alpha", "utility", "2"])
+                         ["c-a", "2028-01", "Alpha", UTILITY, "2"])
 
     def test_every_proposal_reachable_and_unknown_query_safe(self):
         first = self.results(self.page(track="invalid", month="1999-03", page="-1"))

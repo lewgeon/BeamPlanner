@@ -5,6 +5,18 @@ import math
 from pathlib import Path
 from typing import Any
 
+from beamplanner_status import (
+    ACTIVE,
+    DUPLICATE,
+    FEASIBILITY_URGENCY,
+    INFORMATION_NEEDED,
+    INSERTED,
+    INSUFFICIENT,
+    KNOWN,
+    SUPERSEDED,
+    UNKNOWN,
+    UTILITY,
+)
 from .models import Window, target_label, target_name
 from .proposals import build_proposal, rank_proposals
 from .quality import prepare_physical
@@ -151,7 +163,7 @@ def _event_target(event: dict[str, Any]) -> dict[str, Any] | None:
     target.setdefault("elements", {})
     target.setdefault("physical", {})
     target.setdefault("covariance", {})
-    target.setdefault("covariance_status", "unknown")
+    target.setdefault("covariance_status", UNKNOWN)
     target.setdefault("source", event["source"])
     target.setdefault("is_synthetic", True)
     for key in ("object_type", "covariance_status", "source"):
@@ -206,7 +218,7 @@ def _event_proposals(*, workspace_id: str, profile: dict[str, Any], event: dict[
             proposals.append(proposal)
     if not proposals:
         return [], "准备时间、窗口长度或连续观测上限无法容纳候选时长。"
-    insufficient = next((p["quality"] for p in proposals if p["quality"]["status"] == "insufficient"), None)
+    insufficient = next((p["quality"] for p in proposals if p["quality"]["status"] == INSUFFICIENT), None)
     if insufficient is not None:
         return proposals, f"部分积分时长的预测信噪比低于 {insufficient['min_snr_db']:g} dB 门限，相关方案按名义可行性供人工评估。"
     return proposals, "按本站参考站址的合成名义窗口评估。"
@@ -218,11 +230,11 @@ def _assess(connection: Any, workspace: str, profile: dict[str, Any], event_id: 
     proposals, note = _event_proposals(workspace_id=workspace, profile=profile, event=event,
                                        event_id=event_id, target=target)
     grouped = rank_proposals(proposals)
-    preferred = next((track[0] for track in (grouped["utility"], grouped["feasibility_urgency"]) if track), None)
+    preferred = next((track[0] for track in (grouped[UTILITY], grouped[FEASIBILITY_URGENCY]) if track), None)
     if preferred is not None:
         state = {key: preferred[key] for key in ("ranking_mode", "g_status", "feasibility_status")}
     else:
-        state = {"ranking_mode": "information_needed", "g_status": "unknown", "feasibility_status": "unknown"}
+        state = {"ranking_mode": INFORMATION_NEEDED, "g_status": UNKNOWN, "feasibility_status": UNKNOWN}
     insert_proposals(connection, proposals)
     update_event(connection, workspace, event_id, **state, payload={
         **event, "target": target, "source_snapshot_id": snapshot_id,
@@ -254,11 +266,11 @@ def reassess_workspace_events(connection: Any, workspace_id: str, profile: dict[
     for row in rows:
         target_id = row["target_id"]
         if target_id and target_id in seen:
-            if row["status"] == "active":
+            if row["status"] == ACTIVE:
                 superseded.append(row["id"])
             continue
         seen.add(target_id)
-        if row["status"] != "active":
+        if row["status"] != ACTIVE:
             continue
         payload = json_loads(row["payload"], None)
         if not isinstance(payload, dict):
@@ -285,7 +297,7 @@ def reassess_workspace_events(connection: Any, workspace_id: str, profile: dict[
             assessments.append(_prepare_snapshot_assessment(row, snapshot_id, snapshots))
 
     for event_id in superseded:
-        update_event(connection, workspace_id, event_id, status="superseded")
+        update_event(connection, workspace_id, event_id, status=SUPERSEDED)
     for event_id, event, target, snapshot_id in assessments:
         proposal_count, _, _ = _assess(connection, workspace_id, profile, event_id, event, target, snapshot_id)
         audit(connection, workspace_id, "event", event_id, "equipment_reassessed", actor,
@@ -311,13 +323,13 @@ def _prepare_snapshot_assessment(row: Any, snapshot_id: int, snapshots: dict[int
 def _notification_body(name: str, best: dict[str, Any] | None, note: str) -> str:
     if best is None:
         return f"{name} 暂无可用方案。{note}"
-    if best["ranking_mode"] == "utility":
+    if best["ranking_mode"] == UTILITY:
         return (
             f"收益量化轨：{name}，建议 {best['duration_s']} 秒，"
             f"G={best['g_nats']:.4f} nats，U={best['u_value']:.3f}，"
             f"窗口截止 {best['expires_at']}。"
         )
-    gain = f"G 估计为 {best['g_nats']:.4f} nats" if best["g_status"] == "known" else "G 待补"
+    gain = f"G 估计为 {best['g_nats']:.4f} nats" if best["g_status"] == KNOWN else "G 待补"
     return (
         f"可行性—紧迫性轨：{name}，{gain}。"
         f"机会截止 {best['expires_at']}，建议 {best['duration_s']} 秒。{note}"
@@ -351,7 +363,7 @@ def _ingest_event(connection: Any, workspace_id: str, profile: dict[str, Any], e
     dedupe_key = _dedupe_key(event)
     existing = find_event(connection, workspace_id, dedupe_key)
     if existing:
-        return {"status": "duplicate", "event_id": existing["id"], "notifications": 0, "proposals": 0}
+        return {"status": DUPLICATE, "event_id": existing["id"], "notifications": 0, "proposals": 0}
 
     event["target"] = target
     version = event["event_version"]
@@ -394,27 +406,27 @@ def _ingest_event(connection: Any, workspace_id: str, profile: dict[str, Any], e
         "fetched_at": fetched_at,
         "processed_at": utcnow().isoformat(),
         "dedupe_key": dedupe_key,
-        "ranking_mode": "information_needed",
-        "g_status": "unknown",
-        "feasibility_status": "unknown",
-        "status": "active",
+        "ranking_mode": INFORMATION_NEEDED,
+        "g_status": UNKNOWN,
+        "feasibility_status": UNKNOWN,
+        "status": ACTIVE,
         "payload": event,
     }
     insert_event(connection, row)
     audit(connection, workspace_id, "event", event_id, "event_ingested", actor, event.get("key", ""))
 
     if stale:
-        update_event(connection, workspace_id, event_id, status="superseded",
+        update_event(connection, workspace_id, event_id, status=SUPERSEDED,
                      payload={**event, "source_snapshot_id": snapshot_id, "proposal_ids": [],
                               "assessment_note": "已有更新的目标轨道，保留事件供追溯。"})
-        return {"status": "inserted", "event_id": event_id, "proposals": 0, "notifications": 0,
-                "ranking_mode": "information_needed", "g_status": "unknown", "feasibility_status": "unknown"}
+        return {"status": INSERTED, "event_id": event_id, "proposals": 0, "notifications": 0,
+                "ranking_mode": INFORMATION_NEEDED, "g_status": UNKNOWN, "feasibility_status": UNKNOWN}
     if previous:
-        connection.execute("UPDATE events SET status='superseded' WHERE workspace_id=? AND target_id=? AND id<>?",
+        connection.execute(f"UPDATE events SET status='{SUPERSEDED}' WHERE workspace_id=? AND target_id=? AND id<>?",
                            (workspace_id, target["id"], event_id))
     if target and (previous or event_type == "orbit_update"):
         connection.execute(
-            "UPDATE proposals SET status='superseded' WHERE workspace_id=? AND target_id=? AND status='active' "
+            f"UPDATE proposals SET status='{SUPERSEDED}' WHERE workspace_id=? AND target_id=? AND status='{ACTIVE}' "
             "AND (event_id IS NOT NULL OR ?='orbit_update')", (workspace_id, target["id"], event_type),
         )
     proposal_count, state, best = _assess(connection, workspace_id, profile, event_id, event, target, snapshot_id)
@@ -435,7 +447,7 @@ def _ingest_event(connection: Any, workspace_id: str, profile: dict[str, Any], e
         notifications = 1 if created is not None else 0
         audit(connection, workspace_id, "event", event_id, "notification_created", actor)
     return {
-        "status": "inserted",
+        "status": INSERTED,
         "event_id": event_id,
         "proposals": proposal_count,
         "notifications": notifications,
@@ -463,8 +475,8 @@ def ingest_fixture_events(
         created = [_ingest_event(connection, workspace_id, profile, event, backfill, actor) for event in events]
     return {
         "attempted": len(created),
-        "inserted": sum(1 for item in created if item["status"] == "inserted"),
-        "duplicate": sum(1 for item in created if item["status"] == "duplicate"),
+        "inserted": sum(1 for item in created if item["status"] == INSERTED),
+        "duplicate": sum(1 for item in created if item["status"] == DUPLICATE),
         "notifications": sum(item.get("notifications", 0) for item in created),
         "results": created,
     }

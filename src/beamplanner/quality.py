@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from typing import Any
+from beamplanner_status import INSUFFICIENT, QUALIFIED, UNKNOWN
 
 SPEED_OF_LIGHT = 299_792_458.0
 BOLTZMANN = 1.380649e-23
@@ -108,11 +109,11 @@ def assess_radar(
 ) -> tuple[dict[str, Any], list[list[float]] | None]:
     snr, assumptions, missing = _snr_db(range_au, duration_s, radar, physical)
     min_snr = radar["min_snr_db"]
-    status = "unknown"
+    status = UNKNOWN
     reported_snr = None
     covariance = None
     if snr is not None:
-        status = "qualified" if snr >= min_snr else "insufficient"
+        status = QUALIFIED if snr >= min_snr else INSUFFICIENT
         reported_snr = round(snr, 2)
         covariance = _measurement_covariance(10 ** (reported_snr / 10.0), duration_s, radar)
     quality = {
@@ -134,7 +135,7 @@ def estimate_energy(
     power_kw = radar.get("site_power_kw")
     tariff = radar.get("electricity_price_per_kwh")
     if power_kw is None:
-        return {"status": "unknown", "reason": "缺少整机用电功率模型", "energy_kwh": None, "money": None}
+        return {"status": UNKNOWN, "reason": "缺少整机用电功率模型", "energy_kwh": None, "money": None}
     hours = (duration_s + setup_s) / 3600.0
     energy = float(power_kw) * hours
     money = energy * float(tariff) if tariff is not None else None

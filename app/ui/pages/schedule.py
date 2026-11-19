@@ -7,6 +7,15 @@ from datetime import date, datetime, timedelta, timezone
 from itertools import groupby
 from typing import Any, Mapping, Sequence
 
+from beamplanner_status import (
+    BLOCKED,
+    CONFIRMED,
+    PROFILE_CHANGED,
+    PUBLISHED,
+    READY,
+    REJECTED,
+    SUPERSEDED,
+)
 from ..components import button, csrf_field, empty_state, form, hidden_fields, legend_items, page_head
 from ..format import MISSING, esc, fmt_text, fmt_utc, mapping_value, parse_iso_utc, record_list
 from ..nav import page_url
@@ -191,15 +200,15 @@ def _preview(preview: Mapping[str, Any], ctx: Mapping[str, Any], latest: Mapping
     expired = expires and expires < datetime.now(timezone.utc)
     stale = latest and preview.get("base_version_id") != latest.get("id")
     proposal_status = ctx.get("preview_proposal_status")
-    outdated = proposal_status in {"superseded", "profile_changed"}
-    can_confirm = status == "ready" and validation.get("ok") is True and readable_diff and not (expired or stale or outdated)
-    if status == "confirmed":
+    outdated = proposal_status in {SUPERSEDED, PROFILE_CHANGED}
+    can_confirm = status == READY and validation.get("ok") is True and readable_diff and not (expired or stale or outdated)
+    if status == CONFIRMED:
         reason = "该预览已发布。"
-    elif status == "rejected":
+    elif status == REJECTED:
         reason = "该预览已暂缓。"
-    elif proposal_status == "superseded":
+    elif proposal_status == SUPERSEDED:
         reason = "轨道更新已替代本次预览的观测方案。请回到新目标中心选择最新方案。"
-    elif proposal_status == "profile_changed":
+    elif proposal_status == PROFILE_CHANGED:
         reason = "设备参数已更新，本次预览使用的是历史配置。请使用当前参数重新规划。"
     elif stale or expired:
         reason = "基准日程已变化，请重新生成预览。" if stale else "预览已过期，请重新生成预览。"
@@ -219,12 +228,12 @@ def _preview(preview: Mapping[str, Any], ctx: Mapping[str, Any], latest: Mapping
         + button("确认并发布新版本", disabled=not can_confirm), cls="op-confirm",
     )
     reject = form(
-        "/actions/reject", fields + button("暂缓此次变更", variant="secondary", disabled=status not in {"ready", "blocked"}),
+        "/actions/reject", fields + button("暂缓此次变更", variant="secondary", disabled=status not in {READY, BLOCKED}),
     )
     proposal_link = ""
-    if proposal_status == "profile_changed":
+    if proposal_status == PROFILE_CHANGED:
         proposal_link = f'<a class="op-text-link" href="{page_url(workspace, "catalog")}">前往年度目录</a>'
-    elif proposal_status == "superseded":
+    elif proposal_status == SUPERSEDED:
         proposal_link = f'<a class="op-text-link" href="{page_url(workspace, "events")}">查看最新事件</a>'
     elif preview.get("proposal_id"):
         href = page_url(workspace, "proposal", proposal=preview["proposal_id"])
@@ -246,7 +255,7 @@ def render_schedule_view(ctx: Mapping[str, Any]) -> str:
     workspace = ctx["workspace"]["id"]
     schedule = mapping_value(ctx.get("schedule"))
     versions = record_list(ctx.get("schedules"))
-    latest = next((item for item in versions if item.get("status") == "published"), {})
+    latest = next((item for item in versions if item.get("status") == PUBLISHED), {})
     chosen_id = schedule.get("id") or ""
     historical = bool(latest and chosen_id and chosen_id != latest.get("id"))
     items = record_list(schedule.get("items"))
@@ -273,7 +282,7 @@ def render_schedule_view(ctx: Mapping[str, Any]) -> str:
 def render(ctx: Mapping[str, Any]) -> str:
     head = page_head(kicker="", title="设备日程", lede="按观测开始时间查看任务、锁定预约和维护时段。")
     preview = mapping_value(ctx.get("preview"))
-    latest = next((item for item in record_list(ctx.get("schedules")) if item.get("status") == "published"), {})
+    latest = next((item for item in record_list(ctx.get("schedules")) if item.get("status") == PUBLISHED), {})
     return (
         head + '<div class="ops op-schedule">'
         + (_preview(preview, ctx, latest) if preview else "")

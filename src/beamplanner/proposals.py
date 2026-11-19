@@ -4,6 +4,17 @@ import math
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from beamplanner_status import (
+    ACTIVE,
+    FEASIBILITY_URGENCY,
+    INFORMATION_NEEDED,
+    INSUFFICIENT,
+    KNOWN,
+    NOMINAL,
+    QUALIFIED,
+    UNKNOWN,
+    UTILITY,
+)
 from .gain import compute_gain, covariance_from_prior
 from .models import Window
 from .quality import TargetPhysical, assess_radar, estimate_energy
@@ -29,7 +40,7 @@ def setup_plan(profile: dict[str, Any], target: dict[str, Any]) -> tuple[int, st
     covariance = target.get("covariance")
     if (
         constraints.get("setup_scope") == "pre"
-        and target.get("covariance_status") == "known"
+        and target.get("covariance_status") == KNOWN
         and isinstance(covariance, dict)
         and covariance
     ):
@@ -38,11 +49,11 @@ def setup_plan(profile: dict[str, Any], target: dict[str, Any]) -> tuple[int, st
 
 
 def _quality_status_to_feasibility(status: str) -> str:
-    if status == "qualified":
-        return "qualified"
-    if status in {"insufficient", "unknown"}:
-        return "nominal"
-    return "unknown"
+    if status == QUALIFIED:
+        return QUALIFIED
+    if status in {INSUFFICIENT, UNKNOWN}:
+        return NOMINAL
+    return UNKNOWN
 
 
 def build_proposal(
@@ -76,9 +87,9 @@ def build_proposal(
     )
     cost = estimate_energy(duration_s, setup_s, radar)
     prior = covariance_from_prior(target.get("covariance", {}))
-    if target.get("covariance_status") == "unknown" or prior is None or noise is None:
+    if target.get("covariance_status") == UNKNOWN or prior is None or noise is None:
         gain = None
-        g_status = "unknown"
+        g_status = UNKNOWN
         g_reason = "轨道协方差或测量噪声不足"
     else:
         gain = compute_gain(prior, noise)
@@ -86,7 +97,7 @@ def build_proposal(
         g_reason = gain.reason
     remaining = (window.end - now).total_seconds()
     utility = compute_utility(
-        g_nats=gain.g_nats if gain and gain.status == "known" else None,
+        g_nats=gain.g_nats if gain and gain.status == KNOWN else None,
         g_status=g_status,
         remaining_seconds=remaining,
         duration_s=duration_s,
@@ -97,13 +108,13 @@ def build_proposal(
     )
     feasibility = _quality_status_to_feasibility(quality["status"])
     if nominal:
-        feasibility = "nominal"
-    if gain is not None and gain.status == "known" and feasibility == "qualified":
-        ranking_mode = "utility"
-    elif feasibility in {"qualified", "nominal"}:
-        ranking_mode = "feasibility_urgency"
+        feasibility = NOMINAL
+    if gain is not None and gain.status == KNOWN and feasibility == QUALIFIED:
+        ranking_mode = UTILITY
+    elif feasibility in {QUALIFIED, NOMINAL}:
+        ranking_mode = FEASIBILITY_URGENCY
     else:
-        ranking_mode = "information_needed"
+        ranking_mode = INFORMATION_NEEDED
     proposal_id = stable_id(
         "prop",
         workspace_id,
@@ -160,7 +171,7 @@ def build_proposal(
             }
         ],
         "expires_at": iso(window.end),
-        "status": "active",
+        "status": ACTIVE,
     }
 
 
@@ -175,12 +186,12 @@ def rank_proposals(proposals: list[dict[str, Any]]) -> dict[str, list[dict[str, 
         except (ValueError, OverflowError):
             return unknown
 
-    utility = [item for item in proposals if item.get("ranking_mode") == "utility"]
+    utility = [item for item in proposals if item.get("ranking_mode") == UTILITY]
     feasibility = [
-        item for item in proposals if item.get("ranking_mode") == "feasibility_urgency"
+        item for item in proposals if item.get("ranking_mode") == FEASIBILITY_URGENCY
     ]
     info = [
-        item for item in proposals if item.get("ranking_mode") == "information_needed"
+        item for item in proposals if item.get("ranking_mode") == INFORMATION_NEEDED
     ]
     def utility_order(item: dict[str, Any]) -> tuple[bool, float, str, int, str]:
         value = item["u_value"]
@@ -196,4 +207,4 @@ def rank_proposals(proposals: list[dict[str, Any]]) -> dict[str, list[dict[str, 
         )
     )
     info.sort(key=lambda item: (deadline(item), item["target_id"], item["id"]))
-    return {"utility": utility, "feasibility_urgency": feasibility, "information_needed": info}
+    return {UTILITY: utility, FEASIBILITY_URGENCY: feasibility, INFORMATION_NEEDED: info}

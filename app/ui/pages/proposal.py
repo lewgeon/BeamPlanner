@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
+from beamplanner_status import KNOWN, PROFILE_CHANGED, PUBLISHED, SUPERSEDED, UNKNOWN
 from ..components import button, csrf_field, empty_state, field_list, form, hidden_fields, page_head, rules, status_badge, table
 from ..format import esc, fmt_num, fmt_text, fmt_utc, label_of, mapping_value, record_list, sequence_value, target_label
 from ..nav import page_url
@@ -68,7 +69,7 @@ def _gain(proposal: Mapping[str, Any]) -> str:
         f'<tr><td>{esc(key)}</td><td>{fmt_num(value, 4)}</td></tr>'
         for key, value in components.items() if isinstance(value, (int, float))
     )
-    reason = components.get("g_reason") if proposal.get("g_status") != "known" else ""
+    reason = components.get("g_reason") if proposal.get("g_status") != KNOWN else ""
     return (
         '<section class="op-sheet"><div class="op-section-head"><h2>信息增益与效用分解</h2></div>'
         '<p class="op-note">G 表示二维距离—距离率局部高斯信息增益。U 按本站策略综合收益、紧迫性与资源成本。</p>'
@@ -95,7 +96,7 @@ def _quality(proposal: Mapping[str, Any], labels: Any) -> str:
     return (
         '<section class="op-sheet"><div class="op-section-head"><h2>质量与成本估算</h2></div>'
         + field_list((
-            ("质量状态", status_badge(str(quality.get("status") or "unknown"), labels=labels)),
+            ("质量状态", status_badge(str(quality.get("status") or UNKNOWN), labels=labels)),
             ("整机功率假设", f'{fmt_num(cost.get("power_kw"), 1)} kW'),
             ("预测信噪比", f'{fmt_num(quality.get("snr_db"), 2)} dB'),
             ("信噪比门限", f'{fmt_num(quality.get("min_snr_db"), 1)} dB'),
@@ -111,12 +112,12 @@ def _quality(proposal: Mapping[str, Any], labels: Any) -> str:
 
 def _decision(ctx: Mapping[str, Any], proposal: Mapping[str, Any], workspace: str) -> str:
     history = record_list(ctx.get("schedules"))
-    schedule = next((item for item in history if item.get("status") == "published"), None)
+    schedule = next((item for item in history if item.get("status") == PUBLISHED), None)
     status = proposal.get("status")
-    outdated = status in {"superseded", "profile_changed"}
-    if status == "superseded":
+    outdated = status in {SUPERSEDED, PROFILE_CHANGED}
+    if status == SUPERSEDED:
         help_text = "该方案已被轨道更新替代。请前往新目标中心选取最新方案。"
-    elif status == "profile_changed":
+    elif status == PROFILE_CHANGED:
         help_text = "设备参数已更新，该方案保留作历史参考。请使用当前配置重新规划。"
     elif not schedule:
         help_text = "生成预览需要已发布的基准日程。"

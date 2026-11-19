@@ -11,6 +11,7 @@ from tests.support import TempV2
 
 from app.equipment_edit import save_equipment_edit
 from app.equipment_fields import FIELDS, can_edit_equipment
+from beamplanner_status import ACTIVE, PROFILE_CHANGED, READY
 from beamplanner.schedule import confirm_preview, preview_proposal
 from beamplanner.storage import (
     get_proposal, insert_proposals, latest_catalog, latest_profile, latest_schedule,
@@ -72,7 +73,7 @@ class EquipmentSaveTests(unittest.TestCase):
             catalog = latest_catalog(con, self.workspace)
             schedule = latest_schedule(con, self.workspace)
             proposals = list_proposals(con, self.workspace)
-            active = [p for p in proposals if p["status"] == "active"]
+            active = [p for p in proposals if p["status"] == ACTIVE]
             self.assertTrue(active)
             insert_proposals(con, [{**active[0], "id": "foreign", "workspace_id": "ws-other"}])
             con.commit()
@@ -87,18 +88,18 @@ class EquipmentSaveTests(unittest.TestCase):
             self.assertEqual(latest_catalog(con, self.workspace), catalog)
             past = {p["id"]: p["status"] for p in proposals}
             after = {p["id"]: p["status"] for p in list_proposals(con, self.workspace)}
-            self.assertEqual({k: after[k] for k in past}, {k: ("profile_changed" if s == "active" else s) for k, s in past.items()})
+            self.assertEqual({k: after[k] for k in past}, {k: (PROFILE_CHANGED if s == ACTIVE else s) for k, s in past.items()})
             new_ids = set(after) - set(past)
             self.assertTrue(new_ids)
-            self.assertTrue(all(after[k] == "active" for k in new_ids))
-            self.assertEqual(get_proposal(con, "ws-other", "foreign")["status"], "active")
+            self.assertTrue(all(after[k] == ACTIVE for k in new_ids))
+            self.assertEqual(get_proposal(con, "ws-other", "foreign")["status"], ACTIVE)
             self.assertEqual(list_audit(con, self.workspace)[0]["action"], "equipment_edited")
             self.assertEqual(list_audit(con, self.workspace)[0]["actor"], self.actor)
 
     def test_noop_invalid_and_unauthorized_do_not_invalidate(self):
         with session(self.settings.db_path) as con:
             original = list_proposals(con, self.workspace)
-            self.assertTrue(any(p["status"] == "active" for p in original))
+            self.assertTrue(any(p["status"] == ACTIVE for p in original))
             self.assertEqual(self.save(con), self.profile)
             with self.assertRaises(PermissionError):
                 self.save(con, {"latitude_deg": "20"}, actor="user-b")
@@ -154,11 +155,11 @@ class EquipmentSaveTests(unittest.TestCase):
         with session(self.settings.db_path) as con:
             base = latest_schedule(con, self.workspace)
             for candidate in list_proposals(con, self.workspace):
-                if candidate["status"] != "active":
+                if candidate["status"] != ACTIVE:
                     continue
                 preview = preview_proposal(con, workspace_id=self.workspace, profile=self.profile,
                                            proposal=candidate, base_version=base, actor=self.actor)
-                if preview["status"] == "ready":
+                if preview["status"] == READY:
                     break
             else:
                 self.fail("需要一条改动前可以确认的活跃方案")

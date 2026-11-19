@@ -5,12 +5,13 @@ import hashlib
 import json
 from collections.abc import Iterable, Mapping
 from typing import Any
+from beamplanner_status import ACTIVE
 
 
 def active_owners(workspace: Mapping[str, Any]) -> list:
     return [
         member for member in workspace["members"]
-        if member["role"] == "owner" and member["status"] == "active" and member["platform_role"] == "member"
+        if member["role"] == "owner" and member["status"] == ACTIVE and member["platform_role"] == "member"
     ]
 
 

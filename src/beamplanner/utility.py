@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+from beamplanner_status import KNOWN, UNKNOWN
 from .models import UtilityResult
 from .utils import f_bounded
 
@@ -62,10 +63,10 @@ def compute_utility(
     money_cost: float | None = None,
 ) -> UtilityResult:
     weights = policy.weights
-    if g_status != "known" or g_nats is None:
+    if g_status != KNOWN or g_nats is None:
         return UtilityResult(
             value=None,
-            status="unknown",
+            status=UNKNOWN,
             components={},
             unknown=["G 不可用，不能进入收益量化轨"],
             policy_version=policy.version,
@@ -89,7 +90,7 @@ def compute_utility(
     if unknown:
         return UtilityResult(
             value=None,
-            status="unknown",
+            status=UNKNOWN,
             components={},
             unknown=unknown,
             policy_version=policy.version,
@@ -117,7 +118,7 @@ def compute_utility(
         components["contribution_c"] = -weights["w_c"] * c_norm
     return UtilityResult(
         value=value,
-        status="known",
+        status=KNOWN,
         components=components,
         policy_version=policy.version,
     )

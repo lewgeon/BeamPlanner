@@ -4,6 +4,7 @@ import unittest
 
 from tests.support import TempV2
 
+from beamplanner_status import READY, SUPERSEDED
 from beamplanner.schedule import (
     confirm_preview,
     preview_proposal,
@@ -40,7 +41,7 @@ class ScheduleTests(unittest.TestCase):
                 base_version=latest_schedule(connection, workspace),
                 actor="test",
             )
-            if preview["status"] == "ready":
+            if preview["status"] == READY:
                 return proposal, preview
         return None, None
 
@@ -98,7 +99,7 @@ class ScheduleTests(unittest.TestCase):
             workspace = self.temp.workspace
             profile = latest_profile(connection, workspace)
             proposal, preview = self._ready_proposal(connection)
-            self.assertEqual(preview["status"], "ready")
+            self.assertEqual(preview["status"], READY)
             base = latest_schedule(connection, workspace)
             connection.execute(
                 "UPDATE proposals SET status = 'superseded' WHERE workspace_id = ? AND id = ?",
@@ -107,7 +108,7 @@ class ScheduleTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "替代"):
                 confirm_preview(connection, workspace_id=workspace, profile=profile,
                                 preview_id=preview["id"], idempotency_key="superseded", actor="test")
-            proposal["status"] = "superseded"
+            proposal["status"] = SUPERSEDED
             with self.assertRaisesRegex(ValueError, "轨道已更新"):
                 preview_proposal(connection, workspace_id=workspace, profile=profile,
                                  proposal=proposal, base_version=base, actor="test")

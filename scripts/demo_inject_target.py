@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "src"))
 
+from beamplanner_status import DUPLICATE, PUBLISHED, UNKNOWN  # noqa: E402
 from beamplanner.config import project_path  # noqa: E402
 from beamplanner.demo import DEMO_DB_PATH, DEMO_WORKSPACE_ID, synthetic_target  # noqa: E402
 from beamplanner.events import ingest_event  # noqa: E402
@@ -95,7 +96,7 @@ def _ensure_empty_baseline(
         "id": stable_id("sch", workspace_id, "demo-baseline"),
         "workspace_id": workspace_id,
         "base_version_id": None,
-        "status": "published",
+        "status": PUBLISHED,
         "actor": "demo-inject",
         "idempotency_key": None,
         "items": [],
@@ -117,7 +118,7 @@ def _ensure_empty_baseline(
 
 
 def _format_number(value: Any) -> str:
-    return "unknown" if value is None else f"{float(value):.4f}"
+    return UNKNOWN if value is None else f"{float(value):.4f}"
 
 
 def main() -> int:
@@ -192,11 +193,11 @@ def main() -> int:
     print(f"window={window['start_utc']} ~ {window['end_utc']}")
     print(f"max_elevation_deg={window['max_elevation_deg']:.3f}")
     print(f"distance_au={window['distance_au']:.6f}")
-    print(f"g_nats={_format_number(best.get('g_nats')) if best else 'unknown'}")
-    print(f"u_value={_format_number(best.get('u_value')) if best else 'unknown'}")
+    print(f"g_nats={_format_number(best.get('g_nats')) if best else UNKNOWN}")
+    print(f"u_value={_format_number(best.get('u_value')) if best else UNKNOWN}")
     print(f"notifications={result['notifications']}")
     print(f"schedule_baseline={'created' if baseline else 'existing'}")
-    if result["status"] == "duplicate":
+    if result["status"] == DUPLICATE:
         print("说明：同一目标的事件已存在，本次没有重复创建。")
     return 0
 

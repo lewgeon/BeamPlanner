@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from beamplanner_status import KNOWN, UNKNOWN
 from .catalog import build_catalog
 from .config import (
     PROJECT_ROOT,
@@ -98,7 +99,7 @@ def synthetic_target(index: int) -> dict[str, Any]:
         },
         "physical": {"diameter_km": round(diameter, 3), "albedo": round(albedo, 3)},
         "covariance": covariance,
-        "covariance_status": "known" if known_covariance else "unknown",
+        "covariance_status": KNOWN if known_covariance else UNKNOWN,
         "source": "synthetic-demo",
         "is_synthetic": True,
     }

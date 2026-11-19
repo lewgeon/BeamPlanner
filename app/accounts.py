@@ -7,6 +7,7 @@ import time
 from ipaddress import ip_address
 from typing import Any
 
+from beamplanner_status import ACTIVE
 from beamplanner.auth import (
     authenticate, create_session, get_user_by_username, hash_password, resolve_session, revoke_user_sessions,
     normalize_username, validated_display_name, verify_password,
@@ -82,7 +83,7 @@ def update_own_account(db: sqlite3.Connection, token: str, action: str, form: di
 def reset_password(db: sqlite3.Connection, username: str) -> tuple[str, str]:
     db.execute("BEGIN IMMEDIATE")
     user = get_user_by_username(db, username)
-    if not user or user["status"] != "active":
+    if not user or user["status"] != ACTIVE:
         raise ValueError("请选择已启用的账号")
     temporary = secrets.token_urlsafe(18)
     db.execute("UPDATE users SET password_hash=?, must_change_password=1 WHERE id=?", (hash_password(temporary), user["id"]))

@@ -7,14 +7,15 @@ from collections import Counter
 from datetime import date, datetime, timedelta
 from typing import Any, Mapping, Sequence
 
+from beamplanner_status import FEASIBILITY_URGENCY, INFORMATION_NEEDED, UTILITY
 from ..components import button, csrf_field, empty_state, form, hidden_fields, page_head, table, td
 from ..format import MISSING, esc, fmt_num, fmt_text, fmt_utc, label_of, parse_iso_utc, target_label
 from ..nav import page_url
 
 _TRACKS = {
-    "utility": "收益量化",
-    "feasibility_urgency": "可行性与紧迫性",
-    "information_needed": "待补信息",
+    UTILITY: "收益量化",
+    FEASIBILITY_URGENCY: "可行性与紧迫性",
+    INFORMATION_NEEDED: "待补信息",
 }
 _PAGE_SIZE = 10
 
@@ -129,7 +130,7 @@ def _proposal_rows(items: Sequence[Mapping[str, Any]], names: Mapping[str, str],
         name = target_label(names.get(target_id), target_id)
         target = f'<td class="cat-target"><a href="{href}">{esc(name)}</a></td>'
         feasibility = label_of(ctx.get("labels"), "feasibility", item.get("feasibility_status"))
-        if params["track"] == "utility":
+        if params["track"] == UTILITY:
             comparison = td(fmt_num(item.get("g_nats"), 4), numeric=True) + td(fmt_num(item.get("u_value"), 4), numeric=True)
         else:
             comparison = td(fmt_utc(item.get("expires_at")), mono=True)
@@ -199,7 +200,7 @@ def _results(ctx: Mapping[str, Any], proposals: list, windows: list, params: dic
                 tracks[item["ranking_mode"]].append(item)
     filtered_windows = [w for w in windows if _matches(w, month, q, names)]
     requested = params["track"]
-    track = requested if requested in _TRACKS else next((k for k, v in tracks.items() if v), "utility")
+    track = requested if requested in _TRACKS else next((k for k, v in tracks.items() if v), UTILITY)
     viewing_windows = params["view"] == "windows"
     params = {**params, "track": track}
     tabs = []
@@ -241,7 +242,7 @@ def _results(ctx: Mapping[str, Any], proposals: list, windows: list, params: dic
                    ("最大仰角 / °", "right"), ("粗筛步长 / s", "right"))
         rows = _window_rows(shown)
     else:
-        comparison = (("G / nats", "right"), ("效用 U", "right")) if track == "utility" else (("窗口截止（UTC）", "left"),)
+        comparison = (("G / nats", "right"), ("效用 U", "right")) if track == UTILITY else (("窗口截止（UTC）", "left"),)
         headers = (("目标", "left"), ("观测时段（UTC）", "left"), ("时长 / s", "right"),
                    *comparison, ("可行性", "left"), ("方案", "left"))
         rows = _proposal_rows(shown, names, ctx, params, page)

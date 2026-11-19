@@ -6,6 +6,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any
 
+from beamplanner_status import PUBLISHED
 from .ephemeris import coarse_windows_for_targets, refine_window
 from .models import Window
 from .proposals import build_proposal
@@ -137,7 +138,7 @@ def build_catalog(
         },
         "opportunities": opportunities,
         "change_reason": change_reason,
-        "status": "published",
+        "status": PUBLISHED,
     }
 
     proposals: list[dict[str, Any]] = []

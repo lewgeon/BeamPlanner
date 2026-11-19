@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping, Sequence
 
+from beamplanner_status import ACTIVE, PROFILE_CHANGED, SUPERSEDED
 from ..components import (
     button, csrf_field, empty_state, form, hidden_fields, page_head, status_badge, table,
 )
@@ -54,7 +55,7 @@ def _proposal_table(proposals: Sequence[Mapping[str, Any]], workspace: str, even
     rows = []
     for item in proposals:
         href = page_url(workspace, "proposal", proposal=item.get("id"))
-        past_status = {"superseded": "轨道已更新", "profile_changed": "设备参数已更新"}.get(item.get("status"))
+        past_status = {SUPERSEDED: "轨道已更新", PROFILE_CHANGED: "设备参数已更新"}.get(item.get("status"))
         state = f'<small>{past_status}</small>' if past_status else ""
         if item.get("ranking_mode") and item["ranking_mode"] != event_rank:
             state += f'<small>{esc(label_of(labels, "ranking", item["ranking_mode"]))}</small>'
@@ -87,8 +88,8 @@ def render_inspector(ctx: Mapping[str, Any]) -> str:
         ) + '</section>'
     event_id = selected.get("id")
     proposals = record_list(mapping_value(ctx.get("event_proposals")).get(event_id))
-    candidates = [p for p in proposals if p.get("status", "active") == "active"]
-    archived = [p for p in proposals if p.get("status", "active") != "active"]
+    candidates = [p for p in proposals if p.get("status", ACTIVE) == ACTIVE]
+    archived = [p for p in proposals if p.get("status", ACTIVE) != ACTIVE]
     labels = ctx.get("labels")
     event_rank = selected.get("ranking_mode")
     rank = label_of(labels, "ranking", event_rank)

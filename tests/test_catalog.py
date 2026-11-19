@@ -4,6 +4,7 @@ import unittest
 
 from tests.support import TempV2
 
+from beamplanner_status import FEASIBILITY_URGENCY, UTILITY
 from beamplanner.catalog import build_catalog, diff_catalogs
 from beamplanner.storage import (
     get_proposal,
@@ -35,8 +36,8 @@ class CatalogTests(unittest.TestCase):
             self.assertGreater(catalog["opportunity_count"], 0)
             proposals = list_proposals(connection, self.temp.workspace, catalog["id"])
             self.assertGreater(len(proposals), 0)
-            self.assertTrue(any(item["ranking_mode"] == "utility" for item in proposals))
-            self.assertTrue(any(item["ranking_mode"] == "feasibility_urgency" for item in proposals))
+            self.assertTrue(any(item["ranking_mode"] == UTILITY for item in proposals))
+            self.assertTrue(any(item["ranking_mode"] == FEASIBILITY_URGENCY for item in proposals))
             self.assertIn("elapsed_ms", catalog["coverage"])
 
     def test_refresh_creates_immutable_child_version(self) -> None:

@@ -89,14 +89,16 @@ def main() -> int:
 
     init_db(db_path)
 
-    created_user = False
-    created_workspace = False
-    created_profile = False
-    reset = False
     try:
         with session(db_path) as connection:
             workspace = get_workspace(connection, workspace_id)
             user = get_user_by_username(connection, username)
+            report = {
+                "workspace": "已创建" if workspace is None else "已存在",
+                "owner": "已存在，未修改密码",
+                "password": "",
+                "equipment": "已存在，跳过",
+            }
 
             if user is not None and user["role"] != "member":
                 print(f"拒绝执行：账号 {username} 不是业务账号，不能作为工作区 owner")
@@ -136,7 +138,10 @@ def main() -> int:
                     password,
                     display_name=args.display_name,
                 )
-                created_user = True
+                report["owner"] = "已创建"
+                report["password"] = (
+                    f"临时密码：{password}" if args.password is None else "密码：使用命令行传入的值"
+                )
 
             if args.force and workspace is not None:
                 connection.execute("DELETE FROM workspaces WHERE id = ?", (workspace_id,))
@@ -150,7 +155,7 @@ def main() -> int:
                     "演示准备脚本重置工作区",
                 )
                 workspace = None
-                reset = True
+                report["workspace"] = "已重置"
 
             if workspace is None:
                 create_workspace(
@@ -160,7 +165,6 @@ def main() -> int:
                     simulation=True,
                 )
                 add_workspace_member(connection, workspace_id, user["id"], role="owner")
-                created_workspace = True
                 audit(
                     connection,
                     workspace_id,
@@ -184,7 +188,7 @@ def main() -> int:
 
             if profile is not None:
                 save_profile(connection, workspace_id, profile)
-                created_profile = True
+                report["equipment"] = "已创建 v1"
                 audit(
                     connection,
                     workspace_id,
@@ -201,18 +205,12 @@ def main() -> int:
     workspace_label = (
         args.workspace_name if workspace is None else workspace["name"]
     )
-    workspace_state = "已重置" if reset else ("已创建" if created_workspace else "已存在")
-    user_state = "已创建" if created_user else "已存在，未修改密码"
-    profile_state = "已创建 v1" if created_profile else "已存在，跳过"
-
     print(f"数据库：{db_path}")
-    print(f"工作区：{workspace_id}（{workspace_label}，{workspace_state}）")
-    print(f"owner：{username}（{user_state}）")
-    if created_user and args.password is None:
-        print(f"临时密码：{password}")
-    elif created_user:
-        print("密码：使用命令行传入的值")
-    print(f"设备配置：{profile_state}")
+    print(f"工作区：{workspace_id}（{workspace_label}，{report['workspace']}）")
+    print(f"owner：{username}（{report['owner']}）")
+    if report["password"]:
+        print(report["password"])
+    print(f"设备配置：{report['equipment']}")
     print("未生成：目标、目录、事件、日程")
     print("启动命令：")
     print(f'  $env:BEAM_DB_PATH="{db_path}"')

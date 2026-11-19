@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import tests.support  # noqa: F401
 
+from beamplanner_status import DISABLED
 from beamplanner.auth import (
     authenticate,
     create_session,
@@ -113,7 +114,7 @@ class AuthTests(unittest.TestCase):
 
         def disable_while_verifying(password, encoded):
             with session(self.db_path) as other:
-                set_user_status(other, user["id"], "disabled")
+                set_user_status(other, user["id"], DISABLED)
             return verify_password(password, encoded)
 
         with session(self.db_path) as connection:
@@ -199,7 +200,7 @@ class AuthTests(unittest.TestCase):
             user = create_user(connection, "alice", "secret123")
             token, _ = create_session(connection, user["id"])
             revoke_user_sessions(connection, user["id"])
-            set_user_status(connection, user["id"], "disabled")
+            set_user_status(connection, user["id"], DISABLED)
 
         with session(self.db_path) as connection:
             self.assertIsNone(resolve_session(connection, token))

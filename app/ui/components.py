@@ -10,6 +10,24 @@ from __future__ import annotations
 from datetime import timedelta
 from typing import Any, Literal, Mapping, Sequence
 
+from beamplanner_status import (
+    ACTIVE,
+    BLOCKED,
+    CONFIRMED,
+    DUPLICATE,
+    FEASIBILITY_URGENCY,
+    INFORMATION_NEEDED,
+    INSUFFICIENT,
+    INSERTED,
+    NOMINAL,
+    PUBLISHED,
+    QUALIFIED,
+    READY,
+    REJECTED,
+    UNKNOWN,
+    UNSUPPORTED,
+    UTILITY,
+)
 from .format import esc, fmt_dt, label_of, parse_iso_utc
 
 Tone = Literal["ok", "pending", "info", "warn", "danger", "muted", "plain"]
@@ -27,26 +45,25 @@ _BADGE_ALIAS: dict[str, str] = {
 }
 
 _STATUS_TONE: dict[str, str] = {
-    "qualified": "ok",
-    "nominal": "info",
-    "unknown": "muted",
-    "unsupported": "muted",
-    "insufficient": "danger",
-    "pass": "ok",
-    "published": "ok",
-    "blocked": "danger",
-    "ready": "pending",
-    "rejected": "danger",
-    "confirmed": "ok",
-    "active": "ok",
-    "duplicate": "muted",
-    "inserted": "ok",
+    QUALIFIED: "ok",
+    NOMINAL: "info",
+    UNKNOWN: "muted",
+    UNSUPPORTED: "muted",
+    INSUFFICIENT: "danger",
+    PUBLISHED: "ok",
+    BLOCKED: "danger",
+    READY: "pending",
+    REJECTED: "danger",
+    CONFIRMED: "ok",
+    ACTIVE: "ok",
+    DUPLICATE: "muted",
+    INSERTED: "ok",
 }
 
 _RANKING_TONE: dict[str, str] = {
-    "utility": "ok",
-    "feasibility_urgency": "pending",
-    "information_needed": "info",
+    UTILITY: "ok",
+    FEASIBILITY_URGENCY: "pending",
+    INFORMATION_NEEDED: "info",
 }
 
 _LEGEND: tuple[tuple[str, str], ...] = (

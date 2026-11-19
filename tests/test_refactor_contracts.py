@@ -12,6 +12,12 @@ from unittest.mock import patch
 
 import tests.support  # noqa: F401
 
+from beamplanner_status import (
+    DUPLICATE,
+    FEASIBILITY_URGENCY,
+    INFORMATION_NEEDED,
+    INSERTED,
+)
 from beamplanner.config import PROJECT_ROOT, load_equipment, load_settings
 from beamplanner.demo import synthetic_target
 from beamplanner.ephemeris import visibility
@@ -227,12 +233,12 @@ class RefactorContractTests(unittest.TestCase):
             self.assertIsNone(covariance)
 
     def test_rank_deadline_orders_dates_then_unknown_and_uses_duration_to_break_ties(self):
-        rows = [{"id": name, "target_id": "target", "ranking_mode": "feasibility_urgency",
+        rows = [{"id": name, "target_id": "target", "ranking_mode": FEASIBILITY_URGENCY,
                  "duration_s": duration, "expires_at": expires}
                 for name, duration, expires in (("unknown", 300, None), ("bad", 300, "no-date"),
                     ("short", 300, "2027-01-01T00:00:00Z"), ("long", 900, "2027-01-01T00:00:00Z"),
                     ("later", 1800, "2027-01-02T00:00:00Z"))]
-        self.assertEqual([row["id"] for row in rank_proposals(rows)["feasibility_urgency"]],
+        self.assertEqual([row["id"] for row in rank_proposals(rows)[FEASIBILITY_URGENCY]],
                          ["long", "short", "later", "bad", "unknown"])
 
     def test_event_version_respects_the_storage_integer_boundary(self):
@@ -243,14 +249,14 @@ class RefactorContractTests(unittest.TestCase):
         for valid in (-(2**63), 2**63 - 1):
             result = ingest_event(self.db, workspace_id="station", profile=self.profile, backfill=True,
                                   event={"key": "edge", "event_version": valid})
-            self.assertEqual(result["status"], "inserted")
+            self.assertEqual(result["status"], INSERTED)
         self.assertEqual({e["event_version"] for e in list_events(self.db, "station")}, {-(2**63), 2**63 - 1})
 
     def test_event_versions_dedupe_as_integers_and_keep_raw_evidence(self):
         kwargs = dict(workspace_id="station", profile=self.profile, backfill=True)
         first = ingest_event(self.db, **kwargs, event={"key": "review", "event_version": "01"})
         again = ingest_event(self.db, **kwargs, event={"key": "review", "event_version": 1})
-        self.assertEqual((again["status"], again["event_id"]), ("duplicate", first["event_id"]))
+        self.assertEqual((again["status"], again["event_id"]), (DUPLICATE, first["event_id"]))
         event, = list_events(self.db, "station")
         self.assertEqual(event["event_version"], 1)
         self.assertEqual(json.loads(event["dedupe_key"]), ["fixture", "review", 1])
@@ -293,7 +299,7 @@ class RefactorContractTests(unittest.TestCase):
                                                              "target": {**self.target, "id": "other-target",
                                                                         "canonical_id": "other-target"}})
         self.assertEqual((incomplete["status"], incomplete["ranking_mode"], incomplete["proposals"]),
-                         ("inserted", "information_needed", 0))
+                         (INSERTED, INFORMATION_NEEDED, 0))
 
     def test_noncanonical_stored_event_key_blocks_import_and_replay(self):
         kwargs = dict(workspace_id="station", profile=self.profile, backfill=True)

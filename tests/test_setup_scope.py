@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from tests.support import TempV2
 
+from beamplanner_status import KNOWN, UNKNOWN
 from beamplanner.config import PROJECT_ROOT, load_equipment
 from beamplanner.demo import synthetic_target
 from beamplanner.live_event import build_event_from_target
@@ -78,7 +79,7 @@ class SetupPlanTests(unittest.TestCase):
 
     def test_unknown_covariance_falls_back_to_window_scope(self) -> None:
         target = synthetic_target(0)
-        self.assertEqual(target["covariance_status"], "unknown")
+        self.assertEqual(target["covariance_status"], UNKNOWN)
         self.assertEqual(setup_plan(_profile("pre"), target)[1], "window")
         self.assertIsNone(_proposal(_profile("pre"), target))
 
@@ -232,7 +233,7 @@ class SetupPersistenceTests(unittest.TestCase):
             profile = latest_profile(connection, workspace)
             target = next(
                 item for item in list_targets(connection, 2)
-                if item["covariance_status"] == "known"
+                if item["covariance_status"] == KNOWN
             )
             proposal = _proposal(profile, target, workspace=workspace)
             self.assertIsNotNone(proposal)

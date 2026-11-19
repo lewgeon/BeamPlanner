@@ -5,6 +5,7 @@ import unittest
 
 from tests.support import ROOT  # noqa: F401
 
+from beamplanner_status import KNOWN, UNKNOWN
 from beamplanner.gain import compute_gain, covariance_from_prior
 from beamplanner.utility import compute_utility, prepare_policy
 
@@ -23,13 +24,13 @@ POLICY = {
 class GainUtilityTests(unittest.TestCase):
     def test_analytic_gain_is_ln_101(self) -> None:
         result = compute_gain([[10000.0, 0.0], [0.0, 1.0]], [[100.0, 0.0], [0.0, 0.01]])
-        self.assertEqual(result.status, "known")
+        self.assertEqual(result.status, KNOWN)
         self.assertAlmostEqual(result.g_nats, math.log(101), places=10)
         self.assertAlmostEqual(result.area_ratio, 1 / 101, places=10)
 
     def test_non_positive_definite_prior_is_unknown(self) -> None:
         result = compute_gain([[1.0, 2.0], [2.0, 1.0]], [[1.0, 0.0], [0.0, 1.0]])
-        self.assertEqual(result.status, "unknown")
+        self.assertEqual(result.status, UNKNOWN)
         self.assertIsNone(result.g_nats)
 
     def test_measurement_uncertainty_increases_gain(self) -> None:
@@ -40,7 +41,7 @@ class GainUtilityTests(unittest.TestCase):
     def test_utility_is_bounded_and_decreases_with_duration(self) -> None:
         short = compute_utility(
             g_nats=math.log(101),
-            g_status="known",
+            g_status=KNOWN,
             remaining_seconds=86400,
             duration_s=300,
             setup_s=480,
@@ -48,26 +49,26 @@ class GainUtilityTests(unittest.TestCase):
         )
         long = compute_utility(
             g_nats=math.log(101),
-            g_status="known",
+            g_status=KNOWN,
             remaining_seconds=86400,
             duration_s=1800,
             setup_s=480,
             policy=prepare_policy(POLICY),
         )
-        self.assertEqual(short.status, "known")
+        self.assertEqual(short.status, KNOWN)
         self.assertGreater(short.value, long.value)
         self.assertLess(short.value, 1.0)
 
     def test_unknown_gain_does_not_become_zero(self) -> None:
         result = compute_utility(
             g_nats=None,
-            g_status="unknown",
+            g_status=UNKNOWN,
             remaining_seconds=86400,
             duration_s=900,
             setup_s=480,
             policy=prepare_policy(POLICY),
         )
-        self.assertEqual(result.status, "unknown")
+        self.assertEqual(result.status, UNKNOWN)
         self.assertIsNone(result.value)
         self.assertTrue(result.unknown)
 

@@ -5,9 +5,10 @@ from urllib.parse import unquote
 
 from app.ui.pages.admin import render_admin_page
 from tests.test_ui_workbench import _Doc
+from beamplanner_status import ACTIVE, DISABLED
 
 
-def account(name, *, role="member", status="active"):
+def account(name, *, role="member", status=ACTIVE):
     return dict(id=f"id-{name}", username=name, role=role, status=status,
                 display_name="值班员", last_login_at=None)
 
@@ -25,7 +26,7 @@ class AdminViewTests(unittest.TestCase):
         self.admin = account("ops", role="admin")
         self.owner = account("lead")
         self.peer = account("duty")
-        self.inactive = account("former", status="disabled")
+        self.inactive = account("former", status=DISABLED)
         self.workspace = dict(id="west", name="西站", created_at="", members=[
             membership(self.owner, "owner"), membership(self.inactive, "member")
         ])
@@ -44,7 +45,7 @@ class AdminViewTests(unittest.TestCase):
         }
         self.assertEqual(targets, {self.owner["id"], self.peer["id"], self.inactive["id"]})
         self.assertIn("西站", doc.by_class("admin-confirm")[0].deep_text())
-        filtered = self.render(status_filter="disabled")
+        filtered = self.render(status_filter=DISABLED)
         self.assertEqual(len(forms(filtered, "admin_user_status")), 1)
         row = filtered.tags("tbody")[0].deep_text()
         self.assertIn("former", row)
@@ -56,7 +57,7 @@ class AdminViewTests(unittest.TestCase):
             dict(self.workspace, id="joint", name="联合站",
                  members=[membership(person, "owner") for person in (self.owner, self.peer)]),
         ))
-        doc = self.render(status_filter="active")
+        doc = self.render(status_filter=ACTIVE)
         trigger = next(a for a in doc.tags("a") if a.attrs.get("aria-label") == "禁用 值班员（lead）")
         confirm = doc.by_id(unquote(trigger.attrs["href"][1:]))[0]
         self.assertNotIn(confirm, doc.tags("table")[0].walk())
@@ -65,8 +66,8 @@ class AdminViewTests(unittest.TestCase):
         self.assertEqual(doc.by_id(unquote(cancel.attrs["href"][1:])), [trigger])
         fields = {n.attrs.get("name"): n.attrs.get("value") for n in confirm.walk() if n.tag == "input"}
         self.assertRegex(fields.pop("owner_impact"), r"^[0-9a-f]{64}$")
-        self.assertEqual(fields, {"csrf": "token", "user_id": self.owner["id"], "status": "disabled",
-                                  "status_filter": "active"})
+        self.assertEqual(fields, {"csrf": "token", "user_id": self.owner["id"], "status": DISABLED,
+                                  "status_filter": ACTIVE})
         self.assertFalse(any(n.tag == "ul" for n in doc.by_id("confirm-disable-id-duty")[0].walk()))
 
     def test_admin_timestamps_are_beijing_time_and_preserve_the_underlying_instant(self):

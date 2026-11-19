@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from beamplanner_status import KNOWN, UNKNOWN
 from .models import GainResult
 from .utils import inverse2
 
@@ -54,10 +55,10 @@ def compute_gain(prior: list[list[float]], noise: list[list[float]]) -> GainResu
         g = 0.5 * math.log(det)
         return GainResult(
             g_nats=g,
-            status="known",
+            status=KNOWN,
             dimension=2,
             reason="二维距离—距离率局部高斯信息增益",
             area_ratio=math.exp(-g),
         )
     except (ValueError, ZeroDivisionError) as exc:
-        return GainResult(g_nats=None, status="unknown", dimension=2, reason=str(exc))
+        return GainResult(g_nats=None, status=UNKNOWN, dimension=2, reason=str(exc))

@@ -6,10 +6,11 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
+from beamplanner_status import ACTIVE, INFORMATION_NEEDED, PUBLISHED, READY, UNKNOWN
 from .config import EquipmentProfileError, validate_equipment
 from .utils import json_dumps, json_loads, utcnow_iso
 
-SCHEMA = """
+SCHEMA = f"""
 PRAGMA foreign_keys = ON;
 
 CREATE TABLE IF NOT EXISTS meta (
@@ -25,7 +26,7 @@ CREATE TABLE IF NOT EXISTS users (
     must_change_password INTEGER NOT NULL DEFAULT 0,
     awaiting_assignment INTEGER NOT NULL DEFAULT 0,
     role TEXT NOT NULL DEFAULT 'member',
-    status TEXT NOT NULL DEFAULT 'active',
+    status TEXT NOT NULL DEFAULT '{ACTIVE}',
     created_at TEXT NOT NULL,
     last_login_at TEXT
 );
@@ -79,10 +80,10 @@ CREATE TABLE IF NOT EXISTS targets (
     aliases TEXT NOT NULL DEFAULT '[]',
     object_type TEXT NOT NULL DEFAULT 'asteroid',
     orbit_version TEXT NOT NULL DEFAULT 'orbit-1',
-    elements TEXT NOT NULL DEFAULT '{}',
-    physical TEXT NOT NULL DEFAULT '{}',
-    covariance TEXT NOT NULL DEFAULT '{}',
-    covariance_status TEXT NOT NULL DEFAULT 'unknown',
+    elements TEXT NOT NULL DEFAULT '{{}}',
+    physical TEXT NOT NULL DEFAULT '{{}}',
+    covariance TEXT NOT NULL DEFAULT '{{}}',
+    covariance_status TEXT NOT NULL DEFAULT '{UNKNOWN}',
     source TEXT NOT NULL DEFAULT 'synthetic',
     source_snapshot_id INTEGER,
     is_synthetic INTEGER NOT NULL DEFAULT 1,
@@ -114,11 +115,11 @@ CREATE TABLE IF NOT EXISTS events (
     fetched_at TEXT NOT NULL,
     processed_at TEXT,
     dedupe_key TEXT NOT NULL,
-    ranking_mode TEXT NOT NULL DEFAULT 'information_needed',
-    g_status TEXT NOT NULL DEFAULT 'unknown',
-    feasibility_status TEXT NOT NULL DEFAULT 'unknown',
-    status TEXT NOT NULL DEFAULT 'active',
-    payload TEXT NOT NULL DEFAULT '{}',
+    ranking_mode TEXT NOT NULL DEFAULT '{INFORMATION_NEEDED}',
+    g_status TEXT NOT NULL DEFAULT '{UNKNOWN}',
+    feasibility_status TEXT NOT NULL DEFAULT '{UNKNOWN}',
+    status TEXT NOT NULL DEFAULT '{ACTIVE}',
+    payload TEXT NOT NULL DEFAULT '{{}}',
     created_at TEXT NOT NULL,
     UNIQUE (workspace_id, dedupe_key)
 );
@@ -135,10 +136,10 @@ CREATE TABLE IF NOT EXISTS catalog_versions (
     target_count INTEGER NOT NULL DEFAULT 0,
     opportunity_count INTEGER NOT NULL DEFAULT 0,
     n_visible INTEGER NOT NULL DEFAULT 0,
-    coverage TEXT NOT NULL DEFAULT '{}',
+    coverage TEXT NOT NULL DEFAULT '{{}}',
     opportunities TEXT NOT NULL DEFAULT '[]',
     change_reason TEXT,
-    status TEXT NOT NULL DEFAULT 'published'
+    status TEXT NOT NULL DEFAULT '{PUBLISHED}'
 );
 
 CREATE TABLE IF NOT EXISTS proposals (
@@ -156,18 +157,18 @@ CREATE TABLE IF NOT EXISTS proposals (
     start_utc TEXT NOT NULL,
     end_utc TEXT NOT NULL,
     g_nats REAL,
-    g_status TEXT NOT NULL DEFAULT 'unknown',
+    g_status TEXT NOT NULL DEFAULT '{UNKNOWN}',
     g_dim INTEGER NOT NULL DEFAULT 2,
     u_value REAL,
-    ranking_mode TEXT NOT NULL DEFAULT 'information_needed',
-    feasibility_status TEXT NOT NULL DEFAULT 'unknown',
-    quality TEXT NOT NULL DEFAULT '{}',
-    cost TEXT NOT NULL DEFAULT '{}',
-    components TEXT NOT NULL DEFAULT '{}',
+    ranking_mode TEXT NOT NULL DEFAULT '{INFORMATION_NEEDED}',
+    feasibility_status TEXT NOT NULL DEFAULT '{UNKNOWN}',
+    quality TEXT NOT NULL DEFAULT '{{}}',
+    cost TEXT NOT NULL DEFAULT '{{}}',
+    components TEXT NOT NULL DEFAULT '{{}}',
     assumptions TEXT NOT NULL DEFAULT '[]',
     evidence TEXT NOT NULL DEFAULT '[]',
     expires_at TEXT,
-    status TEXT NOT NULL DEFAULT 'active',
+    status TEXT NOT NULL DEFAULT '{ACTIVE}',
     created_at TEXT NOT NULL
 );
 
@@ -200,9 +201,9 @@ CREATE TABLE IF NOT EXISTS previews (
     workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
     base_version_id TEXT NOT NULL,
     proposal_id TEXT NOT NULL,
-    diff TEXT NOT NULL DEFAULT '{}',
-    validation TEXT NOT NULL DEFAULT '{}',
-    status TEXT NOT NULL DEFAULT 'ready',
+    diff TEXT NOT NULL DEFAULT '{{}}',
+    validation TEXT NOT NULL DEFAULT '{{}}',
+    status TEXT NOT NULL DEFAULT '{READY}',
     created_at TEXT NOT NULL,
     expires_at TEXT NOT NULL
 );
@@ -211,12 +212,12 @@ CREATE TABLE IF NOT EXISTS schedule_versions (
     id TEXT PRIMARY KEY,
     workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
     base_version_id TEXT,
-    status TEXT NOT NULL DEFAULT 'published',
+    status TEXT NOT NULL DEFAULT '{PUBLISHED}',
     actor TEXT NOT NULL,
     idempotency_key TEXT,
     items TEXT NOT NULL DEFAULT '[]',
-    validation TEXT NOT NULL DEFAULT '{}',
-    diff TEXT NOT NULL DEFAULT '{}',
+    validation TEXT NOT NULL DEFAULT '{{}}',
+    diff TEXT NOT NULL DEFAULT '{{}}',
     created_at TEXT NOT NULL
 );
 
@@ -635,10 +636,10 @@ def insert_event(connection: sqlite3.Connection, event: dict[str, Any]) -> None:
             event["fetched_at"],
             event.get("processed_at"),
             event["dedupe_key"],
-            event.get("ranking_mode", "information_needed"),
-            event.get("g_status", "unknown"),
-            event.get("feasibility_status", "unknown"),
-            event.get("status", "active"),
+            event.get("ranking_mode", INFORMATION_NEEDED),
+            event.get("g_status", UNKNOWN),
+            event.get("feasibility_status", UNKNOWN),
+            event.get("status", ACTIVE),
             json_dumps(event.get("payload", {})),
             utcnow_iso(),
         ),
@@ -729,7 +730,7 @@ def insert_catalog(connection: sqlite3.Connection, catalog: dict[str, Any]) -> N
             json_dumps(catalog.get("coverage", {})),
             json_dumps(catalog.get("opportunities", [])),
             catalog.get("change_reason", ""),
-            catalog.get("status", "published"),
+            catalog.get("status", PUBLISHED),
         ),
     )
 
@@ -991,7 +992,7 @@ def insert_preview(connection: sqlite3.Connection, preview: dict[str, Any]) -> N
             preview["proposal_id"],
             json_dumps(preview.get("diff", {})),
             json_dumps(preview.get("validation", {})),
-            preview.get("status", "ready"),
+            preview.get("status", READY),
             preview["created_at"],
             preview["expires_at"],
         ),
@@ -1022,7 +1023,7 @@ def insert_schedule_version(connection: sqlite3.Connection, version: dict[str, A
             version["id"],
             version["workspace_id"],
             version.get("base_version_id"),
-            version.get("status", "published"),
+            version.get("status", PUBLISHED),
             version["actor"],
             version.get("idempotency_key"),
             json_dumps(version["items"]),
@@ -1104,7 +1105,7 @@ def get_schedule(connection: sqlite3.Connection, workspace_id: str, version_id: 
 
 def latest_schedule(connection: sqlite3.Connection, workspace_id: str) -> dict[str, Any] | None:
     row = connection.execute(
-        "SELECT * FROM schedule_versions WHERE workspace_id = ? AND status = 'published' "
+        f"SELECT * FROM schedule_versions WHERE workspace_id = ? AND status = '{PUBLISHED}' "
         "ORDER BY created_at DESC, rowid DESC LIMIT 1",
         (workspace_id,),
     ).fetchone()

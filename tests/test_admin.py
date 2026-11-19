@@ -22,6 +22,7 @@ from app.admin import (
     remove_member_as_admin,
     set_user_status_as_admin,
 )
+from beamplanner_status import ACTIVE, DISABLED
 from beamplanner.auth import create_session, create_user, get_user_by_username, resolve_session, set_user_status
 from beamplanner.storage import init_db, list_platform_audit, list_workspaces, session
 
@@ -64,12 +65,12 @@ class AdminServiceTests(unittest.TestCase):
             token, _ = create_session(connection, self.member["id"])
 
         with session(self.db_path) as connection:
-            set_user_status_as_admin(connection, self.admin["id"], self.member["id"], "disabled")
+            set_user_status_as_admin(connection, self.admin["id"], self.member["id"], DISABLED)
             self.assertIsNone(resolve_session(connection, token))
 
         with session(self.db_path) as connection:
             with self.assertRaises(ValueError):
-                set_user_status_as_admin(connection, self.admin["id"], self.admin["id"], "disabled")
+                set_user_status_as_admin(connection, self.admin["id"], self.admin["id"], DISABLED)
 
     def test_create_workspace_assigns_existing_owner(self) -> None:
         with session(self.db_path) as connection:
@@ -101,19 +102,19 @@ class AdminServiceTests(unittest.TestCase):
                 create_user_as_admin(connection, self.admin["id"], "elevated", "secret123", role="admin")
             self.assertIsNone(get_user_by_username(connection, "elevated"))
             for target in (self.admin, peer):
-                for status in ("active", "disabled"):
+                for status in (ACTIVE, DISABLED):
                     with self.subTest(target=target["username"], status=status), self.assertRaises(ValueError):
                         set_user_status_as_admin(connection, self.admin["id"], target["id"], status)
-            set_user_status(connection, peer["id"], "disabled")
+            set_user_status(connection, peer["id"], DISABLED)
             with self.assertRaises(ValueError):
-                set_user_status_as_admin(connection, self.admin["id"], peer["id"], "active")
+                set_user_status_as_admin(connection, self.admin["id"], peer["id"], ACTIVE)
             with self.assertRaises(PermissionError):
                 create_user_as_admin(connection, peer["id"], "intruder", "secret123")
             with self.assertRaises(PermissionError):
                 overview(connection, peer["id"], view="users")
             pending = create_user(connection, "newadmin", "temporary123", role="admin", temporary_password=True)
             with self.assertRaises(PermissionError):
-                set_user_status_as_admin(connection, pending["id"], self.member["id"], "disabled")
+                set_user_status_as_admin(connection, pending["id"], self.member["id"], DISABLED)
             self.assertEqual(list_platform_audit(connection), [])
 
     def test_member_disable_retries_are_idempotent_and_old_sessions_stay_revoked(self) -> None:
@@ -121,7 +122,7 @@ class AdminServiceTests(unittest.TestCase):
             first, _ = create_session(connection, self.member["id"])
             second, _ = create_session(connection, self.member["id"])
             admin_token, _ = create_session(connection, self.admin["id"])
-            for status in ("disabled", "disabled", "active", "active"):
+            for status in (DISABLED, DISABLED, ACTIVE, ACTIVE):
                 set_user_status_as_admin(connection, self.admin["id"], self.member["id"], status)
             self.assertIsNone(resolve_session(connection, first))
             self.assertIsNone(resolve_session(connection, second))
@@ -135,7 +136,7 @@ class AdminServiceTests(unittest.TestCase):
             actor = self.admin["id"]
             create_user(connection, "peer", "secret123", role="admin")
             disabled = create_user(connection, "off", "secret123")
-            set_user_status(connection, disabled["id"], "disabled")
+            set_user_status(connection, disabled["id"], DISABLED)
             workspace = create_workspace_as_admin(connection, actor, "测试站", "member")
             for username in ("admin", "peer", "off", "missing"):
                 with self.subTest(username=username):
@@ -166,8 +167,8 @@ class AdminServiceTests(unittest.TestCase):
             connection.execute("CREATE TEMP TRIGGER reject_audit BEFORE INSERT ON audit_log "
                                "BEGIN SELECT RAISE(ABORT, 'audit failed'); END")
             with self.assertRaises(sqlite3.IntegrityError):
-                set_user_status_as_admin(connection, self.admin["id"], self.member["id"], "disabled")
-            self.assertEqual(resolve_session(connection, token)["status"], "active")
+                set_user_status_as_admin(connection, self.admin["id"], self.member["id"], DISABLED)
+            self.assertEqual(resolve_session(connection, token)["status"], ACTIVE)
 
     def test_reassign_roles_and_remove_without_stranding_an_active_owner(self) -> None:
         with session(self.db_path) as connection:
@@ -199,7 +200,7 @@ class AdminServiceTests(unittest.TestCase):
             successor = create_user(connection, "successor", "secret123")
             add_member_as_admin(connection, actor, ws, "successor")
             token, _ = create_session(connection, self.member["id"])
-            set_user_status_as_admin(connection, actor, self.member["id"], "disabled")
+            set_user_status_as_admin(connection, actor, self.member["id"], DISABLED)
             self.assertIsNone(resolve_session(connection, token))
             with self.assertRaises(ValueError):
                 change_member_role_as_admin(connection, actor, ws, "member", "owner")
@@ -241,19 +242,19 @@ class AdminServiceTests(unittest.TestCase):
             )
             return result.returncode
 
-        self.assertEqual(cli("admin", "--set-status", "disabled"), 1)
-        self.assertEqual(cli("member", "--set-status", "disabled"), 1)
+        self.assertEqual(cli("admin", "--set-status", DISABLED), 1)
+        self.assertEqual(cli("member", "--set-status", DISABLED), 1)
         self.assertEqual(cli("backup", "--password", "secret123"), 0)
         with session(self.db_path) as connection:
             token, _ = create_session(connection, self.admin["id"])
-        self.assertEqual(cli("admin", "--set-status", "disabled"), 0)
-        self.assertEqual(cli("admin", "--set-status", "disabled"), 0)
-        self.assertEqual(cli("backup", "--set-status", "disabled"), 1)
-        self.assertEqual(cli("admin", "--set-status", "active"), 0)
+        self.assertEqual(cli("admin", "--set-status", DISABLED), 0)
+        self.assertEqual(cli("admin", "--set-status", DISABLED), 0)
+        self.assertEqual(cli("backup", "--set-status", DISABLED), 1)
+        self.assertEqual(cli("admin", "--set-status", ACTIVE), 0)
         with session(self.db_path) as connection:
             self.assertIsNone(resolve_session(connection, token))
-            self.assertEqual(get_user_by_username(connection, "admin")["status"], "active")
-            self.assertEqual(get_user_by_username(connection, "member")["status"], "active")
+            self.assertEqual(get_user_by_username(connection, "admin")["status"], ACTIVE)
+            self.assertEqual(get_user_by_username(connection, "member")["status"], ACTIVE)
             self.assertEqual([(a["actor"], a["action"]) for a in list_platform_audit(connection)],
                              [("cli", "user_active"), ("cli", "user_disabled"), ("cli", "user_created")])
 

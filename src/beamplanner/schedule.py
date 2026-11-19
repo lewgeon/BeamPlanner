@@ -4,6 +4,16 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Any
 
+from beamplanner_status import (
+    BLOCKED,
+    CONFIRMED,
+    IDEMPOTENT,
+    PROFILE_CHANGED,
+    PUBLISHED,
+    READY,
+    REJECTED,
+    SUPERSEDED,
+)
 from .models import target_label
 from .storage import (
     audit,
@@ -139,7 +149,7 @@ def seed_schedule(connection: Any, workspace_id: str, profile: dict[str, Any]) -
         "id": stable_id("sch", workspace_id, "baseline", iso(now)),
         "workspace_id": workspace_id,
         "base_version_id": None,
-        "status": "published",
+        "status": PUBLISHED,
         "actor": "seed",
         "idempotency_key": None,
         "items": items,
@@ -161,9 +171,9 @@ def preview_proposal(
     base_version: dict[str, Any],
     actor: str,
 ) -> dict[str, Any]:
-    if proposal.get("status") == "superseded":
+    if proposal.get("status") == SUPERSEDED:
         raise ValueError("轨道已更新，请选择最新事件中的方案")
-    if proposal.get("status") == "profile_changed":
+    if proposal.get("status") == PROFILE_CHANGED:
         raise ValueError("设备参数已更新，请使用当前配置重新规划")
     base_items = [dict(item) for item in base_version["items"]]
     target = get_target(connection, proposal["target_id"])
@@ -231,7 +241,7 @@ def preview_proposal(
         "proposal_id": proposal["id"],
         "diff": diff,
         "validation": validation,
-        "status": "ready" if (blocked is None and validation["ok"]) else "blocked",
+        "status": READY if (blocked is None and validation["ok"]) else BLOCKED,
         "created_at": iso(utcnow()),
         "expires_at": iso(utcnow() + timedelta(minutes=10)),
     }
@@ -255,18 +265,18 @@ def confirm_preview(
         connection.execute("BEGIN IMMEDIATE")
     existing = find_schedule_by_idempotency(connection, workspace_id, idempotency_key)
     if existing:
-        return {"status": "idempotent", "version": existing}
+        return {"status": IDEMPOTENT, "version": existing}
     preview = get_preview(connection, workspace_id, preview_id)
     if not preview:
         raise ValueError("预览不存在或不属于当前工作区")
-    if preview["status"] != "ready" or not preview["validation"].get("ok"):
+    if preview["status"] != READY or not preview["validation"].get("ok"):
         raise ValueError("预览未通过独立校验，不能发布")
     if parse_iso(preview["expires_at"]) < utcnow():
         raise ValueError("预览已过期，请重新预览")
     current_proposal = get_proposal(connection, workspace_id, preview["proposal_id"])
-    if current_proposal and current_proposal.get("status") == "superseded":
+    if current_proposal and current_proposal.get("status") == SUPERSEDED:
         raise ValueError("预览中的方案已被轨道更新替代，请打开最新方案重新预览")
-    if current_proposal and current_proposal.get("status") == "profile_changed":
+    if current_proposal and current_proposal.get("status") == PROFILE_CHANGED:
         raise ValueError("预览中的方案使用历史设备参数，请使用当前配置重新规划")
     latest = latest_schedule(connection, workspace_id)
     if latest is None:
@@ -286,7 +296,7 @@ def confirm_preview(
         "id": stable_id("sch", workspace_id, preview_id, idempotency_key),
         "workspace_id": workspace_id,
         "base_version_id": latest["id"],
-        "status": "published",
+        "status": PUBLISHED,
         "actor": actor,
         "idempotency_key": idempotency_key,
         "items": items,
@@ -303,9 +313,9 @@ def confirm_preview(
         actor=actor,
         note=note,
     )
-    update_preview_status(connection, workspace_id, preview_id, "confirmed")
+    update_preview_status(connection, workspace_id, preview_id, CONFIRMED)
     audit(connection, workspace_id, "schedule", version["id"], "schedule_published", actor, preview["proposal_id"])
-    return {"status": "published", "version": version}
+    return {"status": PUBLISHED, "version": version}
 
 
 def reject_proposal(
@@ -321,18 +331,18 @@ def reject_proposal(
     preview = get_preview(connection, workspace_id, preview_id)
     if not preview:
         raise ValueError("预览不存在或不属于当前工作区")
-    if preview["status"] == "rejected":
-        return {"status": "rejected", "schedule_changed": False}
-    if preview["status"] not in {"ready", "blocked"}:
+    if preview["status"] == REJECTED:
+        return {"status": REJECTED, "schedule_changed": False}
+    if preview["status"] not in {READY, BLOCKED}:
         raise ValueError("预览已结束，请查看已发布的日程")
     insert_decision(
         connection,
         workspace_id=workspace_id,
         proposal_id=preview["proposal_id"],
-        action="rejected",
+        action=REJECTED,
         actor=actor,
         note=note,
     )
-    update_preview_status(connection, workspace_id, preview_id, "rejected")
+    update_preview_status(connection, workspace_id, preview_id, REJECTED)
     audit(connection, workspace_id, "preview", preview_id, "user_rejected", actor, note)
-    return {"status": "rejected", "schedule_changed": False}
+    return {"status": REJECTED, "schedule_changed": False}

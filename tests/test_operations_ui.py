@@ -9,6 +9,7 @@ from tests.support import TempV2
 from app.ui.pages import events, proposal, schedule
 from app.server import BeamHandler
 from app.render import render_page
+from beamplanner_status import ACTIVE, BLOCKED, PUBLISHED, READY, SUPERSEDED
 from beamplanner.storage import ScheduleItemsError, StoredRecordError, session
 
 
@@ -68,7 +69,7 @@ class OperationsUITests(unittest.TestCase):
 
     def test_unreadable_preview_diff_cannot_offer_publish(self):
         ctx = {"csrf": "test-token", "workspace": {"id": "station"}, "preview": {
-            "id": "historical", "status": "ready", "validation": {"ok": True}, "diff": None,
+            "id": "historical", "status": READY, "validation": {"ok": True}, "diff": None,
         }}
         with self.assertRaisesRegex(KeyError, "csrf"):
             schedule.render({key: value for key, value in ctx.items() if key != "csrf"})
@@ -77,24 +78,24 @@ class OperationsUITests(unittest.TestCase):
         self.assertIn("disabled", Markup(source).with_attr("button", "class", "btn btn--primary")[0])
 
     def test_ready_preview_disables_publish_after_orbit_update(self):
-        preview = {"id": "ready", "status": "ready", "diff": {"added": [], "removed": []},
+        preview = {"id": "ready", "status": READY, "diff": {"added": [], "removed": []},
                    "validation": {"ok": True}}
-        for state in ["active", "superseded"]:
+        for state in [ACTIVE, SUPERSEDED]:
             with self.subTest(state=state):
                 source = schedule.render({"csrf": "test-token", "workspace": {"id": "station"}, "preview": preview, "preview_proposal_status": state})
-                self.assertEqual("轨道更新已替代" in source, state == "superseded")
+                self.assertEqual("轨道更新已替代" in source, state == SUPERSEDED)
                 primary = Markup(source).with_attr("button", "class", "btn btn--primary")[0]
-                self.assertEqual("disabled" in primary, state == "superseded")
+                self.assertEqual("disabled" in primary, state == SUPERSEDED)
 
     def test_month_navigation_preserves_version_preview_and_cross_year(self):
         entries = [
             {"label": "跨年任务", "start_utc": "2027-01-01T07:00:00+08:00", "end_utc": "2027-01-02T00:00:00Z"},
             {"label": "日期未解析", "start_utc": "日期缺失", "end_utc": None},
         ]
-        old = {"id": "historical", "status": "published", "items": entries}
+        old = {"id": "historical", "status": PUBLISHED, "items": entries}
         ctx = {
-            "csrf": "test-token", "workspace": {"id": "station A"}, "schedule": old, "schedules": [{"id": "current", "status": "published"}, old],
-            "preview": {"id": "pending", "status": "blocked", "diff": None}, "agenda_month": "2027-01",
+            "csrf": "test-token", "workspace": {"id": "station A"}, "schedule": old, "schedules": [{"id": "current", "status": PUBLISHED}, old],
+            "preview": {"id": "pending", "status": BLOCKED, "diff": None}, "agenda_month": "2027-01",
         }
         source = schedule.render(ctx)
         self.assertIn("历史日程", source)
@@ -115,16 +116,16 @@ class OperationsUITests(unittest.TestCase):
         self.assertIn("2026 年 12 月", schedule.render({**ctx, "agenda_month": "bad"}))
 
     def test_decision_preserves_catalog_search_and_blocks_superseded(self):
-        current = {"id": "sch-A", "status": "published"}
+        current = {"id": "sch-A", "status": PUBLISHED}
         ctx = {"workspace": {"id": "org"}, "schedules": [current], "month": "2027-01", "q": "α & β", "page": "2",
-               "proposal": {"id": "P", "status": "active", "catalog_version_id": "V"}}
+               "proposal": {"id": "P", "status": ACTIVE, "catalog_version_id": "V"}}
         page = Markup(proposal.render(ctx))
         back = urlsplit(page.with_attr("a", "class", "op-back")[0]["href"])
         self.assertEqual(back.fragment, "catalog-results")
         self.assertEqual(parse_qs(back.query), {"workspace": ["org"], "tab": ["catalog"], "catalog": ["V"],
                                                "month": ["2027-01"], "q": ["α & β"], "page": ["2"]})
         self.assertNotIn("disabled", page.with_attr("button", "type", "submit")[0])
-        outdated = {**ctx, "proposal": {**ctx["proposal"], "status": "superseded"}}
+        outdated = {**ctx, "proposal": {**ctx["proposal"], "status": SUPERSEDED}}
         self.assertIn("disabled", Markup(proposal.render(outdated)).with_attr("button", "type", "submit")[0])
 
     def test_notification_cursor_matches_displayed_batch(self):

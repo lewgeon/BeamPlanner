@@ -9,6 +9,7 @@ import sqlite3
 from datetime import timedelta
 from typing import Any, Mapping
 
+from beamplanner_status import ACTIVE, DISABLED
 from .utils import iso, sha256_text, utcnow, utcnow_iso
 
 PASSWORD_SCHEME = "scrypt"
@@ -142,7 +143,7 @@ def create_user(
     try:
         inserted = connection.execute(
             "INSERT INTO users(id, username, display_name, password_hash, role, status, created_at, must_change_password) "
-            "SELECT ?, ?, ?, ?, ?, 'active', ?, ? "
+            f"SELECT ?, ?, ?, ?, ?, '{ACTIVE}', ?, ? "
             "WHERE NOT EXISTS (SELECT 1 FROM users WHERE username = ?)",
             (
                 user_id,
@@ -169,7 +170,7 @@ def authenticate(
     connection: sqlite3.Connection, username: str, password: str
 ) -> dict[str, Any] | None:
     row = _find_login(connection, username, USER_COLUMNS + ", password_hash")
-    if row is None or row["status"] != "active":
+    if row is None or row["status"] != ACTIVE:
         return None
     if not verify_password(password, row["password_hash"]):
         return None
@@ -177,17 +178,17 @@ def authenticate(
     # Status can change while scrypt is running. This write also holds the lock
     # until the caller has issued the session in the same transaction.
     updated = connection.execute(
-        "UPDATE users SET last_login_at = ? WHERE id = ? AND status = 'active' AND password_hash = ?",
+        f"UPDATE users SET last_login_at = ? WHERE id = ? AND status = '{ACTIVE}' AND password_hash = ?",
         (now, row["id"], row["password_hash"]),
     )
     return get_user(connection, row["id"]) if updated.rowcount else None
 
 
 def set_user_status(connection: sqlite3.Connection, user_id: str, status: str) -> None:
-    if status not in {"active", "disabled"}:
+    if status not in {ACTIVE, DISABLED}:
         raise ValueError("用户状态只能是 active 或 disabled")
     connection.execute("UPDATE users SET status = ? WHERE id = ?", (status, user_id))
-    if status == "disabled":
+    if status == DISABLED:
         revoke_user_sessions(connection, user_id)
 
 
@@ -198,7 +199,7 @@ def create_session(
     expires_at = iso(utcnow() + timedelta(seconds=ttl_seconds))
     issued = connection.execute(
         "INSERT INTO sessions(token_hash, user_id, created_at, expires_at) "
-        "SELECT ?, id, ?, ? FROM users WHERE id = ? AND status = 'active'",
+        f"SELECT ?, id, ?, ? FROM users WHERE id = ? AND status = '{ACTIVE}'",
         (sha256_text(token), utcnow_iso(), expires_at, user_id),
     )
     if not issued.rowcount:
@@ -213,7 +214,7 @@ def resolve_session(connection: sqlite3.Connection, token: str) -> dict[str, Any
         f"SELECT u.{USER_COLUMNS.replace(', ', ', u.')} "
         "FROM sessions s JOIN users u ON u.id = s.user_id "
         "WHERE s.token_hash = ? AND s.revoked_at IS NULL "
-        "AND s.expires_at > ? AND u.status = 'active'",
+        f"AND s.expires_at > ? AND u.status = '{ACTIVE}'",
         (sha256_text(token), utcnow_iso()),
     ).fetchone()
     return _public_user(row)

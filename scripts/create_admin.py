@@ -9,6 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "src"))
 
+from beamplanner_status import ACTIVE, DISABLED  # noqa: E402
 from beamplanner.auth import create_user, get_user_by_username, set_user_status  # noqa: E402
 from beamplanner.config import load_settings, project_path  # noqa: E402
 from beamplanner.storage import audit, init_db, session  # noqa: E402
@@ -19,7 +20,7 @@ def main() -> int:
     parser.add_argument("--username", required=True)
     parser.add_argument("--password", default=None)
     parser.add_argument("--display-name", default=None)
-    parser.add_argument("--set-status", choices=("active", "disabled"), help="启用或停用已有管理员")
+    parser.add_argument("--set-status", choices=(ACTIVE, DISABLED), help="启用或停用已有管理员")
     parser.add_argument("--db", default=None)
     args = parser.parse_args()
     if args.set_status and (args.password is not None or args.display_name is not None):
@@ -38,8 +39,8 @@ def main() -> int:
                 if not user or user["role"] != "admin":
                     raise ValueError("找不到指定的平台管理员")
                 if user["status"] != args.set_status:
-                    if args.set_status == "disabled" and not connection.execute(
-                        "SELECT 1 FROM users WHERE role='admin' AND status='active' AND id != ? LIMIT 1",
+                    if args.set_status == DISABLED and not connection.execute(
+                        f"SELECT 1 FROM users WHERE role='admin' AND status='{ACTIVE}' AND id != ? LIMIT 1",
                         (user["id"],),
                     ).fetchone():
                         raise ValueError("至少保留一个启用的平台管理员")
@@ -55,7 +56,7 @@ def main() -> int:
         return 1
     print(f"数据库：{db_path}")
     if args.set_status:
-        state = "启用" if args.set_status == "active" else "停用"
+        state = "启用" if args.set_status == ACTIVE else "停用"
         print(f"管理员 {user['username']} 已{state}")
     else:
         print(f"管理员：{user['username']}")

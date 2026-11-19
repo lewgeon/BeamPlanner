@@ -11,6 +11,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
 
+from beamplanner_status import ACTIVE, DISABLED
 from .ownership import disable_snapshot, sole_owner_workspaces
 
 from beamplanner.auth import (
@@ -32,12 +33,12 @@ from beamplanner.storage import (
     write_transaction,
 )
 
-STATUS_VALUES = {"active", "disabled"}
+STATUS_VALUES = {ACTIVE, DISABLED}
 
 
 def require_admin(connection: sqlite3.Connection, actor_id: str) -> dict[str, Any]:
     actor = get_user(connection, actor_id)
-    if not is_platform_admin(actor) or actor["status"] != "active" or actor["must_change_password"]:
+    if not is_platform_admin(actor) or actor["status"] != ACTIVE or actor["must_change_password"]:
         raise PermissionError("需要平台管理员权限")
     return actor
 
@@ -51,7 +52,7 @@ def _admin_write(connection: sqlite3.Connection, actor_id: str) -> Iterator[None
 
 def _workspace_account(connection: sqlite3.Connection, username: str) -> dict[str, Any]:
     account = get_user_by_username(connection, username)
-    if not account or account["role"] != "member" or account["status"] != "active":
+    if not account or account["role"] != "member" or account["status"] != ACTIVE:
         raise ValueError("请选择已启用的业务账号")
     return account
 
@@ -97,7 +98,7 @@ def set_user_status_as_admin(
         if target["role"] != "member":
             raise ValueError("平台管理页面仅可启用或停用业务账号")
         if target["status"] != status:
-            if status == "disabled" and expected_impact is not None:
+            if status == DISABLED and expected_impact is not None:
                 affected = sole_owner_workspaces(list_all_workspaces(connection)).get(user_id, [])
                 if disable_snapshot(user_id, affected) != expected_impact:
                     raise ValueError("请重新打开该账号的禁用确认，核对当前需要交接的工作区。")
@@ -172,11 +173,11 @@ def _membership(connection: sqlite3.Connection, workspace_id: str, username: str
 
 
 def _protect_owner(connection: sqlite3.Connection, workspace_id: str, user: dict, current_role: str) -> None:
-    if current_role != "owner" or user["status"] != "active" or user["role"] != "member":
+    if current_role != "owner" or user["status"] != ACTIVE or user["role"] != "member":
         return
     another = connection.execute(
         "SELECT 1 FROM workspace_members m JOIN users u ON u.id = m.user_id "
-        "WHERE m.workspace_id = ? AND m.role = 'owner' AND u.role = 'member' AND u.status = 'active' "
+        f"WHERE m.workspace_id = ? AND m.role = 'owner' AND u.role = 'member' AND u.status = '{ACTIVE}' "
         "AND m.user_id != ? LIMIT 1", (workspace_id, user["id"]),
     ).fetchone()
     if not another:
@@ -192,7 +193,7 @@ def change_member_role_as_admin(
         workspace, user, previous = _membership(connection, workspace_id, username)
         if previous is None:
             raise ValueError("该账号尚未加入此工作区")
-        if user["role"] != "member" or user["status"] != "active":
+        if user["role"] != "member" or user["status"] != ACTIVE:
             raise ValueError("只有已启用的业务账号可以变更工作区角色")
         if previous == role:
             return

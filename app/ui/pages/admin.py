@@ -6,6 +6,7 @@ from datetime import timedelta, timezone
 from typing import Any, Mapping
 from urllib.parse import quote, urlencode
 
+from beamplanner_status import ACTIVE, DISABLED
 from ...ownership import active_owners, disable_snapshot, sole_owner_workspaces
 
 from ..components import button, csrf_field, flash, form, hidden_fields
@@ -122,9 +123,9 @@ def _confirmation(key: str, *, icon: str, label: str, title: str, identity: str,
 def _toggle_account(user: Mapping[str, Any], csrf: str, status_filter: str, affected: list) -> tuple[str, str]:
     if user["role"] != "member":
         return '<span class="admin-na" title="管理员通过本机命令行维护管理员状态">本机维护</span>', ""
-    active = user["status"] == "active"
+    active = user["status"] == ACTIVE
     hidden = csrf_field(csrf) + hidden_fields({
-        "user_id": user["id"], "status": "disabled" if active else "active", "status_filter": status_filter,
+        "user_id": user["id"], "status": DISABLED if active else ACTIVE, "status_filter": status_filter,
     })
     account = _account_label(user)
     if not active:
@@ -150,7 +151,7 @@ def _users(ctx: Mapping[str, Any]) -> str:
     draft = ctx.get("draft") or {}
     creating = ctx.get("action") == "admin_create_user"
     values = draft if creating else {}
-    filters = {"all": "全部", "active": "已启用", "disabled": "已禁用"}
+    filters = {"all": "全部", ACTIVE: "已启用", DISABLED: "已禁用"}
     selected = ctx.get("status_filter") or "all"
     if selected not in filters:
         selected = "all"
@@ -177,7 +178,7 @@ def _users(ctx: Mapping[str, Any]) -> str:
     for user in users:
         if selected != "all" and user["status"] != selected:
             continue
-        active = user["status"] == "active"
+        active = user["status"] == ACTIVE
         state = "已启用" if active else "已禁用"
         state_class = "active" if active else "disabled"
         role = "平台管理员" if user["role"] == "admin" else "业务用户"
@@ -211,7 +212,7 @@ def _member_actions(member: Mapping[str, Any], workspace: Mapping[str, Any], las
     name = _account_label(member)
     fields = csrf_field(ctx["csrf"]) + hidden_fields({"workspace": workspace["id"], "username": member["username"]})
     change = ""
-    if member["status"] == "active" and member["platform_role"] == "member":
+    if member["status"] == ACTIVE and member["platform_role"] == "member":
         destination = "member" if member["role"] == "owner" else "owner"
         label = "设为负责人" if destination == "owner" else "改为成员"
         change = form(
@@ -238,7 +239,7 @@ def _workspace(item: Mapping[str, Any], eligible: list, ctx: Mapping[str, Any]) 
     rows, confirmations = [], []
     for member in members:
         role = "负责人" if member["role"] == "owner" else "成员"
-        status = ' <small class="admin-state disabled">已禁用</small>' if member["status"] == "disabled" else ""
+        status = ' <small class="admin-state disabled">已禁用</small>' if member["status"] == DISABLED else ""
         last_owner = len(owners) == 1 and owners[0]["id"] == member["id"]
         actions, confirmation = _member_actions(member, item, last_owner, ctx)
         confirmations.append(confirmation)
@@ -269,7 +270,7 @@ def _workspace(item: Mapping[str, Any], eligible: list, ctx: Mapping[str, Any]) 
 
 def _workspaces(ctx: Mapping[str, Any]) -> str:
     workspaces = ctx["workspaces"]
-    eligible = [user for user in ctx["users"] if user["status"] == "active" and user["role"] == "member"]
+    eligible = [user for user in ctx["users"] if user["status"] == ACTIVE and user["role"] == "member"]
     creating = ctx.get("action") == "admin_create_workspace"
     draft = (ctx.get("draft") or {}) if creating else {}
     choices = _options(eligible, draft.get("owner", ""), "选择负责人")
@@ -323,7 +324,7 @@ def render_admin_page(ctx: Mapping[str, Any]) -> str:
         current = ' aria-current="page"' if view == key else ""
         nav.append(f'<a class="nav-item" href="/admin?view={key}"{current}>{_icon(key)}{label}</a>')
     origin = {"view": view}
-    if view == "users" and ctx.get("status_filter") in {"active", "disabled"}:
+    if view == "users" and ctx.get("status_filter") in {ACTIVE, DISABLED}:
         origin["status"] = ctx["status_filter"]
     if view == "workspaces" and ctx.get("expanded_workspace"):
         origin["expanded"] = ctx["expanded_workspace"]

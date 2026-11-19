@@ -9,6 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "src"))
 
+from beamplanner_status import FEASIBILITY_URGENCY, INFORMATION_NEEDED, UTILITY  # noqa: E402
 from beamplanner.config import load_settings  # noqa: E402
 from beamplanner.storage import (  # noqa: E402
     get_workspace,
@@ -42,9 +43,9 @@ def main() -> None:
             print("coverage:", json.dumps(catalog["coverage"], ensure_ascii=False))
             print("targets/opportunities:", catalog["target_count"], catalog["opportunity_count"])
             proposals = list_proposals(connection, workspace, catalog["id"])
-            utility = [item for item in proposals if item["ranking_mode"] == "utility"]
-            feasibility = [item for item in proposals if item["ranking_mode"] == "feasibility_urgency"]
-            unknown = [item for item in proposals if item["ranking_mode"] == "information_needed"]
+            utility = [item for item in proposals if item["ranking_mode"] == UTILITY]
+            feasibility = [item for item in proposals if item["ranking_mode"] == FEASIBILITY_URGENCY]
+            unknown = [item for item in proposals if item["ranking_mode"] == INFORMATION_NEEDED]
             print("proposals:", len(proposals), "utility:", len(utility), "feasibility:", len(feasibility), "unknown:", len(unknown))
             for item in utility[:3]:
                 print("  U:", item["target_id"], item["duration_s"], item["u_value"], item["g_nats"])

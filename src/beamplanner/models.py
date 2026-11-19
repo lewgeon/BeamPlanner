@@ -3,6 +3,15 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
+from beamplanner_status import (
+    FEASIBILITY_URGENCY,
+    INFORMATION_NEEDED,
+    NOMINAL,
+    QUALIFIED,
+    UNKNOWN,
+    UNSUPPORTED,
+    UTILITY,
+)
 
 
 @dataclass
@@ -64,14 +73,14 @@ MODE_LABELS = {
 }
 
 RANKING_LABELS = {
-    "utility": "收益量化轨",
-    "feasibility_urgency": "可行性—紧迫性轨",
-    "information_needed": "待补信息",
+    UTILITY: "收益量化轨",
+    FEASIBILITY_URGENCY: "可行性—紧迫性轨",
+    INFORMATION_NEEDED: "待补信息",
 }
 
 FEASIBILITY_LABELS = {
-    "qualified": "有依据满足能力条件",
-    "nominal": "仅名义/假设下可能适配",
-    "unknown": "几何或关键参数不足",
-    "unsupported": "不支持",
+    QUALIFIED: "有依据满足能力条件",
+    NOMINAL: "仅名义/假设下可能适配",
+    UNKNOWN: "几何或关键参数不足",
+    UNSUPPORTED: "不支持",
 }

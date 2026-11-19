@@ -11,6 +11,7 @@ from tests.support import TempV2
 from tests.test_ui_workbench import _Doc
 from tests.http_forms import FormClient
 from app.server import BeamHandler
+from beamplanner_status import UTILITY
 from beamplanner.events import ingest_event, load_fixture_events
 from beamplanner.storage import latest_catalog, latest_profile, latest_schedule, list_proposals, session
 
@@ -184,7 +185,7 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
             baseline = latest_schedule(db, self.workspace)
             proposals = list_proposals(db, self.workspace, original["id"])
             self.assertTrue(any(p["duration_s"] > 300 for p in proposals))
-            selected = next(p for p in proposals if p["ranking_mode"] == "utility")
+            selected = next(p for p in proposals if p["ranking_mode"] == UTILITY)
 
         fields = {"workspace": self.workspace, "csrf": self.csrf_at("/")}
         status, location, _ = self.request("/actions/preview", {**fields, "proposal_id": selected["id"]})

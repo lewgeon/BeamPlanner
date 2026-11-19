@@ -7,6 +7,7 @@ import sqlite3
 from copy import deepcopy
 from typing import Any, Mapping
 
+from beamplanner_status import ACTIVE, PROFILE_CHANGED
 from beamplanner.storage import audit, get_workspace, is_member, latest_profile_for_edit, save_profile, write_transaction
 from beamplanner.events import reassess_workspace_events
 
@@ -47,7 +48,7 @@ def save_equipment_edit(connection: sqlite3.Connection, workspace_id: str, base_
         if changes:
             updated["identity"]["version"] = _next_version(connection, workspace_id, profile["identity"]["id"])
             save_profile(connection, workspace_id, updated)
-            connection.execute("UPDATE proposals SET status='profile_changed' WHERE workspace_id=? AND status='active'",
+            connection.execute(f"UPDATE proposals SET status='{PROFILE_CHANGED}' WHERE workspace_id=? AND status='{ACTIVE}'",
                                (workspace_id,))
             reassess_workspace_events(connection, workspace_id, updated, actor)
             audit(connection, workspace_id, "equipment", updated["identity"]["id"], "equipment_edited", actor,

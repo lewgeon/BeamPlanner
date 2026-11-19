@@ -7,6 +7,7 @@ import sqlite3
 from copy import deepcopy
 from typing import Any, Mapping
 
+from beamplanner_status import ACTIVE
 from beamplanner.auth import get_user
 from beamplanner.config import EQUIPMENT_SCHEMA_VERSION
 from beamplanner.storage import (
@@ -30,7 +31,7 @@ class WorkspaceAlreadyAssigned(ValueError):
 
 def _require_observer(connection: sqlite3.Connection, user_id: str) -> None:
     actor = get_user(connection, user_id)
-    if not actor or actor["role"] != "member" or actor["status"] != "active":
+    if not actor or actor["role"] != "member" or actor["status"] != ACTIVE:
         raise PermissionError("需要已启用的业务账号")
 
 DEFAULT_POLICY = {
