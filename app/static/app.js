@@ -179,7 +179,7 @@
   }
 
   // ---------------------------------------------------------------------------
-  // 站内通知列表：新条目插入顶部，DOM 结构与 components.notification_item 对齐。
+  // 站内通知列表：新条目插入顶部。
   // ---------------------------------------------------------------------------
   function addNotification(item) {
     const list = document.getElementById("notification-list");

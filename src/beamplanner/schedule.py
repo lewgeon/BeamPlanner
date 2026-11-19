@@ -8,6 +8,10 @@ from beamplanner_status import (
     BLOCKED,
     CONFIRMED,
     IDEMPOTENT,
+    KIND_OUTAGE,
+    KIND_PROPOSAL,
+    KIND_RESERVATION,
+    KIND_TASK,
     PROFILE_CHANGED,
     PUBLISHED,
     READY,
@@ -44,16 +48,16 @@ def _overlap(first: tuple[datetime, datetime], second: tuple[datetime, datetime]
 def validate_items(items: list[dict[str, Any]], profile: dict[str, Any]) -> dict[str, Any]:
     violations: list[dict[str, Any]] = []
     max_continuous_s = profile["constraints"]["max_continuous_seconds"]
-    active = [(item, _interval(item)) for item in items if item["kind"] in {"task", "proposal"}]
+    active = [(item, _interval(item)) for item in items if item["kind"] in {KIND_TASK, KIND_PROPOSAL}]
     blocking = [
         (item, _interval(item)) for item in items
-        if item["kind"] in {"reservation", "outage"} and item["locked"]
+        if item["kind"] in {KIND_RESERVATION, KIND_OUTAGE} and item["locked"]
     ] if active else []
     for index, (item, interval) in enumerate(active):
         start, end = interval
         duration = (end - start).total_seconds()
         setup_start = None
-        if item["kind"] == "proposal":
+        if item["kind"] == KIND_PROPOSAL:
             invalid = invalid_setup_field(item)
             if invalid is not None:
                 violations.append({"code": "invalid_setup", "item_id": item["id"],
@@ -118,7 +122,7 @@ def seed_schedule(connection: Any, workspace_id: str, profile: dict[str, Any]) -
     items = [
         {
             "id": "base-reservation-1",
-            "kind": "reservation",
+            "kind": KIND_RESERVATION,
             "label": "既有合作观测（锁定）",
             "start_utc": "2027-01-15T09:00:00+00:00",
             "end_utc": "2027-01-15T13:00:00+00:00",
@@ -127,7 +131,7 @@ def seed_schedule(connection: Any, workspace_id: str, profile: dict[str, Any]) -
         },
         {
             "id": "base-outage-1",
-            "kind": "outage",
+            "kind": KIND_OUTAGE,
             "label": "设备维护（停机）",
             "start_utc": "2027-02-01T08:00:00+00:00",
             "end_utc": "2027-02-01T10:00:00+00:00",
@@ -136,7 +140,7 @@ def seed_schedule(connection: Any, workspace_id: str, profile: dict[str, Any]) -
         },
         {
             "id": "base-task-1",
-            "kind": "task",
+            "kind": KIND_TASK,
             "label": "既有机会任务（可调整）",
             "start_utc": "2027-01-20T18:00:00+00:00",
             "end_utc": "2027-01-20T18:30:00+00:00",
@@ -180,7 +184,7 @@ def preview_proposal(
     name = target["name"] if target is not None else None
     candidate = {
         "id": "cand-" + proposal["id"],
-        "kind": "proposal",
+        "kind": KIND_PROPOSAL,
         "label": target_label(name, proposal["target_id"], fallback="未命名任务"),
         "start_utc": proposal["start_utc"],
         "end_utc": proposal["end_utc"],
@@ -190,7 +194,7 @@ def preview_proposal(
         "setup_scope": proposal["setup_scope"],
         "source": "proposal",
     }
-    locked = [item for item in base_items if item.get("kind") in {"reservation", "outage"}]
+    locked = [item for item in base_items if item.get("kind") in {KIND_RESERVATION, KIND_OUTAGE}]
     unschedulable = []
     blocked = None
     for item in locked:
@@ -201,12 +205,12 @@ def preview_proposal(
     if blocked is None:
         max_duration = profile["constraints"]["max_continuous_seconds"]
         for item in base_items:
-            if item.get("locked") or item.get("kind") not in {"task", "proposal"}:
+            if item.get("locked") or item.get("kind") not in {KIND_TASK, KIND_PROPOSAL}:
                 continue
             start, end = _interval(item)
             if (end - start).total_seconds() > max_duration:
                 reason = f"超过当前设备连续观测上限 {max_duration} 秒，确认后移除该可调整任务"
-            elif item.get("kind") == "task" and _overlap(_interval(candidate), _interval(item)):
+            elif item.get("kind") == KIND_TASK and _overlap(_interval(candidate), _interval(item)):
                 reason = "与候选方案冲突，确认后移除该可调整任务"
             else:
                 continue

@@ -6,7 +6,15 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
-from beamplanner_status import ACTIVE, INFORMATION_NEEDED, PUBLISHED, READY, UNKNOWN
+from beamplanner_status import (
+    ACTIVE,
+    INFORMATION_NEEDED,
+    KIND_PROPOSAL,
+    PUBLISHED,
+    READY,
+    SCHEDULE_ITEM_KINDS,
+    UNKNOWN,
+)
 from .config import EquipmentProfileError, validate_equipment
 from .utils import json_dumps, json_loads, utcnow_iso
 
@@ -1057,12 +1065,12 @@ def _schedule_json(data: dict[str, Any], record: str, key: str, expected: type) 
 def _check_schedule_item(item: Any, location: str) -> None:
     if not isinstance(item, dict):
         raise ScheduleItemsError(f"{location}需要任务对象")
-    if item.get("kind") not in ("task", "proposal", "reservation", "outage"):
+    if item.get("kind") not in SCHEDULE_ITEM_KINDS:
         raise ScheduleItemsError(f"{location}的 kind 缺失或无效")
     for key in ("id", "start_utc", "end_utc"):
         if not isinstance(item.get(key), str) or not item[key].strip():
             raise ScheduleItemsError(f"{location}的 {key} 需要非空文本")
-    if item["kind"] == "proposal":
+    if item["kind"] == KIND_PROPOSAL:
         invalid = invalid_setup_field(item)
         if invalid is not None:
             raise ScheduleItemsError(f"{location}的任务 {item['id']} 的 {invalid} 缺失或无效")

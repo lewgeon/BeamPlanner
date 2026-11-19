@@ -1,4 +1,4 @@
-"""存储、业务流程与页面共用的状态值。"""
+"""存储、业务流程与页面共用的状态值与日程项类型。"""
 
 # 持久化记录状态
 ACTIVE = "active"
@@ -26,3 +26,10 @@ UNSUPPORTED = "unsupported"
 DUPLICATE = "duplicate"
 INSERTED = "inserted"
 IDEMPOTENT = "idempotent"
+
+# 日程项类型
+KIND_TASK = "task"
+KIND_PROPOSAL = "proposal"
+KIND_RESERVATION = "reservation"
+KIND_OUTAGE = "outage"
+SCHEDULE_ITEM_KINDS = (KIND_TASK, KIND_PROPOSAL, KIND_RESERVATION, KIND_OUTAGE)

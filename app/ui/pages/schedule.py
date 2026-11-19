@@ -10,18 +10,26 @@ from typing import Any, Mapping, Sequence
 from beamplanner_status import (
     BLOCKED,
     CONFIRMED,
+    KIND_OUTAGE,
+    KIND_PROPOSAL,
+    KIND_RESERVATION,
+    KIND_TASK,
     PROFILE_CHANGED,
     PUBLISHED,
     READY,
     REJECTED,
     SUPERSEDED,
 )
-from ..components import button, csrf_field, empty_state, form, hidden_fields, legend_items, page_head
+from ..components import button, csrf_field, empty_state, form, hidden_fields, page_head
 from ..format import MISSING, esc, fmt_text, fmt_utc, mapping_value, parse_iso_utc, record_list
 from ..nav import page_url
 
-_KINDS = dict(legend_items())
-_KINDS["proposal"] = "已采纳方案"
+_KINDS = {
+    KIND_RESERVATION: "预约",
+    KIND_OUTAGE: "停机",
+    KIND_TASK: "任务",
+    KIND_PROPOSAL: "已采纳方案",
+}
 
 
 def _utc(value: Any) -> datetime | None:

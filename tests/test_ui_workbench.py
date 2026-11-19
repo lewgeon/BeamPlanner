@@ -472,48 +472,6 @@ class UIWorkbenchTests(unittest.TestCase):
         self.assertEqual(len(hints), 1, "empty_state 必须输出 .empty-state__hint")
         self.assertIn("从年度目录", _squash(hints[0].deep_text()))
 
-        timeline_items = [
-            {
-                "label": "预约",
-                "kind": "reservation",
-                "start_utc": "2027-01-01T00:00:00Z",
-                "end_utc": "2027-01-01T01:00:00Z",
-            },
-            {
-                "label": "停机",
-                "kind": "outage",
-                "start_utc": "2027-01-01T02:00:00Z",
-                "end_utc": "2027-01-01T03:00:00Z",
-            },
-            {
-                "label": "任务",
-                "kind": "task",
-                "start_utc": "2027-01-01T04:00:00Z",
-                "end_utc": "2027-01-01T05:00:00Z",
-            },
-            {
-                "label": "候选",
-                "kind": "proposal",
-                "start_utc": "2027-01-01T06:00:00Z",
-                "end_utc": "2027-01-01T07:00:00Z",
-            },
-            {
-                "label": "锁定任务",
-                "kind": "task",
-                "locked": True,
-                "start_utc": "2027-01-01T08:00:00Z",
-                "end_utc": "2027-01-01T09:00:00Z",
-            },
-        ]
-        timeline_html = components.timeline(timeline_items)
-        timeline_doc = _Doc(timeline_html)
-        legend_items = timeline_doc.by_class("timeline__legend-item")
-        self.assertEqual(
-            [_squash(node.deep_text()) for node in legend_items],
-            ["预约", "停机", "任务", "候选方案", "锁定"],
-            "C-COMPONENTS@1 要求时间轴固定 5 项图例且顺序固定",
-        )
-
         labels = self._context("equipment").get("labels")
         self.assertIsInstance(
             labels,

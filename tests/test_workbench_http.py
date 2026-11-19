@@ -119,8 +119,10 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
         complete = json.loads(original_diff)
         missing_unschedulable = {key: value for key, value in complete.items() if key != "unschedulable"}
         bad_added = {**complete, "added": [{"kind": "task"}]}
+        bad_kind = {**complete, "added": [{**complete["added"][0], "kind": "locked"}]}
         for invalid, field in (({}, "diff.added"), ({**complete, "unschedulable": ["旧文本"]}, "diff.unschedulable"),
-                               (missing_unschedulable, "diff.unschedulable"), (bad_added, "第 1 项的 id")):
+                               (missing_unschedulable, "diff.unschedulable"), (bad_added, "第 1 项的 id"),
+                               (bad_kind, "第 1 项的 kind")):
             with self.subTest(invalid=invalid):
                 with session(self.temp.settings.db_path) as db:
                     db.execute("UPDATE previews SET diff=? WHERE id=?", (json.dumps(invalid), preview_id))
@@ -142,6 +144,7 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
             status, _, html = self.request(path)
             self.assertEqual(status, 200)
             self.assertIn("未命名任务", html)
+            self.assertIn("<small>已采纳方案</small>", html)
             self.assertNotIn(target_id, html)
 
         with session(self.temp.settings.db_path) as db:

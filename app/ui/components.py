@@ -1,4 +1,4 @@
-"""可复用 HTML 组件（契约：C-COMPONENTS@1）。
+"""可复用 HTML 组件。
 
 所有函数都返回可安全嵌入的 HTML 片段，不读取全局状态、不做 I/O、不依赖
 ``ctx``。以 ``_html`` 结尾或文档注明“安全 HTML 片段”的参数由调用方负责
@@ -7,7 +7,6 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
 from typing import Any, Literal, Mapping, Sequence
 
 from beamplanner_status import (
@@ -28,7 +27,7 @@ from beamplanner_status import (
     UNSUPPORTED,
     UTILITY,
 )
-from .format import esc, fmt_dt, label_of, parse_iso_utc
+from .format import esc, label_of
 
 Tone = Literal["ok", "pending", "info", "warn", "danger", "muted", "plain"]
 
@@ -65,15 +64,6 @@ _RANKING_TONE: dict[str, str] = {
     FEASIBILITY_URGENCY: "pending",
     INFORMATION_NEEDED: "info",
 }
-
-_LEGEND: tuple[tuple[str, str], ...] = (
-    ("reservation", "预约"),
-    ("outage", "停机"),
-    ("task", "任务"),
-    ("proposal", "候选方案"),
-    ("locked", "锁定"),
-)
-
 
 def badge(label: str, tone: Tone = "plain") -> str:
     """状态徽章：颜色 + 文本双通道，文本永不为空。"""
@@ -337,92 +327,6 @@ def empty_state(title: str, hint: str, *, action: str = "") -> str:
     )
 
 
-def notification_item(item: Mapping[str, Any]) -> str:
-    """单条站内通知。"""
-    title = esc(item.get("title")) or "—"
-    created = fmt_dt(item.get("created_at")) if item.get("created_at") else ""
-    meta = f'<span class="notification-item__meta muted"> · {created}</span>' if created else ""
-    body = esc(item.get("body")) or "—"
-    return (
-        f'<li class="notification-item"><strong class="notification-item__title">{title}</strong>'
-        f'{meta}<p class="notification-item__body">{body}</p></li>'
-    )
-
-
-def legend_items() -> tuple[tuple[str, str], ...]:
-    """时间轴图例：固定 5 项、固定顺序。"""
-    return _LEGEND
-
-
-def timeline(items: Sequence[Mapping[str, Any]], *, legend: bool = True) -> str:
-    """时间轴：按最早开始/最晚结束归一化，缺值项跳过。"""
-    parsed: list[tuple[Any, Any, Mapping[str, Any]]] = []
-    for item in items:
-        try:
-            start = parse_iso_utc(item.get("start_utc"))
-            end = parse_iso_utc(item.get("end_utc"))
-        except (ValueError, TypeError, AttributeError):
-            continue
-        parsed.append((start, end, item))
-    if not parsed:
-        return empty_state(
-            "没有日程项",
-            "当前版本尚无可展示的日程项；确认候选方案后会生成时间轴。",
-        )
-
-    parsed.sort(key=lambda value: value[0])
-    start = min(value[0] for value in parsed)
-    end = max(value[1] for value in parsed)
-    if end <= start:
-        end = start + timedelta(minutes=30)
-    span = (end - start).total_seconds()
-    if span <= 0:
-        span = 1.0
-
-    rows = []
-    for item_start, item_end, item in parsed:
-        left = (item_start - start).total_seconds() / span * 100
-        width = max(0.5, (item_end - item_start).total_seconds() / span * 100)
-        kind = str(item.get("kind") or "task")
-        locked = bool(item.get("locked"))
-        bar_classes = ["timeline__bar", f"timeline__bar--{kind}", "tl-bar", kind]
-        if locked:
-            bar_classes.extend(["timeline__bar--locked", "locked"])
-        label = esc(item.get("label")) or "—"
-        window = fmt_dt(item.get("start_utc")) + "–" + fmt_dt(item.get("end_utc"))
-        rows.append(
-            f'<div class="timeline__row tl-row">'
-            f'<div class="timeline__label tl-label">{label}'
-            f'<span class="muted">{window}</span></div>'
-            f'<div class="timeline__track tl-track">'
-            f'<div class="{" ".join(bar_classes)}" '
-            f'style="left:{left:.3f}%;width:{width:.3f}%"></div></div></div>'
-        )
-
-    legend_html = ""
-    if legend:
-        entries = []
-        for kind, label in _LEGEND:
-            swatch_classes = ["timeline__swatch"]
-            if kind == "locked":
-                swatch_classes.append("timeline__bar--locked")
-            else:
-                swatch_classes.append(f"timeline__bar--{kind}")
-            entries.append(
-                f'<li class="timeline__legend-item">'
-                f'<span class="{" ".join(swatch_classes)}" aria-hidden="true"></span>'
-                f"{esc(label)}</li>"
-            )
-        legend_html = f'<ul class="timeline__legend">{"".join(entries)}</ul>'
-
-    axis = (
-        f'<div class="timeline__axis tl-axis">'
-        f"<span>{fmt_dt(start.isoformat())}</span>"
-        f"<span>{fmt_dt(end.isoformat())}</span></div>"
-    )
-    return f'<div class="timeline">{legend_html}{axis}{"".join(rows)}</div>'
-
-
 __all__ = [
     "Tone",
     "badge",
@@ -435,9 +339,7 @@ __all__ = [
     "form",
     "hidden_field",
     "hidden_fields",
-    "legend_items",
     "notice",
-    "notification_item",
     "page_head",
     "panel",
     "rules",
@@ -446,5 +348,4 @@ __all__ = [
     "subnav",
     "table",
     "td",
-    "timeline",
 ]

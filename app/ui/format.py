@@ -47,11 +47,6 @@ def parse_iso_utc(value: str | None) -> datetime:
     return parsed.astimezone(timezone.utc)
 
 
-def fmt_dt(value: str | None) -> str:
-    """时间显示：``%m-%d %H:%M``；缺值显示占位符，解析失败回退原文。"""
-    return fmt_utc(value, "%m-%d %H:%M")
-
-
 def fmt_utc(value: str | None, pattern: str = "%Y-%m-%d %H:%M") -> str:
     """显示 UTC 日期或时刻；格式由页面指定，异常值作为原文转义。"""
     if not value:
@@ -111,7 +106,6 @@ def label_of(
 __all__ = [
     "MISSING",
     "esc",
-    "fmt_dt",
     "fmt_num",
     "fmt_text",
     "fmt_utc",
