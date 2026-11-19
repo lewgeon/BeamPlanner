@@ -38,7 +38,7 @@ python run.py
 python -m unittest discover -s tests -v
 ```
 
-`seed_demo.py` prints the demo credentials when it first prepares the demo database. To reuse it, set `BEAM_DB_PATH` and start the service. The [user manual](docs/用户使用手册.md) covers account names, workspace handovers, deactivation and host-assisted password recovery.
+`prepare_demo_workspace.py` prepares an empty workspace, while `seed_demo.py` prepares a populated demo database; both print the demo credentials on first run. To reuse an existing demo database, set `BEAM_DB_PATH` and start the service. The [user manual](docs/用户使用手册.md) covers account names, workspace handovers, deactivation and host-assisted password recovery.
 
 See the [architecture](docs/架构与对象.md) and [data assumptions](docs/数据与假设.md).
 

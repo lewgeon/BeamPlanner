@@ -38,7 +38,7 @@ python run.py
 python -m unittest discover -s tests -v
 ```
 
-`seed_demo.py` 首次准备演示库时打印演示账号。使用已有演示库时，仅需设置 `BEAM_DB_PATH` 并启动。账号开通、成员交接、禁用和密码恢复操作见用户手册。
+`prepare_demo_workspace.py` 准备空工作区（账号与观测站），`seed_demo.py` 准备带合成目标的满数据演示库；两者首次运行都会打印演示账号。使用已有演示库时，仅需设置 `BEAM_DB_PATH` 并启动。账号开通、成员交接、禁用和密码恢复操作见用户手册。
 
 - [用户使用手册](docs/用户使用手册.md)
 - [架构、对象与公式](docs/架构与对象.md)
