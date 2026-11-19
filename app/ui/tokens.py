@@ -32,33 +32,20 @@ THEMES: dict[str, ThemeSpec] = {
     ),
 }
 
-# 显式清除语义：空值、default、reset 都表示“回到默认主题并清除本地选择”。
-CLEAR_TOKENS: frozenset[str] = frozenset({"", "default", "reset"})
-
-
 def resolve_theme(raw: str | None) -> str:
     """把原始 ``?theme=`` 参数归一化为注册表内的主题键。
 
     - 白名单内 → 自身
     - 显式清除值或未知值 → 默认主题
     """
-    if raw in CLEAR_TOKENS:
-        return DEFAULT_THEME
     if raw in THEMES:
         return raw
     return DEFAULT_THEME
 
 
-def theme_spec(raw: str | None) -> ThemeSpec:
-    """返回解析后的主题元数据（不会抛 ``KeyError``）。"""
-    return THEMES[resolve_theme(raw)]
-
-
 __all__ = [
-    "CLEAR_TOKENS",
     "DEFAULT_THEME",
     "THEMES",
     "ThemeSpec",
     "resolve_theme",
-    "theme_spec",
 ]

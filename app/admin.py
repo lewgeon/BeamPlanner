@@ -21,6 +21,7 @@ from beamplanner.auth import (
     set_user_status,
 )
 from beamplanner.storage import (
+    workspace_member_role,
     add_workspace_member,
     audit,
     create_workspace,
@@ -55,13 +56,11 @@ def _workspace_account(connection: sqlite3.Connection, username: str) -> dict[st
     return account
 
 
-def overview(connection: sqlite3.Connection, actor_id: str) -> dict[str, Any]:
+def overview(connection: sqlite3.Connection, actor_id: str, *, view: str) -> dict[str, Any]:
     require_admin(connection, actor_id)
-    return {
-        "users": list_users(connection),
-        "workspaces": list_all_workspaces(connection),
-        "audit": list_platform_audit(connection),
-    }
+    if view == "audit":
+        return {"audit": list_platform_audit(connection)}
+    return {"users": list_users(connection), "workspaces": list_all_workspaces(connection)}
 
 
 def create_user_as_admin(
@@ -127,9 +126,8 @@ def create_workspace_as_admin(
             workspace_id,
             clean_name,
             simulation=True,
-            user_id=owner["id"],
-            role="owner",
         )
+        add_workspace_member(connection, workspace_id, owner["id"], role="owner")
         audit(
             connection,
             None,
@@ -159,7 +157,7 @@ def add_member_as_admin(
         workspace = get_workspace(connection, workspace_id)
         if not workspace:
             raise ValueError("工作区不存在")
-        if add_workspace_member(connection, workspace_id, user["id"], role):
+        if add_workspace_member(connection, workspace_id, user["id"], role=role):
             label = "负责人" if role == "owner" else "成员"
             audit(connection, None, "workspace", workspace_id, "member_added", actor_id,
                   f'{workspace["name"]} · {user["username"]} · {label}')
@@ -170,10 +168,7 @@ def _membership(connection: sqlite3.Connection, workspace_id: str, username: str
     user = get_user_by_username(connection, username)
     if not workspace or not user:
         raise ValueError("工作区或账号不存在")
-    membership = connection.execute(
-        "SELECT role FROM workspace_members WHERE workspace_id = ? AND user_id = ?", (workspace_id, user["id"]),
-    ).fetchone()
-    return workspace, user, membership["role"] if membership else None
+    return workspace, user, workspace_member_role(connection, workspace_id, user["id"])
 
 
 def _protect_owner(connection: sqlite3.Connection, workspace_id: str, user: dict, current_role: str) -> None:

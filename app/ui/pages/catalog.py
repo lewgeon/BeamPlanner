@@ -8,7 +8,7 @@ from datetime import date, datetime, timedelta
 from typing import Any, Mapping, Sequence
 
 from ..components import button, csrf_field, empty_state, form, hidden_fields, page_head, table, td
-from ..format import MISSING, esc, fmt_num, fmt_text, fmt_utc, label_of, parse_iso_utc
+from ..format import MISSING, esc, fmt_num, fmt_text, fmt_utc, label_of, parse_iso_utc, target_label
 from ..nav import page_url
 
 _TRACKS = {
@@ -126,9 +126,8 @@ def _proposal_rows(items: Sequence[Mapping[str, Any]], names: Mapping[str, str],
     for item in items:
         target_id = item.get("target_id") or ""
         href = page_url(params["workspace"], "proposal", proposal=item.get("id"), **return_query)
-        name = names.get(target_id) or target_id or MISSING
-        target = (f'<td class="cat-target"><a href="{href}">{esc(name)}</a>'
-                  f'<small>{fmt_text(target_id)}</small></td>')
+        name = target_label(names.get(target_id), target_id)
+        target = f'<td class="cat-target"><a href="{href}">{esc(name)}</a></td>'
         feasibility = label_of(ctx.get("labels"), "feasibility", item.get("feasibility_status"))
         if params["track"] == "utility":
             comparison = td(fmt_num(item.get("g_nats"), 4), numeric=True) + td(fmt_num(item.get("u_value"), 4), numeric=True)
@@ -146,7 +145,7 @@ def _window_rows(items: Sequence[Mapping[str, Any]]) -> str:
     rows = []
     for item in items:
         rows.append(
-            '<tr>' + td(item.get("target_name") or item.get("target_id"))
+            '<tr>' + td(target_label(item.get("target_name"), item.get("target_id")))
             + f'<td>{_window_label(item)}</td>'
             + td(fmt_num(item.get("min_range_au"), 4), numeric=True)
             + td(fmt_num(item.get("max_elevation_deg"), 1), numeric=True)
@@ -191,15 +190,20 @@ def _results(ctx: Mapping[str, Any], proposals: list, windows: list, params: dic
     names = {item.get("target_id"): item.get("target_name") for item in windows}
     q = params["q"]
     month = params["month"]
-    filtered = [p for p in proposals if _matches(p, month, q, names)]
+    tracks: dict[str, list] = {key: [] for key in _TRACKS}
+    filtered_count = 0
+    for item in proposals:
+        if _matches(item, month, q, names):
+            filtered_count += 1
+            if item.get("ranking_mode") in tracks:
+                tracks[item["ranking_mode"]].append(item)
     filtered_windows = [w for w in windows if _matches(w, month, q, names)]
-    tracks = {key: [p for p in filtered if p.get("ranking_mode") == key] for key in _TRACKS}
-    requested = ctx.get("track")
+    requested = params["track"]
     track = requested if requested in _TRACKS else next((k for k, v in tracks.items() if v), "utility")
     viewing_windows = params["view"] == "windows"
     params = {**params, "track": track}
     tabs = []
-    for key, label, count in (("proposals", "候选方案", len(filtered)),
+    for key, label, count in (("proposals", "候选方案", filtered_count),
                               ("windows", "机会窗口", len(filtered_windows))):
         current = ' aria-current="true"' if key == params["view"] else ""
         tabs.append(f'<a data-focus-key="view-{key}" href="{_catalog_link(params, view=key)}#catalog-results"{current}>'
@@ -252,11 +256,11 @@ def _results(ctx: Mapping[str, Any], proposals: list, windows: list, params: dic
     )
 
 
-def _records(ctx: Mapping[str, Any], current: Mapping[str, Any]) -> str:
+def _records(ctx: Mapping[str, Any], current: Mapping[str, Any], workspace: str) -> str:
     coverage = current.get("coverage") or {}
     rows = []
     for catalog in ctx.get("catalogs") or []:
-        href = page_url((ctx.get("workspace") or {}).get("id"), "catalog", catalog=catalog.get("id"))
+        href = page_url(workspace, "catalog", catalog=catalog.get("id"))
         active = ' aria-current="true"' if catalog.get("id") == current.get("id") else ""
         stamp = _time(catalog.get("generated_at"))
         rows.append('<tr>' + f'<td><a href="{href}"{active}>{esc(catalog.get("id"))}</a></td>'
@@ -265,14 +269,15 @@ def _records(ctx: Mapping[str, Any], current: Mapping[str, Any]) -> str:
                     + td(catalog.get("opportunity_count"), numeric=True) + '</tr>')
     versions = table((("版本", "left"), ("生成时间（UTC）", "left"), ("目标", "right"), ("窗口", "right")),
                      "".join(rows), empty_title="暂无目录版本")
-    diff = ctx.get("catalog_diff") or {}
-    change = ("首个目录版本" if not ctx.get("previous_catalog") else
-              f'与父版本 {esc(ctx["previous_catalog"].get("id"))} 比较，'
-              f'新增 {len(diff.get("added") or [])}，移除 {len(diff.get("removed") or [])}，'
-              f'已变化 {len(diff.get("changed") or [])} 个窗口。')
+    parent_id = current.get("parent_id")
+    change = "首个目录版本"
+    if parent_id is not None:
+        counts = coverage["diff_counts"]
+        change = (f'与父版本 {esc(parent_id)} 比较，新增 {counts["added"]}，'
+                  f'移除 {counts["removed"]}，已变化 {counts["changed"]} 个窗口。')
     failures = coverage.get("failures") or []
-    fail_rows = "".join('<tr>' + td(f.get("target_id")) + td(f.get("reason")) + '</tr>' for f in failures)
-    fail_table = table((("目标编号", "left"), ("原因", "left")), fail_rows, empty_title="没有粗筛失败记录")
+    fail_rows = "".join('<tr>' + td(target_label(f.get("target_name"), f.get("target_id"))) + td(f.get("reason")) + '</tr>' for f in failures)
+    fail_table = table((("目标名称", "left"), ("原因", "left")), fail_rows, empty_title="没有粗筛失败记录")
     return (
         '<div class="cat-records"><details id="catalog-versions"><summary>目录版本'
         f'<span>{fmt_text(current.get("id"))}</span></summary><p>{change}</p>{versions}</details>'
@@ -288,9 +293,9 @@ def _records(ctx: Mapping[str, Any], current: Mapping[str, Any]) -> str:
     )
 
 
-def _filter_params(ctx: Mapping[str, Any], months: Sequence[date]) -> dict[str, Any]:
+def _filter_params(ctx: Mapping[str, Any], months: Sequence[date], workspace: str) -> dict[str, Any]:
     month = ctx.get("month")
-    return {"workspace": (ctx.get("workspace") or {}).get("id", ""), "catalog": ctx["catalog"]["id"], "track": ctx.get("track") or "",
+    return {"workspace": workspace, "catalog": ctx["catalog"]["id"], "track": ctx.get("track") or "",
             "month": month if month in {m.strftime("%Y-%m") for m in months} else "",
             "view": "windows" if ctx.get("view") == "windows" else "proposals", "q": str(ctx.get("q") or "").strip()}
 
@@ -299,12 +304,13 @@ def render_results(ctx: Mapping[str, Any]) -> str:
     """Render only the mutable region of a versioned catalogue."""
     catalog = ctx["catalog"]
     months = _months(_calendar_span(catalog.get("coverage") or {}))
-    return _results(ctx, ctx.get("proposals") or [], catalog.get("opportunities") or [], _filter_params(ctx, months))
+    params = _filter_params(ctx, months, ctx["workspace"]["id"])
+    return _results(ctx, ctx.get("proposals") or [], catalog.get("opportunities") or [], params)
 
 
 def render(ctx: Mapping[str, Any]) -> str:
     catalog = ctx.get("catalog") or {}
-    workspace = (ctx.get("workspace") or {}).get("id")
+    workspace = ctx["workspace"]["id"]
     profile = ctx.get("profile") or {}
     identity = profile.get("identity") or {}
     generate = form("/actions/survey", csrf_field(ctx.get("csrf") or "") + hidden_fields({"workspace": workspace})
@@ -331,6 +337,6 @@ def render(ctx: Mapping[str, Any]) -> str:
     proposals = list(ctx.get("proposals") or [])
     span = _calendar_span(catalog.get("coverage") or {})
     months = _months(span)
-    params = _filter_params(ctx, months)
+    params = _filter_params(ctx, months, workspace)
     return (head + snapshot_note + _year_panel(catalog, span, months, windows, proposals, params)
-            + _results(ctx, proposals, windows, params) + _records(ctx, catalog))
+            + _results(ctx, proposals, windows, params) + _records(ctx, catalog, workspace))

@@ -7,6 +7,7 @@ import unittest
 from dataclasses import replace
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 import tests.support  # noqa: F401
 
@@ -81,6 +82,16 @@ class AdminHTTPTests(FormClient, unittest.TestCase):
         self.assertNotIn("用户 observer 已创建。", self.request(location)[2])
         self.assertNotIn("untrusted-notice", self.request("/admin?msg=untrusted-notice")[2])
 
+        workspace_form = {"csrf": self.csrf_at("/admin"), "owner": "member"}
+        with patch("app.admin.add_workspace_member", side_effect=ValueError("成员写入失败")):
+            status, _, body = self.request("/actions/admin_create_workspace", {
+                **workspace_form, "name": "失败时回滚的观测站",
+            })
+        self.assertEqual(status, 422)
+        self.assertIn("成员写入失败", body)
+        with session(self.db_path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM workspaces").fetchone()[0], 0)
+
         status, location, _ = self.request(
             "/actions/admin_create_workspace",
             {"csrf": self.csrf_at("/admin"), "name": "测试观测站", "owner": "member"},
@@ -114,8 +125,9 @@ class AdminHTTPTests(FormClient, unittest.TestCase):
         station = "联合观测站"
         with session(self.db_path) as db:
             co_owner = create_user(db, "standby", "member123")
-            create_workspace(db, "station", station, simulation=True, user_id=self.member["id"], role="owner")
-            add_workspace_member(db, "station", co_owner["id"], "owner")
+            create_workspace(db, "station", station, simulation=True)
+            add_workspace_member(db, "station", self.member["id"], role="owner")
+            add_workspace_member(db, "station", co_owner["id"], role="owner")
         self.login("member", "member123")
         member_cookie, self.cookie = self.cookie, ""
         self.login("admin", "admin123")
@@ -146,7 +158,8 @@ class AdminHTTPTests(FormClient, unittest.TestCase):
     def test_admin_and_business_boundaries_with_legacy_membership(self) -> None:
         with session(self.db_path) as db:
             peer = create_user(db, "peer", "secret123", role="admin")
-            create_workspace(db, "legacy", "科研站", simulation=True, user_id=self.admin["id"], role="owner")
+            create_workspace(db, "legacy", "科研站", simulation=True)
+            add_workspace_member(db, "legacy", self.admin["id"], role="owner")
         self.login("admin", "admin123")
         csrf = self.csrf_at("/admin")
         for path in ("/", "/login", "/onboarding", "/?workspace=legacy&tab=equipment"):
@@ -203,13 +216,16 @@ class AdminHTTPTests(FormClient, unittest.TestCase):
         self.assertEqual(saved[:2], (303, "/"))
         self.assertNotEqual(restricted_cookie, self.cookie)
         self.assertEqual(self.request("/api/notifications?workspace=" + workspace)[0], 200)
+        for path in ("/api/notifications", "/api/notifications?workspace=%20"):
+            self.assertEqual(self.request(path)[0], 400)
         self.cookie = restricted_cookie
         self.assertEqual(self.request("/account")[:2], (303, "/login"))
 
     def test_membership_handoff_removal_and_reassignment(self) -> None:
         with session(self.db_path) as db:
             create_user(db, "next", "secret123")
-            create_workspace(db, "ws1", "一号站", simulation=True, user_id=self.member["id"], role="owner")
+            create_workspace(db, "ws1", "一号站", simulation=True)
+            add_workspace_member(db, "ws1", self.member["id"], role="owner")
         self.login("admin", "admin123")
         admin_cookie = self.cookie
         csrf = self.csrf_at("/admin")

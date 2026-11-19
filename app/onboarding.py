@@ -11,6 +11,7 @@ from beamplanner.auth import get_user
 from beamplanner.config import EQUIPMENT_SCHEMA_VERSION
 from beamplanner.storage import (
     audit,
+    add_workspace_member,
     create_workspace,
     get_workspace,
     is_member,
@@ -105,9 +106,8 @@ def create_station(
             workspace_id,
             name,
             simulation=True,
-            user_id=user_id,
-            role="owner",
         )
+        add_workspace_member(connection, workspace_id, user_id, role="owner")
         save_profile(connection, workspace_id, profile)
         audit(connection, workspace_id, "workspace", workspace_id, "workspace_created", user_id, f"首次引导创建观测站：{name}")
         audit(connection, workspace_id, "equipment", profile["identity"]["id"], "equipment_created", user_id, "版本 1")

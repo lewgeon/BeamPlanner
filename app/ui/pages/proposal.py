@@ -5,12 +5,11 @@ from __future__ import annotations
 from typing import Any, Mapping
 
 from ..components import button, csrf_field, empty_state, field_list, form, hidden_fields, page_head, rules, status_badge, table
-from ..format import esc, fmt_num, fmt_text, fmt_utc, label_of, mapping_value, record_list, sequence_value
+from ..format import esc, fmt_num, fmt_text, fmt_utc, label_of, mapping_value, record_list, sequence_value, target_label
 from ..nav import page_url
 
 
-def _origin(ctx: Mapping[str, Any], proposal: Mapping[str, Any]) -> str:
-    workspace = (ctx.get("workspace") or {}).get("id") or ""
+def _origin(ctx: Mapping[str, Any], proposal: Mapping[str, Any], workspace: str) -> str:
     if proposal.get("event_id"):
         text, href = "返回巡天事件", page_url(workspace, "events", event=proposal["event_id"])
     else:
@@ -39,6 +38,9 @@ def _setup_label(proposal: Mapping[str, Any]) -> str:
 
 
 def _window(proposal: Mapping[str, Any], target: Mapping[str, Any], method: str) -> str:
+    canonical_id = target.get("canonical_id")
+    if canonical_id == proposal.get("target_id"):
+        canonical_id = None
     return (
         '<section class="op-window"><div class="op-section-head"><h2>观测时段</h2><small>UTC</small></div>'
         '<div class="op-clocks">'
@@ -52,8 +54,7 @@ def _window(proposal: Mapping[str, Any], target: Mapping[str, Any], method: str)
         + field_list((
             ("方案标识", fmt_text(proposal.get("id"))),
             ("方案版本", fmt_text(proposal.get("version"))),
-            ("目标标识", fmt_text(proposal.get("target_id"))),
-            ("规范标识", fmt_text(target.get("canonical_id"))),
+            ("天体编号", fmt_text(canonical_id)),
             ("档案轨道版本", fmt_text(target.get("orbit_version"))),
             ("截止时间（UTC）", fmt_utc(proposal.get("expires_at"))),
         ))
@@ -108,8 +109,7 @@ def _quality(proposal: Mapping[str, Any], labels: Any) -> str:
     )
 
 
-def _decision(ctx: Mapping[str, Any], proposal: Mapping[str, Any]) -> str:
-    workspace = str((ctx.get("workspace") or {}).get("id") or "")
+def _decision(ctx: Mapping[str, Any], proposal: Mapping[str, Any], workspace: str) -> str:
     history = record_list(ctx.get("schedules"))
     schedule = next((item for item in history if item.get("status") == "published"), None)
     status = proposal.get("status")
@@ -140,7 +140,7 @@ def _decision(ctx: Mapping[str, Any], proposal: Mapping[str, Any]) -> str:
 
 
 def render(ctx: Mapping[str, Any]) -> str:
-    workspace = str((ctx.get("workspace") or {}).get("id") or "")
+    workspace = ctx["workspace"]["id"]
     proposal = mapping_value(ctx.get("proposal"))
     if not proposal:
         action = (
@@ -153,16 +153,16 @@ def render(ctx: Mapping[str, Any]) -> str:
     target = mapping_value(ctx.get("proposal_target"))
     labels = ctx.get("labels")
     method = label_of(labels, "mode", proposal.get("method")) or "观测方式未知"
-    name = str(target.get("name") or proposal.get("target_id") or "观测方案")
+    name = target_label(target.get("name"), proposal.get("target_id"))
     title = page_head(kicker="", title=name, lede=f"{method} · 观测方案")
     tags = (
         status_badge(proposal.get("ranking_mode") or "", kind="ranking", labels=labels)
         + status_badge(proposal.get("feasibility_status") or "", labels=labels)
     )
     return (
-        '<div class="ops op-proposal">' + _origin(ctx, proposal)
+        '<div class="ops op-proposal">' + _origin(ctx, proposal, workspace)
         + f'<div class="op-decision-head">{title}<div class="op-tags">{tags}</div></div>'
         + '<div class="op-decision-grid"><div class="op-analysis">'
         + _window(proposal, target, method) + _gain(proposal) + _quality(proposal, labels)
-        + '</div>' + _decision(ctx, proposal) + '</div></div>'
+        + '</div>' + _decision(ctx, proposal, workspace) + '</div></div>'
     )

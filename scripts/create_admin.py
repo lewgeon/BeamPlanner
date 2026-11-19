@@ -10,13 +10,8 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "src"))
 
 from beamplanner.auth import create_user, get_user_by_username, set_user_status  # noqa: E402
-from beamplanner.config import load_settings  # noqa: E402
+from beamplanner.config import load_settings, project_path  # noqa: E402
 from beamplanner.storage import audit, init_db, session  # noqa: E402
-
-
-def _path(value: str) -> Path:
-    path = Path(value)
-    return path if path.is_absolute() else ROOT / path
 
 
 def main() -> int:
@@ -29,9 +24,11 @@ def main() -> int:
     args = parser.parse_args()
     if args.set_status and (args.password is not None or args.display_name is not None):
         parser.error("--set-status 仅更新状态，不能同时指定密码或显示名")
+    if args.db is not None and not args.db.strip():
+        parser.error("--db 需要数据库路径")
 
     settings = load_settings()
-    db_path = _path(args.db) if args.db else settings.db_path
+    db_path = settings.db_path if args.db is None else project_path(args.db)
     init_db(db_path)
     try:
         with session(db_path) as connection:

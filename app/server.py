@@ -19,13 +19,17 @@ from beamplanner.auth import (
     revoke_session,
     validate_login_username,
 )
-from beamplanner.catalog import build_catalog, diff_catalogs
-from beamplanner.config import Settings
+from beamplanner.catalog import build_catalog
+from beamplanner.config import EquipmentProfileError, Settings
 from beamplanner.events import ingest_fixture_events
 from beamplanner.models import FEASIBILITY_LABELS, MODE_LABELS, RANKING_LABELS
 from beamplanner.proposals import rank_proposals
 from beamplanner.schedule import confirm_preview, preview_proposal, reject_proposal
 from beamplanner.storage import (
+    CatalogSummaryError,
+    EquipmentProfileReadError,
+    StoredRecordError,
+    catalog_refresh_parent,
     get_catalog,
     get_event,
     get_preview,
@@ -35,21 +39,19 @@ from beamplanner.storage import (
     insert_catalog,
     insert_proposals,
     is_member,
-    latest_catalog,
     latest_profile,
+    latest_profile_for_edit,
     latest_schedule,
-    list_audit,
     list_catalogs,
     list_events,
     list_notifications,
     list_proposals,
-    list_schedules,
+    list_schedule_history,
     list_targets,
     list_workspaces,
     mark_notifications_read,
-    previous_catalog,
+    notification_cursor,
     session,
-    stats,
     unread_notifications,
 )
 from beamplanner.utils import parse_iso
@@ -67,10 +69,13 @@ from .accounts import LoginThrottled, check_login, login_source, update_own_acco
 from .feedback import remember_feedback, take_feedback
 from .onboarding import WorkspaceAlreadyAssigned, create_profile, create_station
 from .render import render_page
+from .ui.format import esc
+from .ui.components import button, csrf_field, form, hidden_fields
+from .ui.nav import DEFAULT_TAB
 from .equipment_edit import save_equipment_edit
 from .equipment_fields import EquipmentFormError
 from .ui.pages.catalog import render_results
-from .ui.tokens import DEFAULT_THEME, resolve_theme
+from .ui.tokens import resolve_theme
 from .ui.pages.events import render_inbox, render_inspector
 from .ui.pages.admin import render_admin_page
 from .ui.pages.account import render_account
@@ -112,14 +117,20 @@ def _can_open_workspace(connection: Any, user: dict[str, Any], workspace_id: str
             and is_member(connection, workspace_id, user["id"]))
 
 
-def _landing(connection: Any, user: dict[str, Any] | None) -> str:
+def _workspaces_for(connection: Any, user: dict[str, Any] | None) -> list[dict[str, Any]]:
+    if user is None or user["role"] != "member" or user["must_change_password"]:
+        return []
+    return list_workspaces(connection, user["id"])
+
+
+def _landing(user: dict[str, Any] | None, workspaces: list[dict[str, Any]]) -> str:
     if not user:
         return "/login"
     if user.get("must_change_password"):
         return "/account"
     if user["role"] == "admin":
         return "/admin"
-    return "/" if list_workspaces(connection, user["id"]) else "/onboarding"
+    return "/" if workspaces else "/onboarding"
 
 
 def _workbench_location(workspace: str, tab: str, fields: dict[str, list[str]]) -> str:
@@ -132,7 +143,7 @@ def _workbench_location(workspace: str, tab: str, fields: dict[str, list[str]]) 
 
 def _account_back(connection: Any, user: dict[str, Any], origin: str) -> str:
     """Rebuild a return link from the user's current access and known navigation fields."""
-    landing = _landing(connection, user)
+    landing = _landing(user, _workspaces_for(connection, user))
     path, _, search = origin.partition("?")
     if path != landing:
         return landing
@@ -155,6 +166,14 @@ def _account_back(connection: Any, user: dict[str, Any], origin: str) -> str:
 def _catalog_proposals(connection: Any, workspace_id: str, catalog_id: str) -> list[dict[str, Any]]:
     proposals = list_proposals(connection, workspace_id, catalog_id)
     return [item for group in rank_proposals(proposals).values() for item in group]
+
+
+def _event_proposals_context(connection: Any, workspace_id: str, event: dict[str, Any] | None) -> dict[str, list]:
+    if event is None:
+        return {}
+    event_id = event["id"]
+    proposals = list_proposals(connection, workspace_id, event_id=event_id)
+    return {event_id: [item for group in rank_proposals(proposals).values() for item in group]}
 
 
 class BeamHandler(BaseHTTPRequestHandler):
@@ -255,7 +274,7 @@ class BeamHandler(BaseHTTPRequestHandler):
             if user:
                 revoke_session(connection, self._session_token())
                 token, _ = create_session(connection, user["id"])
-                location = _landing(connection, user)
+                location = _landing(user, _workspaces_for(connection, user))
         if not user:
             self._redirect_login_error(username, 422, password_error="用户名或密码不正确。")
             return
@@ -399,6 +418,8 @@ class BeamHandler(BaseHTTPRequestHandler):
         self._redirect("/admin?" + urllib.parse.urlencode(target))
 
     def _admin_page(self, user: dict[str, Any], view: str, *, status: int = 200, **feedback: Any) -> None:
+        if view not in {"users", "workspaces", "audit"}:
+            view = "users"
         with session(self.settings.db_path, read_snapshot=True) as connection:
             current = self._current_user(connection)
             if current is None or current["id"] != user["id"]:
@@ -406,7 +427,7 @@ class BeamHandler(BaseHTTPRequestHandler):
                 return
             user = current
             try:
-                data = overview(connection, user["id"])
+                data = overview(connection, user["id"], view=view)
             except PermissionError:
                 self._send_html("<h1>需要平台管理员权限</h1>", status=403)
                 return
@@ -421,7 +442,8 @@ class BeamHandler(BaseHTTPRequestHandler):
             with session(self.settings.db_path) as db:
                 previous, rotated = update_own_account(db, cookie, action, form)
                 if previous["must_change_password"]:
-                    location = _landing(db, {**previous, "must_change_password": False})
+                    user = {**previous, "must_change_password": False}
+                    location = _landing(user, _workspaces_for(db, user))
                 else:
                     message = "密码已更新，其他会话已退出。" if rotated else "显示名已保存。"
                     ticket = remember_feedback(_form_token(rotated or cookie), "/account", message=message)
@@ -460,25 +482,40 @@ class BeamHandler(BaseHTTPRequestHandler):
             )
             return
         if parsed.path in {"/login", "/onboarding", "/", "/index.html"}:
-            with session(self.settings.db_path) as connection:
-                user = self._current_user(connection)
-                landing = _landing(connection, user)
             current = "/" if parsed.path == "/index.html" else parsed.path
-            if current != landing:
-                self._redirect(landing)
-                return
-            if landing == "/login":
-                self._show_login(query.get("attempt", [""])[0])
-                return
-            if landing == "/onboarding":
-                self._send_html(render_onboarding(_form_token(self._session_token()), username=user["username"],
-                                                  display_name=user["display_name"],
-                                                  awaiting_assignment=bool(user["awaiting_assignment"])))
-                return
             try:
-                self._send_html(render_page(self._context(query)))
+                with session(self.settings.db_path, read_snapshot=True) as connection:
+                    user = self._current_user(connection)
+                    workspaces = _workspaces_for(connection, user)
+                    landing = _landing(user, workspaces)
+                    if current == landing == "/":
+                        context = self._workbench_context(connection, user, workspaces, query)
+                if current != landing:
+                    self._redirect(landing)
+                elif landing == "/login":
+                    self._show_login(query.get("attempt", [""])[0])
+                elif landing == "/onboarding":
+                    self._send_html(render_onboarding(_form_token(self._session_token()), username=user["username"],
+                                                      display_name=user["display_name"],
+                                                      awaiting_assignment=bool(user["awaiting_assignment"])))
+                else:
+                    self._send_html(render_page(context))
             except PermissionError as exc:
                 self._send_html(f"<h1>403</h1><p>{exc}</p>", status=403)
+            except EquipmentProfileReadError as exc:
+                self._send_html(f"<h1>设备配置无法读取</h1><p>{esc(str(exc))}</p>", status=422)
+            except EquipmentProfileError as exc:
+                repair_url = "/?" + urllib.parse.urlencode({
+                    "workspace": query.get("workspace", [""])[0], "tab": "equipment", "edit": "1",
+                })
+                self._send_html(f'<h1>设备配置需要补全</h1><p>{esc(str(exc))}</p>'
+                                f'<a href="{esc(repair_url)}">打开设备配置</a>', status=422)
+            except CatalogSummaryError as exc:
+                repair = form("/actions/survey", csrf_field(_form_token(self._session_token()))
+                              + hidden_fields({"workspace": exc.workspace_id}) + button("重新生成目录"))
+                self._send_html(f"<h1>{esc(str(exc))}</h1>{repair}", status=422)
+            except StoredRecordError as exc:
+                self._send_html(f"<h1>{esc(str(exc))}</h1>", status=422)
             except Exception:
                 traceback.print_exc()
                 self._send_html("<h1>页面渲染失败</h1><p>请查看服务端日志。</p>", status=500)
@@ -513,6 +550,8 @@ class BeamHandler(BaseHTTPRequestHandler):
         if parsed.path in {"/api/operations/events", "/api/operations/schedule"}:
             try:
                 self._api_operations(parsed.path.rsplit("/", 1)[-1], query)
+            except StoredRecordError as exc:
+                self._send_json({"error": str(exc)}, status=422)
             except Exception:
                 traceback.print_exc()
                 self._send_json({"error": "视图读取失败"}, status=500)
@@ -520,6 +559,8 @@ class BeamHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/catalog/results":
             try:
                 self._api_catalog_results(query)
+            except StoredRecordError as exc:
+                self._send_json({"error": str(exc)}, status=422)
             except Exception:
                 traceback.print_exc()
                 self._send_json({"error": "目录读取失败"}, status=500)
@@ -568,7 +609,7 @@ class BeamHandler(BaseHTTPRequestHandler):
         if action == "onboarding":
             self._handle_onboarding(user, form)
             return
-        if action == "equipment_create" or parsed.path == "/actions/equipment/create":
+        if parsed.path == "/actions/equipment_create":
             self._handle_equipment_create(user, form)
             return
         workspace_id = (form.get("workspace") or "").strip()
@@ -592,6 +633,9 @@ class BeamHandler(BaseHTTPRequestHandler):
                     ctx = self._context({"workspace": [workspace_id], "tab": ["equipment"], "edit": ["1"]})
                 except PermissionError:
                     self._send_html("<h1>此工作区的访问权限已变更</h1>", status=403)
+                    return
+                except EquipmentProfileError as read_error:
+                    self._send_html(f"<h1>设备配置无法读取</h1><p>{esc(str(read_error))}</p>", status=422)
                     return
                 ctx.update(equipment_draft=form, equipment_error=str(exc),
                            equipment_field_errors=exc.fields if isinstance(exc, EquipmentFormError) else {})
@@ -630,18 +674,16 @@ class BeamHandler(BaseHTTPRequestHandler):
             profile = latest_profile(connection, workspace_id)
             if not profile:
                 raise ValueError("设备配置不存在")
-            catalog = latest_catalog(connection, workspace_id)
+            catalog = catalog_refresh_parent(connection, workspace_id)
             survey = profile["survey"]
-            built, proposals, diff = build_catalog(
+            built, proposals = build_catalog(
                 workspace_id=workspace_id,
                 profile=profile,
                 targets=list_targets(connection, int(survey["max_targets"])),
                 start=parse_iso(survey["annual_start"]),
                 end=parse_iso(survey["annual_end"]),
                 parent=catalog,
-                policy_version=profile["policy"]["version"],
                 change_reason="用户手动刷新年度目录",
-                max_targets=int(survey["max_targets"]),
                 coarse_step_s=int(survey["coarse_step_s"]),
                 refine_step_s=int(survey["refine_step_s"]),
                 max_proposals=int(survey["max_proposals"]),
@@ -651,12 +693,13 @@ class BeamHandler(BaseHTTPRequestHandler):
                 raise ValueError("计算期间设备参数已更新，请重新生成目录")
             insert_catalog(connection, built)
             insert_proposals(connection, proposals)
+            counts = built["coverage"]["diff_counts"]
             return (
                 "catalog",
                 f"目录 {built['id']} 已生成：{built['n_visible']}/{built['target_count']} 个目标可见，"
                 f"{built['opportunity_count']} 个粗筛窗口，{len(proposals)} 个方案，"
                 f"耗时 {built['coverage']['elapsed_ms']} ms；新增/移除/变化 "
-                f"{len(diff['added'])}/{len(diff['removed'])}/{len(diff['changed'])}。",
+                f"{counts['added']}/{counts['removed']}/{counts['changed']}。",
                 "info",
             )
 
@@ -745,68 +788,26 @@ class BeamHandler(BaseHTTPRequestHandler):
         return "schedule"
 
     def _context(self, query: dict[str, list[str]]) -> dict[str, Any]:
-        requested_workspace = (query.get("workspace", [""])[0] or "").strip()
         with session(self.settings.db_path, read_snapshot=True) as connection:
             user = self._current_user(connection)
-            if user is None or user["role"] != "member" or user.get("must_change_password"):
+            if user is None or user["role"] != "member" or user["must_change_password"]:
                 raise PermissionError("需要业务账号")
-            workspaces = list_workspaces(connection, user["id"])
-            workspace_id = requested_workspace or (workspaces[0]["id"] if workspaces else "")
-            if not any(item["id"] == workspace_id for item in workspaces):
-                raise PermissionError("当前用户不属于该工作区")
-            workspace = next(item for item in workspaces if item["id"] == workspace_id)
-            profile = latest_profile(connection, workspace_id)
-            catalogs = list_catalogs(connection, workspace_id)
-            requested_catalog = query.get("catalog", [""])[0]
-            catalog = get_catalog(connection, workspace_id, requested_catalog) if requested_catalog else None
-            if catalog is None:
-                catalog = catalogs[0] if catalogs else None
-            previous = previous_catalog(connection, workspace_id, catalog) if catalog else None
-            proposals = _catalog_proposals(connection, workspace_id, catalog["id"]) if catalog else []
-            events = list_events(connection, workspace_id)
-            notifications = list_notifications(connection, workspace_id, limit=50, latest=True)
-            schedules = list_schedules(connection, workspace_id)
-            requested_version = query.get("version", [""])[0]
-            schedule = get_schedule(connection, workspace_id, requested_version) if requested_version else None
-            if schedule is None:
-                schedule = latest_schedule(connection, workspace_id)
-            preview_id = query.get("preview", [""])[0]
-            preview = get_preview(connection, workspace_id, preview_id) if preview_id else None
-            preview_proposal_record = get_proposal(connection, workspace_id, preview["proposal_id"]) if preview else None
-            selected_event_id = query.get("event", [""])[0]
-            selected_event = (
-                get_event(connection, workspace_id, selected_event_id)
-                if selected_event_id else next(iter(events), None)
-            )
-            proposal_id = query.get("proposal", [""])[0]
-            proposal = get_proposal(connection, workspace_id, proposal_id) if proposal_id else None
-            target = get_target(connection, proposal["target_id"]) if proposal else None
-            event_proposals: dict[str, list[dict[str, Any]]] = {}
-            for item in list_proposals(connection, workspace_id):
-                if item.get("event_id"):
-                    event_proposals.setdefault(item["event_id"], []).append(item)
-            for key, values in event_proposals.items():
-                event_proposals[key] = [item for group in rank_proposals(values).values() for item in group]
-            catalog_diff = diff_catalogs(previous, catalog) if catalog else {"added": [], "removed": [], "changed": []}
-            current_stats = stats(connection, workspace_id)
-            audit = list_audit(connection, workspace_id, 20)
-            unread = unread_notifications(connection, workspace_id)
-            cursor = max((item["id"] for item in notifications), default=0)
-        tab = (query.get("tab", ["catalog"])[0] or "catalog").strip()
+            return self._workbench_context(connection, user, list_workspaces(connection, user["id"]), query)
+
+    def _workbench_context(self, connection: Any, user: dict[str, Any], workspaces: list[dict[str, Any]],
+                           query: dict[str, list[str]]) -> dict[str, Any]:
+        tab = query.get("tab", [DEFAULT_TAB])[0].strip()
         if tab not in WORKBENCH_VIEW_FIELDS:
-            tab = "catalog"
-        if tab == "catalog" and requested_catalog and (catalog or {}).get("id") != requested_catalog:
-            message, level = "指定的目录版本不可用。此页显示当前工作区的最新目录。", "warn"
-        elif tab == "schedule" and requested_version and (schedule or {}).get("id") != requested_version:
-            message, level = "指定的日程版本不可用。此页显示当前工作区的最新日程。", "warn"
-        elif query.get("msg"):
-            message = query["msg"][0]
-            level = query.get("msg_level", ["info"])[0]
-        else:
-            message = ""
-            level = "info"
-        theme = resolve_theme((query.get("theme") or [""])[0])
-        return {
+            tab = DEFAULT_TAB
+        requested_workspace = query.get("workspace", [""])[0].strip()
+        workspace = next((item for item in workspaces if item["id"] == requested_workspace), None)
+        if not requested_workspace and workspaces:
+            workspace = workspaces[0]
+        if workspace is None:
+            raise PermissionError("当前用户不属于该工作区")
+        workspace_id = workspace["id"]
+
+        ctx = {
             "settings": self.settings,
             "user": user,
             "csrf": _form_token(self._session_token()),
@@ -815,39 +816,60 @@ class BeamHandler(BaseHTTPRequestHandler):
             "account_origin": _workbench_location(workspace_id, tab, query),
             "account_view_fields": (*WORKBENCH_VIEW_FIELDS[tab], "theme"),
             "tab": tab,
-            "edit_equipment": query.get("edit", [""])[0] == "1",
-            **{key: query.get(key, [""])[0] for key in (*CATALOG_FILTERS, "agenda_month")},
-            "msg": message,
-            "msg_level": level,
-            "profile": profile,
-            "catalogs": catalogs,
-            "catalog": catalog,
-            "previous_catalog": previous,
-            "catalog_diff": catalog_diff,
-            "proposals": proposals,
-            "events": events,
-            "notifications": notifications,
-            "notification_cursor": cursor,
-            "unread": unread,
-            "schedules": schedules,
-            "schedule": schedule,
-            "preview": preview,
-            "preview_proposal_status": (preview_proposal_record or {}).get("status"),
-            "selected_event": selected_event,
-            "event_proposals": event_proposals,
-            "proposal": proposal,
-            "proposal_target": target,
-            "stats": current_stats,
-            "audit": audit,
-            "llm_enabled": self.settings.llm_enabled,
-            "cloud_configured": self.settings.cloud_configured,
-            "theme": theme or DEFAULT_THEME,
-            "labels": {
-                "ranking": RANKING_LABELS,
-                "feasibility": FEASIBILITY_LABELS,
-                "mode": MODE_LABELS,
-            },
+            "msg": query.get("msg", [""])[0],
+            "msg_level": query.get("msg_level", ["info"])[0],
+            "unread": unread_notifications(connection, workspace_id),
+            "theme": resolve_theme(query.get("theme", [""])[0]),
+            "labels": {"ranking": RANKING_LABELS, "feasibility": FEASIBILITY_LABELS, "mode": MODE_LABELS},
         }
+        if tab == "events":
+            notifications = list_notifications(connection, workspace_id, limit=50, latest=True)
+            events = list_events(connection, workspace_id)
+            requested = query.get("event", [""])[0]
+            selected = get_event(connection, workspace_id, requested) if requested else next(iter(events), None)
+            ctx.update(events=events, selected_event=selected,
+                       event_proposals=_event_proposals_context(connection, workspace_id, selected),
+                       notifications=notifications, notification_cursor=notifications[-1]["id"] if notifications else 0)
+        else:
+            ctx["notification_cursor"] = notification_cursor(connection, workspace_id)
+
+        if tab == "catalog":
+            catalogs = list_catalogs(connection, workspace_id)
+            requested = query.get("catalog", [""])[0]
+            catalog = get_catalog(connection, workspace_id, requested) if requested else None
+            if catalog is None and catalogs:
+                catalog = get_catalog(connection, workspace_id, catalogs[0]["id"])
+            proposals = []
+            if catalog is not None:
+                proposals = _catalog_proposals(connection, workspace_id, catalog["id"])
+            ctx.update(profile=latest_profile(connection, workspace_id), catalogs=catalogs, catalog=catalog,
+                       proposals=proposals, **{key: query.get(key, [""])[0] for key in CATALOG_FILTERS})
+            if requested and (catalog is None or catalog["id"] != requested):
+                ctx.update(msg="指定的目录版本不可用。此页显示当前工作区的最新目录。", msg_level="warn")
+        elif tab == "equipment":
+            ctx.update(profile=latest_profile_for_edit(connection, workspace_id),
+                       edit_equipment=query.get("edit", [""])[0] == "1")
+        elif tab == "proposal":
+            proposal_id = query.get("proposal", [""])[0]
+            proposal = get_proposal(connection, workspace_id, proposal_id) if proposal_id else None
+            target = get_target(connection, proposal["target_id"]) if proposal is not None else None
+            ctx.update(proposal=proposal, proposal_target=target, schedules=list_schedule_history(connection, workspace_id),
+                       **{key: query.get(key, [""])[0] for key in CATALOG_FILTERS})
+        elif tab == "schedule":
+            requested = query.get("version", [""])[0]
+            schedule = get_schedule(connection, workspace_id, requested) if requested else None
+            if schedule is None:
+                schedule = latest_schedule(connection, workspace_id)
+            preview_id = query.get("preview", [""])[0]
+            preview = get_preview(connection, workspace_id, preview_id) if preview_id else None
+            proposal = get_proposal(connection, workspace_id, preview["proposal_id"]) if preview is not None else None
+            ctx.update(schedule=schedule, schedules=list_schedule_history(connection, workspace_id), preview=preview,
+                       preview_proposal_status=proposal["status"] if proposal is not None else None,
+                       agenda_month=query.get("agenda_month", [""])[0])
+            if requested and (schedule is None or schedule["id"] != requested):
+                ctx.update(msg="指定的日程版本不可用。此页显示当前工作区的最新日程。", msg_level="warn")
+        return ctx
+
 
     def _api_catalog_results(self, query: dict[str, list[str]]) -> None:
         """A filter operation reads only the requested workspace and immutable catalogue."""
@@ -897,10 +919,8 @@ class BeamHandler(BaseHTTPRequestHandler):
                 if event_id and not selected:
                     self._send_json({"error": "事件不可用"}, status=404)
                     return
-                proposals = list_proposals(db, workspace, event_id=selected["id"]) if selected else []
-                ordered = [p for group in rank_proposals(proposals).values() for p in group]
                 ctx.update(events=events, selected_event=selected,
-                           event_proposals={selected["id"]: ordered} if selected else {},
+                           event_proposals=_event_proposals_context(db, workspace, selected),
                            labels={"feasibility": FEASIBILITY_LABELS, "ranking": RANKING_LABELS})
                 content = render_inspector(ctx) if inspector_only else render_inbox(ctx)
             else:
@@ -915,12 +935,12 @@ class BeamHandler(BaseHTTPRequestHandler):
                 if query.get("region", [""])[0] == "calendar":
                     content = render_calendar(ctx)
                 else:
-                    ctx["schedules"] = list_schedules(db, workspace)
+                    ctx["schedules"] = list_schedule_history(db, workspace)
                     content = render_schedule_view(ctx)
         self._send_html(content)
 
     def _api_notifications(self, query: dict[str, list[str]]) -> None:
-        workspace_id = (query.get("workspace", [self.settings.default_workspace])[0] or "").strip()
+        workspace_id = query.get("workspace", [""])[0].strip()
         try:
             since = int(query.get("since", ["0"])[0] or 0)
         except ValueError:
@@ -929,6 +949,9 @@ class BeamHandler(BaseHTTPRequestHandler):
             user = self._current_user(connection)
             if user is None:
                 self._send_json({"error": "unauthorized"}, status=401)
+                return
+            if not workspace_id:
+                self._send_json({"error": "需要工作区 ID（workspace）"}, status=400)
                 return
             if not _can_open_workspace(connection, user, workspace_id):
                 self._send_json({"error": "forbidden"}, status=403)
@@ -972,10 +995,12 @@ def prepare_database(settings: Settings) -> None:
     init_db(settings.db_path)
 
 
-def serve(host: str = "127.0.0.1", port: int = 8000, *, settings: Settings) -> None:
+def serve(host: str, port: int, *, settings: Settings) -> None:
     prepare_database(settings)
     BeamHandler.settings = settings
     httpd = ThreadingHTTPServer((host, port), BeamHandler)
+    print(f"beamplanner v2 运行于 http://{host}:{httpd.server_port}")
+    print(f"数据库：{settings.db_path}")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

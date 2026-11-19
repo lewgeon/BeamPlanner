@@ -107,9 +107,10 @@ class LoginHTTPTests(FormClient, unittest.TestCase):
         self.assertEqual(location, "/login")
 
     def test_api_requires_login(self) -> None:
-        status, _, body = self.request("/api/notifications?workspace=ws-demo")
-        self.assertEqual(status, 401)
-        self.assertIn("unauthorized", body)
+        for path in ("/api/notifications", "/api/notifications?workspace=ws-demo"):
+            status, _, body = self.request(path)
+            self.assertEqual(status, 401)
+            self.assertIn("unauthorized", body)
 
     def test_successful_login_sets_hardened_cookie(self) -> None:
         status, location, _ = self.login()

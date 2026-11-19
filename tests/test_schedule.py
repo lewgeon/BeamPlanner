@@ -15,9 +15,8 @@ from beamplanner.storage import (
     latest_profile,
     latest_schedule,
     list_proposals,
-    list_schedules,
+    list_schedule_history,
     session,
-    update_proposals_status,
 )
 
 
@@ -29,7 +28,7 @@ class ScheduleTests(unittest.TestCase):
         self.temp.cleanup()
 
     def _ready_proposal(self, connection):
-        workspace = self.temp.settings.default_workspace
+        workspace = self.temp.workspace
         proposals = list_proposals(connection, workspace)
         profile = latest_profile(connection, workspace)
         for proposal in proposals:
@@ -47,7 +46,7 @@ class ScheduleTests(unittest.TestCase):
 
     def test_preview_and_confirm_create_new_version(self) -> None:
         with session(self.temp.settings.db_path) as connection:
-            workspace = self.temp.settings.default_workspace
+            workspace = self.temp.workspace
             profile = latest_profile(connection, workspace)
             proposal, preview = self._ready_proposal(connection)
             self.assertIsNotNone(proposal)
@@ -74,14 +73,14 @@ class ScheduleTests(unittest.TestCase):
                 actor="test",
             )
             self.assertEqual(again["status"], "idempotent")
-            self.assertEqual(len(list_schedules(connection, workspace)), 2)
+            self.assertEqual(len(list_schedule_history(connection, workspace)), 2)
             with self.assertRaisesRegex(ValueError, "已结束"):
                 reject_proposal(connection, workspace_id=workspace, preview_id=preview["id"], actor="test")
             self.assertEqual(get_preview(connection, workspace, preview["id"])["status"], "confirmed")
 
     def test_reject_does_not_change_schedule(self) -> None:
         with session(self.temp.settings.db_path) as connection:
-            workspace = self.temp.settings.default_workspace
+            workspace = self.temp.workspace
             _proposal, preview = self._ready_proposal(connection)
             self.assertIsNotNone(preview)
             before = latest_schedule(connection, workspace)
@@ -96,12 +95,15 @@ class ScheduleTests(unittest.TestCase):
 
     def test_orbit_update_invalidates_open_preview_and_historical_proposal(self) -> None:
         with session(self.temp.settings.db_path) as connection:
-            workspace = self.temp.settings.default_workspace
+            workspace = self.temp.workspace
             profile = latest_profile(connection, workspace)
             proposal, preview = self._ready_proposal(connection)
             self.assertEqual(preview["status"], "ready")
             base = latest_schedule(connection, workspace)
-            update_proposals_status(connection, workspace, [proposal["id"]], "superseded")
+            connection.execute(
+                "UPDATE proposals SET status = 'superseded' WHERE workspace_id = ? AND id = ?",
+                (workspace, proposal["id"]),
+            )
             with self.assertRaisesRegex(ValueError, "替代"):
                 confirm_preview(connection, workspace_id=workspace, profile=profile,
                                 preview_id=preview["id"], idempotency_key="superseded", actor="test")
@@ -139,7 +141,7 @@ class ScheduleTests(unittest.TestCase):
 
     def test_cross_tenant_preview_denied(self) -> None:
         with session(self.temp.settings.db_path) as connection:
-            workspace = self.temp.settings.default_workspace
+            workspace = self.temp.workspace
             _proposal, preview = self._ready_proposal(connection)
             self.assertIsNotNone(preview)
             self.assertIsNone(get_preview(connection, "ws-other", preview["id"]))

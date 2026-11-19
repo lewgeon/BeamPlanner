@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 from pathlib import Path
@@ -10,6 +11,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from beamplanner.config import load_settings  # noqa: E402
 from beamplanner.storage import (  # noqa: E402
+    get_workspace,
     latest_catalog,
     latest_schedule,
     list_events,
@@ -21,9 +23,18 @@ from beamplanner.storage import (  # noqa: E402
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="查看指定工作区的数据库记录")
+    parser.add_argument("--workspace")
+    args = parser.parse_args()
+    if args.workspace is None or not args.workspace.strip():
+        parser.error("--workspace 需要工作区 ID")
+    workspace = args.workspace.strip()
     settings = load_settings()
+    if not settings.db_path.is_file():
+        parser.error(f"数据库不存在：{settings.db_path}")
     with session(settings.db_path) as connection:
-        workspace = settings.default_workspace
+        if get_workspace(connection, workspace) is None:
+            parser.error(f"工作区 {workspace!r} 不存在")
         print("stats:", json.dumps(stats(connection, workspace), ensure_ascii=False))
         catalog = latest_catalog(connection, workspace)
         if catalog:

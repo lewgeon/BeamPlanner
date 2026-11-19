@@ -28,14 +28,12 @@ class RequiredArgumentTests(unittest.TestCase):
         )
 
     def test_serve_settings_required(self):
-        self.assertIs(
-            inspect.signature(serve).parameters["settings"].default,
-            inspect.Parameter.empty,
-        )
+        for name in ("host", "port", "settings"):
+            self.assertIs(inspect.signature(serve).parameters[name].default, inspect.Parameter.empty)
         with self.assertRaises(TypeError):
             serve()
         with self.assertRaises(AttributeError):
-            serve(settings=None)
+            serve("127.0.0.1", 8000, settings=None)
 
 
 if __name__ == "__main__":

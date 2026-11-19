@@ -4,10 +4,13 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Any
 
+from .models import target_label
 from .storage import (
     audit,
+    invalid_setup_field,
     find_schedule_by_idempotency,
     get_preview,
+    get_target,
     get_proposal,
     insert_decision,
     insert_preview,
@@ -22,40 +25,41 @@ def _interval(item: dict[str, Any]) -> tuple[datetime, datetime]:
     return parse_iso(item["start_utc"]), parse_iso(item["end_utc"])
 
 
-def _overlap(first: dict[str, Any], second: dict[str, Any]) -> bool:
-    a_start, a_end = _interval(first)
-    b_start, b_end = _interval(second)
+def _overlap(first: tuple[datetime, datetime], second: tuple[datetime, datetime]) -> bool:
+    a_start, a_end = first
+    b_start, b_end = second
     return a_start < b_end and a_end > b_start
-
-
-def _overlaps(item: dict[str, Any], start: datetime, end: datetime) -> bool:
-    item_start, item_end = _interval(item)
-    return start < item_end and end > item_start
 
 
 def validate_items(items: list[dict[str, Any]], profile: dict[str, Any]) -> dict[str, Any]:
     violations: list[dict[str, Any]] = []
-    max_continuous_s = int(profile.get("constraints", {}).get("max_continuous_seconds", 3600))
-    locked = [item for item in items if item.get("locked")]
-    blocking = [item for item in locked if item.get("kind") in {"reservation", "outage"}]
-    active = [item for item in items if item.get("kind") in {"task", "proposal"}]
-    for index, item in enumerate(active):
-        start, end = _interval(item)
+    max_continuous_s = profile["constraints"]["max_continuous_seconds"]
+    active = [(item, _interval(item)) for item in items if item["kind"] in {"task", "proposal"}]
+    blocking = [
+        (item, _interval(item)) for item in items
+        if item["kind"] in {"reservation", "outage"} and item["locked"]
+    ] if active else []
+    for index, (item, interval) in enumerate(active):
+        start, end = interval
         duration = (end - start).total_seconds()
-        setup_s = int(item.get("setup_seconds") or 0)
-        setup_start = (
-            start - timedelta(seconds=setup_s)
-            if item.get("setup_scope") == "pre" and setup_s > 0
-            else None
-        )
+        setup_start = None
+        if item["kind"] == "proposal":
+            invalid = invalid_setup_field(item)
+            if invalid is not None:
+                violations.append({"code": "invalid_setup", "item_id": item["id"],
+                                   "message": f"方案日程项的 {invalid} 缺失或无效"})
+        else:
+            invalid = None
+        if invalid is None and item.get("setup_scope") == "pre" and item["setup_seconds"] > 0:
+            setup_start = start - timedelta(seconds=item["setup_seconds"])
         if duration <= 0:
             violations.append({"code": "non_positive_duration", "item_id": item["id"], "message": "计划项时长非正"})
         if duration > max_continuous_s:
             violations.append(
                 {"code": "continuous_limit", "item_id": item["id"], "message": "超过连续运行上限"}
             )
-        for reservation in blocking:
-            if _overlap(item, reservation):
+        for reservation, reservation_interval in blocking:
+            if _overlap(interval, reservation_interval):
                 violations.append(
                     {
                         "code": "locked_conflict",
@@ -63,7 +67,7 @@ def validate_items(items: list[dict[str, Any]], profile: dict[str, Any]) -> dict
                         "message": f"与锁定/停机项“{reservation['label']}”冲突",
                     }
                 )
-            if setup_start is not None and _overlaps(reservation, setup_start, start):
+            if setup_start is not None and _overlap(reservation_interval, (setup_start, start)):
                 violations.append(
                     {
                         "code": "setup_overlap",
@@ -71,22 +75,21 @@ def validate_items(items: list[dict[str, Any]], profile: dict[str, Any]) -> dict
                         "message": f"准备时段与“{reservation['label']}”冲突",
                     }
                 )
-        for other in active[index + 1 :]:
-            if _overlap(item, other):
+        for other, other_interval in active[index + 1 :]:
+            if _overlap(interval, other_interval):
                 violations.append(
                     {
                         "code": "resource_overlap",
                         "item_id": item["id"],
-                        "message": f"与计划项 {other['id']} 资源重叠",
+                        "message": f"与计划项“{other['label']}”资源重叠",
                     }
                 )
-            if setup_start is not None and _overlaps(other, setup_start, start):
-                label = other.get("label") or other["id"]
+            if setup_start is not None and _overlap(other_interval, (setup_start, start)):
                 violations.append(
                     {
                         "code": "setup_overlap",
                         "item_id": item["id"],
-                        "message": f"准备时段与“{label}”冲突",
+                        "message": f"准备时段与“{other['label']}”冲突",
                     }
                 )
     return {
@@ -162,36 +165,38 @@ def preview_proposal(
         raise ValueError("轨道已更新，请选择最新事件中的方案")
     if proposal.get("status") == "profile_changed":
         raise ValueError("设备参数已更新，请使用当前配置重新规划")
-    base_items = list(base_version.get("items", []))
+    base_items = [dict(item) for item in base_version["items"]]
+    target = get_target(connection, proposal["target_id"])
+    name = target["name"] if target is not None else None
     candidate = {
         "id": "cand-" + proposal["id"],
         "kind": "proposal",
-        "label": f"{proposal['target_id']} · {proposal['duration_s']}s",
+        "label": target_label(name, proposal["target_id"], fallback="未命名任务"),
         "start_utc": proposal["start_utc"],
         "end_utc": proposal["end_utc"],
         "locked": False,
         "proposal_id": proposal["id"],
-        "setup_seconds": int(proposal.get("setup_seconds") or 0),
-        "setup_scope": proposal.get("setup_scope") or "window",
+        "setup_seconds": proposal["setup_seconds"],
+        "setup_scope": proposal["setup_scope"],
         "source": "proposal",
     }
     locked = [item for item in base_items if item.get("kind") in {"reservation", "outage"}]
     unschedulable = []
     blocked = None
     for item in locked:
-        if _overlap(candidate, item):
+        if _overlap(_interval(candidate), _interval(item)):
             blocked = f"与“{item['label']}”冲突；保留待处理方案并等待替代时段"
             break
     removed: list[dict[str, Any]] = []
     if blocked is None:
-        max_duration = int(profile.get("constraints", {}).get("max_continuous_seconds", 3600))
+        max_duration = profile["constraints"]["max_continuous_seconds"]
         for item in base_items:
             if item.get("locked") or item.get("kind") not in {"task", "proposal"}:
                 continue
             start, end = _interval(item)
             if (end - start).total_seconds() > max_duration:
                 reason = f"超过当前设备连续观测上限 {max_duration} 秒，确认后移除该可调整任务"
-            elif item.get("kind") == "task" and _overlap(candidate, item):
+            elif item.get("kind") == "task" and _overlap(_interval(candidate), _interval(item)):
                 reason = "与候选方案冲突，确认后移除该可调整任务"
             else:
                 continue
@@ -264,13 +269,16 @@ def confirm_preview(
     if current_proposal and current_proposal.get("status") == "profile_changed":
         raise ValueError("预览中的方案使用历史设备参数，请使用当前配置重新规划")
     latest = latest_schedule(connection, workspace_id)
-    if latest and latest["id"] != preview["base_version_id"]:
-        raise ValueError("基准日程版本已变化，必须重新预览")
     if latest is None:
         raise ValueError("没有基准日程版本")
-    removed_ids = {item["item"]["id"] for item in preview["diff"].get("removed", [])}
+    if latest["id"] != preview["base_version_id"]:
+        raise ValueError("基准日程版本已变化，必须重新预览")
+    diff = preview["diff"]
+    if diff is None:
+        raise ValueError(preview["diff_error"] + "，请重新生成预览")
+    removed_ids = {item["item"]["id"] for item in diff["removed"]}
     items = [item for item in latest["items"] if item["id"] not in removed_ids]
-    items.extend(preview["diff"].get("added", []))
+    items.extend(diff["added"])
     validation = validate_items(items, profile)
     if not validation["ok"]:
         raise ValueError("最终计划未通过独立校验：" + validation["violations"][0]["message"])

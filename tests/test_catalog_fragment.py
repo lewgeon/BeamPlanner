@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import threading
 import unittest
+import json
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from urllib.parse import urlencode
@@ -17,10 +18,24 @@ class CatalogFragmentTests(unittest.TestCase):
     def setUpClass(cls):
         temp = TempV2(target_count=8)
         cls.addClassCleanup(temp.cleanup)
-        cls.workspace = temp.settings.default_workspace
+        cls.workspace = temp.workspace
         with session(temp.settings.db_path) as db:
             snapshot = latest_catalog(db, cls.workspace)
             cls.catalog = snapshot["id"]
+            cls.unnamed_id = snapshot["opportunities"][0]["target_id"]
+            for window in snapshot["opportunities"]:
+                if window["target_id"] == cls.unnamed_id:
+                    window["target_name"] = None
+            target = db.execute("SELECT name FROM targets WHERE id=?", (cls.unnamed_id,)).fetchone()
+            cls.failure_name = target["name"]
+            snapshot["coverage"]["failures"] = [
+                {"target_id": cls.unnamed_id, "target_name": cls.failure_name, "reason": "目录粗筛失败"},
+                {"target_id": "tgt-absent-test", "target_name": None, "reason": "缺少目标档案"},
+            ]
+            db.execute("UPDATE catalog_versions SET coverage=? WHERE id=?",
+                       (json.dumps(snapshot["coverage"]), cls.catalog))
+            db.execute("UPDATE catalog_versions SET opportunities=? WHERE id=?",
+                       (json.dumps(snapshot["opportunities"]), cls.catalog))
             insert_catalog(db, {**snapshot, "workspace_id": "ws-other", "id": "other-catalog"})
 
         class Handler(BeamHandler):
@@ -60,10 +75,15 @@ class CatalogFragmentTests(unittest.TestCase):
                 self.assertIn(f'data-catalog="{self.catalog}"', fragment)
                 self.assertNotIn("window-year", fragment)
                 self.assertNotIn("<nonexistent>", fragment)
+                if filters.get("view") == "windows":
+                    self.assertIn("未命名目标", fragment)
+                    self.assertNotIn(self.unnamed_id, fragment)
                 status, full = self.get("/", **query)
                 self.assertEqual(status, 200)
                 self.assertIn(fragment, full)
                 self.assertIn('id="window-year"', full)
+                self.assertIn(f"<td>{self.failure_name}</td><td>目录粗筛失败</td>", full)
+                self.assertIn("<td>未命名目标</td><td>缺少目标档案</td>", full)
                 fragments.append(fragment)
         self.assertEqual(len(set(fragments)), len(variants))
 

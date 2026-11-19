@@ -43,7 +43,7 @@ class AdminServiceTests(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 require_admin(connection, self.member["id"])
             with self.assertRaises(PermissionError):
-                overview(connection, self.member["id"])
+                overview(connection, self.member["id"], view="users")
 
     def test_admin_creates_user_and_audits(self) -> None:
         with session(self.db_path) as connection:
@@ -110,7 +110,7 @@ class AdminServiceTests(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 create_user_as_admin(connection, peer["id"], "intruder", "secret123")
             with self.assertRaises(PermissionError):
-                overview(connection, peer["id"])
+                overview(connection, peer["id"], view="users")
             pending = create_user(connection, "newadmin", "temporary123", role="admin", temporary_password=True)
             with self.assertRaises(PermissionError):
                 set_user_status_as_admin(connection, pending["id"], self.member["id"], "disabled")
@@ -150,14 +150,15 @@ class AdminServiceTests(unittest.TestCase):
             new = create_user(connection, "visitor", "secret123", display_name="张敏")
             for _ in range(2):
                 add_member_as_admin(connection, actor, workspace["id"], "VISITOR")
-            data = overview(connection, actor)
+            data = overview(connection, actor, view="workspaces")
             self.assertEqual(len(data["workspaces"]), 1)
             actual = data["workspaces"][0]
             self.assertEqual(actual["member_count"], 2)
             self.assertEqual([(m["id"], m["role"]) for m in actual["members"]],
                              [(self.member["id"], "owner"), (new["id"], "member")])
-            self.assertEqual([a["action"] for a in data["audit"]], ["member_added", "workspace_created"])
-            self.assertTrue(all(a["actor_username"] == "admin" for a in data["audit"]))
+            audit = overview(connection, actor, view="audit")["audit"]
+            self.assertEqual([a["action"] for a in audit], ["member_added", "workspace_created"])
+            self.assertTrue(all(a["actor_username"] == "admin" for a in audit))
 
     def test_failed_status_audit_restores_sessions_and_account(self) -> None:
         with session(self.db_path) as connection:
@@ -229,7 +230,7 @@ class AdminServiceTests(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=2) as workers:
             self.assertCountEqual(workers.map(demote, ("member", "alternate")), [True, False])
         with session(self.db_path) as connection:
-            members = overview(connection, actor)["workspaces"][0]["members"]
+            members = overview(connection, actor, view="workspaces")["workspaces"][0]["members"]
             self.assertCountEqual([m["role"] for m in members], ["owner", "member"])
 
     def test_local_cli_preserves_an_active_admin_and_can_recover_peer(self) -> None:

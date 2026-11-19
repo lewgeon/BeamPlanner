@@ -22,7 +22,7 @@ class UITests(unittest.TestCase):
     def test_all_five_pages_render(self) -> None:
         for tab in ("equipment", "catalog", "events", "proposal", "schedule"):
             ctx = self.handler._context(
-                {"tab": [tab], "workspace": [self.temp.settings.default_workspace]}
+                {"tab": [tab], "workspace": [self.temp.workspace]}
             )
             page = render_page(ctx)
             self.assertIn("beamplanner", page)
@@ -32,13 +32,13 @@ class UITests(unittest.TestCase):
 
     def test_proposal_detail_renders_components(self) -> None:
         with session(self.temp.settings.db_path) as connection:
-            catalog = latest_catalog(connection, self.temp.settings.default_workspace)
-            proposals = list_proposals(connection, self.temp.settings.default_workspace, catalog["id"])
+            catalog = latest_catalog(connection, self.temp.workspace)
+            proposals = list_proposals(connection, self.temp.workspace, catalog["id"])
             proposal = next(item for item in proposals if item["ranking_mode"] == "utility")
         ctx = self.handler._context(
             {
                 "tab": ["proposal"],
-                "workspace": [self.temp.settings.default_workspace],
+                "workspace": [self.temp.workspace],
                 "proposal": [proposal["id"]],
             }
         )

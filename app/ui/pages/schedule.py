@@ -30,9 +30,13 @@ def _window_text(item: Mapping[str, Any]) -> str:
     return f'{fmt_utc(item.get("start_utc"), "%H:%M:%S")} – {fmt_utc(item.get("end_utc"), end_format)}'
 
 
+def _task_name(item: Mapping[str, Any]) -> str:
+    return fmt_text(item.get("label"), "未命名任务")
+
+
 def _agenda_item(item: Mapping[str, Any], workspace: str) -> str:
-    kind = str(item.get("kind") or "")
-    title = fmt_text(item.get("label"))
+    kind = item.get("kind")
+    title = _task_name(item)
     if item.get("proposal_id"):
         href = page_url(workspace, "proposal", proposal=item["proposal_id"])
         title = f'<a href="{href}">{title}</a>'
@@ -44,7 +48,7 @@ def _agenda_item(item: Mapping[str, Any], workspace: str) -> str:
     style = " op-locked" if locked else ""
     return (
         f'<li class="op-agenda-row{style}"><span class="op-time">{_window_text(item)}</span>'
-        f'<div class="op-task"><strong>{title}</strong><small>{esc(_KINDS.get(kind, kind or MISSING))}</small></div>'
+        f'<div class="op-task"><strong>{title}</strong><small>{esc(_KINDS.get(kind, MISSING))}</small></div>'
         f'<span class="op-lock-state">{state}</span></li>'
     )
 
@@ -80,7 +84,7 @@ def _month(requested: Any, starts: Sequence[date]) -> date | None:
 
 def render_calendar(ctx: Mapping[str, Any]) -> str:
     schedule = mapping_value(ctx.get("schedule"))
-    workspace = str((ctx.get("workspace") or {}).get("id") or "")
+    workspace = ctx["workspace"]["id"]
     intervals = []
     for item in record_list(schedule.get("items")):
         start = _utc(item.get("start_utc"))
@@ -155,12 +159,12 @@ def _diff(preview: Mapping[str, Any]) -> str:
     rows = []
     for item in record_list(diff.get("added")):
         rows.append(
-            f'<li><b>新增</b><div>{fmt_text(item.get("label"))}<small>'
+            f'<li><b>新增</b><div>{_task_name(item)}<small>'
             f'{fmt_utc(item.get("start_utc"), "%Y-%m-%d")} · {_window_text(item)} UTC</small></div></li>'
         )
     for entry in record_list(diff.get("removed")):
         item = mapping_value(entry.get("item"))
-        rows.append(f'<li><b>移除</b><div>{fmt_text(item.get("label"))}<small>{fmt_text(entry.get("reason"))}</small></div></li>')
+        rows.append(f'<li><b>移除</b><div>{_task_name(item)}<small>{fmt_text(entry.get("reason"))}</small></div></li>')
     blocked = set()
     for entry in record_list(diff.get("unschedulable")):
         reason = fmt_text(entry.get("reason"))
@@ -176,16 +180,12 @@ def _diff(preview: Mapping[str, Any]) -> str:
 
 
 def _preview(preview: Mapping[str, Any], ctx: Mapping[str, Any], latest: Mapping[str, Any]) -> str:
-    workspace = (ctx.get("workspace") or {}).get("id") or ""
-    csrf = ctx.get("csrf") or ""
+    workspace = ctx["workspace"]["id"]
+    csrf = ctx["csrf"]
     key = preview.get("id")
     fields = csrf_field(csrf) + hidden_fields({"workspace": workspace, "preview_id": key})
     validation = mapping_value(preview.get("validation"))
-    diff = preview.get("diff")
-    readable_diff = isinstance(diff, Mapping) and all(
-        isinstance(items, list) and all(isinstance(item, Mapping) for item in items)
-        for items in (diff.get("added", []), diff.get("removed", []), diff.get("unschedulable", []))
-    )
+    readable_diff = preview["diff"] is not None
     status = preview.get("status")
     expires = _utc(preview.get("expires_at"))
     expired = expires and expires < datetime.now(timezone.utc)
@@ -204,7 +204,10 @@ def _preview(preview: Mapping[str, Any], ctx: Mapping[str, Any], latest: Mapping
     elif stale or expired:
         reason = "基准日程已变化，请重新生成预览。" if stale else "预览已过期，请重新生成预览。"
     elif not readable_diff:
+        detail = preview.get("diff_error")
         reason = "变更明细无法读取，请重新生成预览。"
+        if detail is not None:
+            reason += f" {detail}"
     elif not can_confirm:
         reason = "独立校验未通过，请检查资源冲突或运行约束。"
     else:
@@ -228,7 +231,7 @@ def _preview(preview: Mapping[str, Any], ctx: Mapping[str, Any], latest: Mapping
         proposal_link = f'<a class="op-text-link" href="{href}">返回方案</a>'
     return (
         '<section class="op-preview" id="sec-preview"><div class="op-section-head">'
-        f'<h2>日程变更预览</h2>{proposal_link}</div><p class="op-outcome">{reason}</p>'
+        f'<h2>日程变更预览</h2>{proposal_link}</div><p class="op-outcome">{esc(reason)}</p>'
         + _diff(preview) + f'<div class="op-review-actions">{confirm}{reject}</div>'
         + f'<details class="op-details"><summary>预览记录</summary><dl class="op-record">'
         + f'<div><dt>预览标识</dt><dd>{fmt_text(key)}</dd></div>'
@@ -240,7 +243,7 @@ def _preview(preview: Mapping[str, Any], ctx: Mapping[str, Any], latest: Mapping
 
 
 def render_schedule_view(ctx: Mapping[str, Any]) -> str:
-    workspace = str((ctx.get("workspace") or {}).get("id") or "")
+    workspace = ctx["workspace"]["id"]
     schedule = mapping_value(ctx.get("schedule"))
     versions = record_list(ctx.get("schedules"))
     latest = next((item for item in versions if item.get("status") == "published"), {})

@@ -50,7 +50,7 @@ class EquipmentFileTests(unittest.TestCase):
         self.assertNotIn("— GHz", page)
 
     def test_missing_profile_shows_creation_route_without_fake_limits(self):
-        page = render({"profile": None})
+        page = render({"profile": None, "workspace": {"id": "site-one", "name": "观测站"}, "csrf": "sample-token"})
         self.assertIn('action="/actions/equipment_create"', page)
         fields = _FormFields(page).inputs
         self.assertEqual(fields["frequency_ghz"]["value"], "")
@@ -77,7 +77,7 @@ class _FormFields(HTMLParser):
 class EquipmentEditUITests(unittest.TestCase):
     def setUp(self):
         self.context = {
-            "workspace": {"id": "site-one", "simulation": 1},
+            "workspace": {"id": "site-one", "name": "观测站", "simulation": 1},
             "csrf": "sample-token",
             "profile": {
                 "identity": {
@@ -132,7 +132,7 @@ class EquipmentEditUITests(unittest.TestCase):
                 self.assertIn("disabled", form.buttons[0])
 
     def test_direct_edit_link_only_works_for_editable_simulation_profiles(self):
-        for patch in ({"workspace": {"simulation": 0}},
+        for patch in ({"workspace": {**self.context["workspace"], "simulation": 0}},
                       {"profile": {**self.context["profile"], "identity": {**self.context["profile"]["identity"], "is_real_facility": True}}},
                       {"profile": {**self.context["profile"], "identity": {**self.context["profile"]["identity"], "upload_allowed": False}}},
                       {"profile": None}):

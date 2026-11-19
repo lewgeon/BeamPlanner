@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
+from .config import EquipmentProfileError, validate_equipment
 from .utils import json_dumps, json_loads, utcnow_iso
 
 SCHEMA = """
@@ -56,7 +58,7 @@ CREATE TABLE IF NOT EXISTS workspaces (
 CREATE TABLE IF NOT EXISTS workspace_members (
     workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
     user_id TEXT NOT NULL,
-    role TEXT NOT NULL DEFAULT 'researcher',
+    role TEXT NOT NULL,
     PRIMARY KEY (workspace_id, user_id)
 );
 
@@ -149,8 +151,8 @@ CREATE TABLE IF NOT EXISTS proposals (
     version INTEGER NOT NULL DEFAULT 1,
     method TEXT NOT NULL DEFAULT 'range_rate',
     duration_s INTEGER NOT NULL,
-    setup_seconds INTEGER NOT NULL DEFAULT 0,
-    setup_scope TEXT NOT NULL DEFAULT 'window',
+    setup_seconds INTEGER NOT NULL,
+    setup_scope TEXT NOT NULL,
     start_utc TEXT NOT NULL,
     end_utc TEXT NOT NULL,
     g_nats REAL,
@@ -259,11 +261,6 @@ def init_db(path: Path | str) -> None:
         for flag in ("must_change_password", "awaiting_assignment"):
             if flag not in columns:
                 connection.execute(f"ALTER TABLE users ADD COLUMN {flag} INTEGER NOT NULL DEFAULT 0")
-        proposal_columns = {row["name"] for row in connection.execute("PRAGMA table_info(proposals)")}
-        if "setup_seconds" not in proposal_columns:
-            connection.execute("ALTER TABLE proposals ADD COLUMN setup_seconds INTEGER NOT NULL DEFAULT 0")
-        if "setup_scope" not in proposal_columns:
-            connection.execute("ALTER TABLE proposals ADD COLUMN setup_scope TEXT NOT NULL DEFAULT 'window'")
         connection.execute(
             "INSERT INTO meta(key, value) VALUES('schema_version', '5') "
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
@@ -377,9 +374,18 @@ def list_all_workspaces(connection: sqlite3.Connection) -> list[dict[str, Any]]:
     return list(workspaces.values())
 
 
+def workspace_member_role(connection: sqlite3.Connection, workspace_id: str, user_id: str) -> str | None:
+    row = connection.execute(
+        "SELECT role FROM workspace_members WHERE workspace_id = ? AND user_id = ?", (workspace_id, user_id),
+    ).fetchone()
+    return None if row is None else row["role"]
+
+
 def add_workspace_member(
-    connection: sqlite3.Connection, workspace_id: str, user_id: str, role: str = "member"
+    connection: sqlite3.Connection, workspace_id: str, user_id: str, *, role: str
 ) -> bool:
+    if role not in {"owner", "member"}:
+        raise ValueError("工作区角色需要是 owner 或 member")
     inserted = connection.execute(
         "INSERT INTO workspace_members(workspace_id, user_id, role) VALUES(?, ?, ?) "
         "ON CONFLICT(workspace_id, user_id) DO NOTHING",
@@ -412,18 +418,12 @@ def create_workspace(
     name: str,
     *,
     simulation: bool,
-    user_id: str,
-    role: str = "researcher",
 ) -> None:
     now = utcnow_iso()
     connection.execute(
         "INSERT INTO workspaces(id, name, simulation, created_at) VALUES(?, ?, ?, ?) "
         "ON CONFLICT(id) DO UPDATE SET name = excluded.name, simulation = excluded.simulation",
         (workspace_id, name, 1 if simulation else 0, now),
-    )
-    connection.execute(
-        "INSERT OR IGNORE INTO workspace_members(workspace_id, user_id, role) VALUES(?, ?, ?)",
-        (workspace_id, user_id, role),
     )
 
 
@@ -470,6 +470,7 @@ def save_profile(
     Returns:
         None
     """
+    validate_equipment(profile)
     identity = profile["identity"]
     connection.execute(
         "INSERT INTO equipment_profiles(id, workspace_id, version, name, payload, created_at) "
@@ -486,12 +487,45 @@ def save_profile(
     )
 
 
-def latest_profile(connection: sqlite3.Connection, workspace_id: str) -> dict[str, Any] | None:
+class EquipmentProfileReadError(EquipmentProfileError):
+    """存储中的档案无法作为设备配置打开。"""
+
+
+def _decode_profile(payload: str) -> dict[str, Any]:
+    try:
+        profile = json.loads(payload)
+    except json.JSONDecodeError as exc:
+        raise EquipmentProfileReadError("已保存的设备配置不是有效的 JSON") from exc
+    if not isinstance(profile, dict):
+        raise EquipmentProfileReadError("已保存的设备配置需要是一个对象")
+    identity = profile.get("identity")
+    if not isinstance(identity, dict) or any(
+        not isinstance(identity.get(key), str) or not identity[key] for key in ("id", "version")
+    ):
+        raise EquipmentProfileReadError("已保存的设备配置缺少有效身份（identity.id、identity.version）")
+    return profile
+
+
+def latest_profile_for_edit(connection: sqlite3.Connection, workspace_id: str) -> dict[str, Any] | None:
+    """读取设备表单的当前值，允许用户补全已有档案。"""
     row = connection.execute(
         "SELECT * FROM equipment_profiles WHERE workspace_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
         (workspace_id,),
     ).fetchone()
-    return json_loads(row["payload"], None) if row else None
+    if row is None:
+        return None
+    profile = _decode_profile(row["payload"])
+    for section, label in (("station", "站址配置"), ("radar", "雷达配置"), ("constraints", "观测约束")):
+        if section in profile and not isinstance(profile[section], dict):
+            raise EquipmentProfileReadError(f"已保存的{label}（{section}）需要是一个对象")
+    return profile
+
+
+def latest_profile(connection: sqlite3.Connection, workspace_id: str) -> dict[str, Any] | None:
+    profile = latest_profile_for_edit(connection, workspace_id)
+    if profile is not None:
+        validate_equipment(profile)
+    return profile
 
 
 def list_profiles(connection: sqlite3.Connection, workspace_id: str) -> list[dict[str, Any]]:
@@ -499,10 +533,14 @@ def list_profiles(connection: sqlite3.Connection, workspace_id: str) -> list[dic
         "SELECT * FROM equipment_profiles WHERE workspace_id = ? ORDER BY created_at DESC, rowid DESC",
         (workspace_id,),
     ).fetchall()
-    return [json_loads(row["payload"], {}) for row in rows]
+    profiles = [_decode_profile(row["payload"]) for row in rows]
+    for profile in profiles:
+        validate_equipment(profile)
+    return profiles
 
 
 def upsert_target(connection: sqlite3.Connection, target: dict[str, Any]) -> None:
+    """写入目标。独立生成的目标可省略 source_snapshot_id，库中存为 NULL。"""
     now = utcnow_iso()
     connection.execute(
         "INSERT INTO targets(id, canonical_id, name, aliases, object_type, orbit_version, elements, "
@@ -517,17 +555,17 @@ def upsert_target(connection: sqlite3.Connection, target: dict[str, Any]) -> Non
         (
             target["id"],
             target["canonical_id"],
-            target["name"],
-            json_dumps(target.get("aliases", [])),
-            target.get("object_type", "asteroid"),
-            target.get("orbit_version", "orbit-1"),
-            json_dumps(target.get("elements", {})),
-            json_dumps(target.get("physical", {})),
-            json_dumps(target.get("covariance", {})),
-            target.get("covariance_status", "unknown"),
-            target.get("source", "synthetic"),
+            "" if target["name"] is None else target["name"],
+            json_dumps(target["aliases"]),
+            target["object_type"],
+            target["orbit_version"],
+            json_dumps(target["elements"]),
+            json_dumps(target["physical"]),
+            json_dumps(target["covariance"]),
+            target["covariance_status"],
+            target["source"],
             target.get("source_snapshot_id"),
-            1 if target.get("is_synthetic", True) else 0,
+            1 if target["is_synthetic"] else 0,
             now,
             now,
         ),
@@ -536,8 +574,10 @@ def upsert_target(connection: sqlite3.Connection, target: dict[str, Any]) -> Non
 
 def _target_from_row(row: sqlite3.Row) -> dict[str, Any]:
     data = dict(row)
-    for key in ("aliases", "elements", "physical", "covariance"):
-        data[key] = json_loads(data[key], [] if key == "aliases" else {})
+    if not data["name"]:
+        data["name"] = None
+    for key, expected in (("aliases", list), ("elements", dict), ("physical", dict), ("covariance", dict)):
+        data[key] = _stored_json(data, "目标", key, expected)
     data["is_synthetic"] = bool(data["is_synthetic"])
     return data
 
@@ -551,9 +591,10 @@ def get_target(connection: sqlite3.Connection, target_id: str) -> dict[str, Any]
 
 def list_targets(connection: sqlite3.Connection, limit: int | None = None) -> list[dict[str, Any]]:
     sql = "SELECT * FROM targets ORDER BY canonical_id"
-    if limit:
-        sql += " LIMIT ?"
-    rows = connection.execute(sql, (limit,) if limit else ()).fetchall()
+    if limit is None:
+        rows = connection.execute(sql).fetchall()
+    else:
+        rows = connection.execute(sql + " LIMIT ?", (limit,)).fetchall()
     return [_target_from_row(row) for row in rows]
 
 
@@ -566,14 +607,14 @@ def insert_snapshot(
     fetched_at: str,
     http_status: int,
     sha256: str,
-    payload: Any,
+    payload_json: str,
     license_text: str = "",
     notes: str = "",
 ) -> int:
     cursor = connection.execute(
         "INSERT INTO source_snapshots(workspace_id, source, url, fetched_at, http_status, sha256, "
         "license, payload, notes) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (workspace_id, source, url, fetched_at, http_status, sha256, license_text, json_dumps(payload), notes),
+        (workspace_id, source, url, fetched_at, http_status, sha256, license_text, payload_json, notes),
     )
     return int(cursor.lastrowid)
 
@@ -604,6 +645,24 @@ def insert_event(connection: sqlite3.Connection, event: dict[str, Any]) -> None:
     )
 
 
+def require_canonical_event_keys(connection: sqlite3.Connection, workspace_id: str) -> None:
+    row = connection.execute(
+        "SELECT id, dedupe_key, event_version FROM events WHERE workspace_id = ? "
+        "AND CASE WHEN json_valid(dedupe_key) AND typeof(event_version) = 'integer' THEN "
+        "NOT (json_type(dedupe_key) = 'array' AND json_array_length(dedupe_key) = 3 "
+        "AND json_type(dedupe_key, '$[0]') = 'text' AND json_type(dedupe_key, '$[1]') = 'text' "
+        "AND json_type(dedupe_key, '$[2]') = 'integer' AND json_extract(dedupe_key, '$[2]') = event_version) "
+        "ELSE 1 END LIMIT 1",
+        (workspace_id,),
+    ).fetchone()
+    if row is not None:
+        if type(row["event_version"]) is not int:
+            raise ValueError(f"事件 {row['id']} 的去重键 {row['dedupe_key']!r} 使用了非整数版本 "
+                             f"{row['event_version']!r}")
+        raise ValueError(f"事件 {row['id']} 的去重键 {row['dedupe_key']!r} 格式无效，"
+                         f"需要使用 [来源, 编号, {row['event_version']}]，请重建旧业务数据")
+
+
 def find_event(connection: sqlite3.Connection, workspace_id: str, dedupe_key: str) -> dict[str, Any] | None:
     row = connection.execute(
         "SELECT * FROM events WHERE workspace_id = ? AND dedupe_key = ?",
@@ -616,10 +675,12 @@ def get_event(connection: sqlite3.Connection, workspace_id: str, event_id: str) 
     row = connection.execute(
         "SELECT * FROM events WHERE workspace_id = ? AND id = ?", (workspace_id, event_id)
     ).fetchone()
-    if not row:
-        return None
+    return _event_row(row) if row is not None else None
+
+
+def _event_row(row: sqlite3.Row) -> dict[str, Any]:
     data = dict(row)
-    data["payload"] = json_loads(data["payload"], {})
+    data["payload"] = _stored_json(data, "事件", "payload", dict)
     return data
 
 
@@ -628,12 +689,7 @@ def list_events(connection: sqlite3.Connection, workspace_id: str, limit: int = 
         "SELECT * FROM events WHERE workspace_id = ? ORDER BY fetched_at DESC LIMIT ?",
         (workspace_id, limit),
     ).fetchall()
-    result = []
-    for row in rows:
-        data = dict(row)
-        data["payload"] = json_loads(data["payload"], {})
-        result.append(data)
-    return result
+    return [_event_row(row) for row in rows]
 
 
 def update_event(connection: sqlite3.Connection, workspace_id: str, event_id: str, **fields: Any) -> None:
@@ -678,10 +734,62 @@ def insert_catalog(connection: sqlite3.Connection, catalog: dict[str, Any]) -> N
     )
 
 
+class StoredRecordError(ValueError):
+    """业务记录不符合当前存储契约。"""
+
+
+class CatalogSummaryError(StoredRecordError):
+    def __init__(self, catalog_id: str, workspace_id: str) -> None:
+        self.workspace_id = workspace_id
+        super().__init__(f"目录 {catalog_id} 的 coverage.diff_counts 缺失或无效")
+
+
+def _stored_json(data: dict[str, Any], record: str, field: str, expected: type) -> Any:
+    try:
+        value = json.loads(data[field])
+    except json.JSONDecodeError as exc:
+        raise StoredRecordError(f"{record} {data['id']} 的 {field} 包含无效 JSON") from exc
+    if not isinstance(value, expected):
+        shape = "对象" if expected is dict else "列表"
+        raise StoredRecordError(f"{record} {data['id']} 的 {field} 需要 JSON {shape}")
+    return value
+
+
+def _catalog_opportunities(data: dict[str, Any]) -> list[dict[str, Any]]:
+    opportunities = _stored_json(data, "目录", "opportunities", list)
+    for index, item in enumerate(opportunities, start=1):
+        if not isinstance(item, dict) or any(not isinstance(item.get(key), str)
+                                              for key in ("target_id", "method", "start_utc", "end_utc")):
+            raise StoredRecordError(f"目录 {data['id']} 的 opportunities 第 {index} 项需要目标 ID、观测方式和起止时间")
+        if not isinstance(item.get("quality"), dict):
+            raise StoredRecordError(f"目录 {data['id']} 的 opportunities 第 {index} 项的 quality 需要对象")
+    return opportunities
+
+
+def catalog_refresh_parent(connection: sqlite3.Connection, workspace_id: str) -> dict[str, Any] | None:
+    row = connection.execute(
+        "SELECT id, opportunities FROM catalog_versions WHERE workspace_id = ? "
+        "ORDER BY generated_at DESC, rowid DESC LIMIT 1", (workspace_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    data = dict(row)
+    data["opportunities"] = _catalog_opportunities(data)
+    return data
+
+
 def _catalog_row(row: sqlite3.Row) -> dict[str, Any]:
     data = dict(row)
-    data["coverage"] = json_loads(data["coverage"], {})
-    data["opportunities"] = json_loads(data["opportunities"], [])
+    coverage = _stored_json(data, "目录", "coverage", dict)
+    data["opportunities"] = _catalog_opportunities(data)
+    failures = coverage.get("failures", [])
+    if not isinstance(failures, list) or any(not isinstance(item, dict) for item in failures):
+        raise StoredRecordError(f"目录 {data['id']} 的 coverage.failures 需要对象列表")
+    if data["parent_id"] is not None:
+        counts = coverage.get("diff_counts")
+        if not isinstance(counts, dict) or any(type(counts.get(key)) is not int for key in ("added", "removed", "changed")):
+            raise CatalogSummaryError(data["id"], data["workspace_id"])
+    data["coverage"] = coverage
     return data
 
 
@@ -701,19 +809,13 @@ def latest_catalog(connection: sqlite3.Connection, workspace_id: str) -> dict[st
     return _catalog_row(row) if row else None
 
 
-def previous_catalog(
-    connection: sqlite3.Connection, workspace_id: str, catalog: dict[str, Any]
-) -> dict[str, Any] | None:
-    parent = catalog.get("parent_id")
-    return get_catalog(connection, workspace_id, parent) if parent else None
-
-
 def list_catalogs(connection: sqlite3.Connection, workspace_id: str, limit: int = 20) -> list[dict[str, Any]]:
     rows = connection.execute(
-        "SELECT * FROM catalog_versions WHERE workspace_id = ? ORDER BY generated_at DESC, rowid DESC LIMIT ?",
+        "SELECT id, generated_at, target_count, opportunity_count FROM catalog_versions "
+        "WHERE workspace_id = ? ORDER BY generated_at DESC, rowid DESC LIMIT ?",
         (workspace_id, limit),
     ).fetchall()
-    return [_catalog_row(row) for row in rows]
+    return [dict(row) for row in rows]
 
 
 def insert_proposals(connection: sqlite3.Connection, proposals: list[dict[str, Any]]) -> None:
@@ -733,30 +835,30 @@ def insert_proposals(connection: sqlite3.Connection, proposals: list[dict[str, A
             (
                 proposal["id"],
                 proposal["workspace_id"],
-                proposal.get("catalog_version_id"),
-                proposal.get("event_id"),
+                proposal["catalog_version_id"],
+                proposal["event_id"],
                 proposal["target_id"],
                 proposal["opportunity_id"],
-                proposal.get("version", 1),
-                proposal.get("method", "range_rate"),
+                proposal["version"],
+                proposal["method"],
                 proposal["duration_s"],
-                proposal.get("setup_seconds", 0),
-                proposal.get("setup_scope", "window"),
+                proposal["setup_seconds"],
+                proposal["setup_scope"],
                 proposal["start_utc"],
                 proposal["end_utc"],
-                proposal.get("g_nats"),
-                proposal.get("g_status", "unknown"),
-                proposal.get("g_dim", 2),
-                proposal.get("u_value"),
-                proposal.get("ranking_mode", "information_needed"),
-                proposal.get("feasibility_status", "unknown"),
-                json_dumps(proposal.get("quality", {})),
-                json_dumps(proposal.get("cost", {})),
-                json_dumps(proposal.get("components", {})),
-                json_dumps(proposal.get("assumptions", [])),
-                json_dumps(proposal.get("evidence", [])),
-                proposal.get("expires_at"),
-                proposal.get("status", "active"),
+                proposal["g_nats"],
+                proposal["g_status"],
+                proposal["g_dim"],
+                proposal["u_value"],
+                proposal["ranking_mode"],
+                proposal["feasibility_status"],
+                json_dumps(proposal["quality"]),
+                json_dumps(proposal["cost"]),
+                json_dumps(proposal["components"]),
+                json_dumps(proposal["assumptions"]),
+                json_dumps(proposal["evidence"]),
+                proposal["expires_at"],
+                proposal["status"],
                 utcnow_iso(),
             ),
         )
@@ -764,8 +866,11 @@ def insert_proposals(connection: sqlite3.Connection, proposals: list[dict[str, A
 
 def _proposal_row(row: sqlite3.Row) -> dict[str, Any]:
     data = dict(row)
-    for key in ("quality", "cost", "components", "assumptions", "evidence"):
-        data[key] = json_loads(data[key], {} if key in {"quality", "cost", "components"} else [])
+    invalid = invalid_setup_field(data)
+    if invalid is not None:
+        raise StoredRecordError(f"方案 {data['id']} 的 {invalid} 缺失或无效")
+    for key, expected in (("quality", dict), ("cost", dict), ("components", dict), ("assumptions", list), ("evidence", list)):
+        data[key] = _stored_json(data, "方案", key, expected)
     return data
 
 
@@ -797,16 +902,6 @@ def list_proposals(
         params.append(limit)
     rows = connection.execute(sql, params).fetchall()
     return [_proposal_row(row) for row in rows]
-
-
-def update_proposals_status(
-    connection: sqlite3.Connection, workspace_id: str, proposal_ids: list[str], status: str
-) -> None:
-    for proposal_id in proposal_ids:
-        connection.execute(
-            "UPDATE proposals SET status = ? WHERE workspace_id = ? AND id = ?",
-            (status, workspace_id, proposal_id),
-        )
 
 
 def insert_notification(
@@ -853,6 +948,13 @@ def unread_notifications(connection: sqlite3.Connection, workspace_id: str) -> i
         (workspace_id,),
     ).fetchone()
     return int(row["n"])
+
+
+def notification_cursor(connection: sqlite3.Connection, workspace_id: str) -> int:
+    row = connection.execute(
+        "SELECT MAX(id) AS cursor FROM notifications WHERE workspace_id = ?", (workspace_id,),
+    ).fetchone()
+    return row["cursor"] if row["cursor"] is not None else 0
 
 
 def mark_notifications_read(connection: sqlite3.Connection, workspace_id: str, until_id: int) -> None:
@@ -903,8 +1005,12 @@ def get_preview(connection: sqlite3.Connection, workspace_id: str, preview_id: s
     if not row:
         return None
     data = dict(row)
-    data["diff"] = json_loads(data["diff"], {})
-    data["validation"] = json_loads(data["validation"], {})
+    try:
+        data["diff"] = _read_schedule_diff(data, "预览")
+    except ScheduleItemsError as exc:
+        data["diff"] = None
+        data["diff_error"] = str(exc)
+    data["validation"] = _schedule_json(data, "预览", "validation", dict)
     return data
 
 
@@ -919,18 +1025,72 @@ def insert_schedule_version(connection: sqlite3.Connection, version: dict[str, A
             version.get("status", "published"),
             version["actor"],
             version.get("idempotency_key"),
-            json_dumps(version.get("items", [])),
-            json_dumps(version.get("validation", {})),
-            json_dumps(version.get("diff", {})),
+            json_dumps(version["items"]),
+            json_dumps(version["validation"]),
+            json_dumps(version["diff"]),
             version["created_at"],
         ),
     )
 
 
+def invalid_setup_field(item: dict[str, Any]) -> str | None:
+    seconds = item.get("setup_seconds")
+    if type(seconds) is not int or seconds < 0:
+        return "setup_seconds"
+    if item.get("setup_scope") not in ("pre", "window"):
+        return "setup_scope"
+    return None
+
+
+class ScheduleItemsError(StoredRecordError):
+    """已保存的日程记录不满足读取契约。"""
+
+
+def _schedule_json(data: dict[str, Any], record: str, key: str, expected: type) -> Any:
+    try:
+        return _stored_json(data, record, key, expected)
+    except StoredRecordError as exc:
+        raise ScheduleItemsError(str(exc)) from exc
+
+
+def _check_schedule_item(item: Any, location: str) -> None:
+    if not isinstance(item, dict):
+        raise ScheduleItemsError(f"{location}需要任务对象")
+    if item.get("kind") not in ("task", "proposal", "reservation", "outage"):
+        raise ScheduleItemsError(f"{location}的 kind 缺失或无效")
+    for key in ("id", "start_utc", "end_utc"):
+        if not isinstance(item.get(key), str) or not item[key].strip():
+            raise ScheduleItemsError(f"{location}的 {key} 需要非空文本")
+    if item["kind"] == "proposal":
+        invalid = invalid_setup_field(item)
+        if invalid is not None:
+            raise ScheduleItemsError(f"{location}的任务 {item['id']} 的 {invalid} 缺失或无效")
+
+
+def _read_schedule_diff(data: dict[str, Any], record: str) -> dict[str, Any]:
+    diff = _schedule_json(data, record, "diff", dict)
+    location = f"{record} {data['id']} 的 diff"
+    for key in ("added", "removed", "unschedulable"):
+        if not isinstance(diff.get(key), list):
+            raise ScheduleItemsError(f"{location}.{key} 需要列表")
+    for index, item in enumerate(diff["added"], start=1):
+        _check_schedule_item(item, f"{location}.added 第 {index} 项")
+    for index, entry in enumerate(diff["removed"], start=1):
+        item = entry.get("item") if isinstance(entry, dict) else None
+        _check_schedule_item(item, f"{location}.removed 第 {index} 项")
+    if any(not isinstance(entry, dict) for entry in diff["unschedulable"]):
+        raise ScheduleItemsError(f"{location}.unschedulable 需要对象列表")
+    return diff
+
+
 def _schedule_row(row: sqlite3.Row) -> dict[str, Any]:
     data = dict(row)
-    for key in ("items", "validation", "diff"):
-        data[key] = json_loads(data[key], [] if key == "items" else {})
+    items = _schedule_json(data, "日程", "items", list)
+    for index, item in enumerate(items, start=1):
+        _check_schedule_item(item, f"日程 {data['id']} 的第 {index} 项")
+    data["items"] = items
+    data["validation"] = _schedule_json(data, "日程", "validation", dict)
+    data["diff"] = _read_schedule_diff(data, "日程")
     return data
 
 
@@ -951,12 +1111,13 @@ def latest_schedule(connection: sqlite3.Connection, workspace_id: str) -> dict[s
     return _schedule_row(row) if row else None
 
 
-def list_schedules(connection: sqlite3.Connection, workspace_id: str, limit: int = 20) -> list[dict[str, Any]]:
+def list_schedule_history(connection: sqlite3.Connection, workspace_id: str, limit: int = 20) -> list[dict[str, Any]]:
     rows = connection.execute(
-        "SELECT * FROM schedule_versions WHERE workspace_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
+        "SELECT id, status, actor, created_at FROM schedule_versions WHERE workspace_id = ? "
+        "ORDER BY created_at DESC, rowid DESC LIMIT ?",
         (workspace_id, limit),
-    ).fetchall()
-    return [_schedule_row(row) for row in rows]
+    )
+    return [dict(row) for row in rows]
 
 
 def find_schedule_by_idempotency(
@@ -975,18 +1136,6 @@ def update_preview_status(
     connection.execute(
         "UPDATE previews SET status = ? WHERE workspace_id = ? AND id = ?",
         (status, workspace_id, preview_id),
-    )
-
-
-def get_meta(connection: sqlite3.Connection, key: str, default: str = "") -> str:
-    row = connection.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
-    return str(row["value"]) if row else default
-
-
-def set_meta(connection: sqlite3.Connection, key: str, value: str) -> None:
-    connection.execute(
-        "INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        (key, value),
     )
 
 

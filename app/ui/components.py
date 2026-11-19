@@ -127,14 +127,6 @@ def hidden_fields(values: Mapping[str, Any]) -> str:
     return "".join(hidden_field(name, value) for name, value in values.items())
 
 
-def chip(text: str, tone: Literal["neutral", "ok", "warn"] = "neutral") -> str:
-    """轻量标记块（非状态语义）。"""
-    classes = f"chip chip--{tone}"
-    if tone in ("ok", "warn"):
-        classes += f" {tone}"
-    return f'<span class="{classes}">{esc(text)}</span>'
-
-
 def notice(title: str, text: str, *, tone: Literal["info", "warn"] = "warn") -> str:
     """提示块；``title`` 为加粗引导语。"""
     classes = "notice" if tone == "info" else f"notice notice--{tone}"
@@ -310,21 +302,6 @@ def field_list(rows: Sequence[tuple[str, str]], *, columns: int = 2) -> str:
     return f'<dl class="fields" data-columns="{int(columns)}">{inner}</dl>'
 
 
-def metric(label: str, value: str, *, unit: str = "", note: str = "") -> str:
-    """指标卡；``value`` 为安全 HTML 片段，单位紧随其后。"""
-    unit_html = f'<span class="metric__unit">{esc(unit)}</span>' if unit else ""
-    note_html = f'<p class="metric__note">{esc(note)}</p>' if note else ""
-    return (
-        f'<div class="metric"><span class="metric__label">{esc(label)}</span>'
-        f'<span class="metric__value">{value}{unit_html}</span>{note_html}</div>'
-    )
-
-
-def metrics(items: Sequence[str], *, columns: int = 6) -> str:
-    """指标卡容器；``items`` 为 ``metric()`` 片段序列。"""
-    return f'<div class="metrics" data-columns="{int(columns)}">{"".join(items)}</div>'
-
-
 def rules(items: Sequence[str], *, empty: str = "未记录") -> str:
     """规则/条目列表；空集合时给出可读占位文本。"""
     rendered = "".join(f"<li>{esc(item)}</li>" for item in items)
@@ -353,25 +330,6 @@ def notification_item(item: Mapping[str, Any]) -> str:
         f'<li class="notification-item"><strong class="notification-item__title">{title}</strong>'
         f'{meta}<p class="notification-item__body">{body}</p></li>'
     )
-
-
-def notification_list(
-    items: Sequence[Mapping[str, Any]],
-    *,
-    list_id: str = "notification-list",
-    empty_hint: str = "",
-) -> str:
-    """通知列表；``id`` 固定为 ``notification-list`` 供前端脚本查询。"""
-    if items:
-        inner = "".join(notification_item(item) for item in items)
-    else:
-        hint = empty_hint or "当前没有新通知；页面每 30 秒自动轮询本平台。"
-        inner = (
-            '<li class="notification-item empty-state">'
-            '<p class="empty-state__title">当前没有新通知</p>'
-            f'<p class="empty-state__hint">{esc(hint)}</p></li>'
-        )
-    return f'<ul class="notification-list" id="{esc(list_id)}">{inner}</ul>'
 
 
 def legend_items() -> tuple[tuple[str, str], ...]:
@@ -452,7 +410,6 @@ __all__ = [
     "Tone",
     "badge",
     "button",
-    "chip",
     "csrf_field",
     "empty_state",
     "esc",
@@ -462,11 +419,8 @@ __all__ = [
     "hidden_field",
     "hidden_fields",
     "legend_items",
-    "metric",
-    "metrics",
     "notice",
     "notification_item",
-    "notification_list",
     "page_head",
     "panel",
     "rules",

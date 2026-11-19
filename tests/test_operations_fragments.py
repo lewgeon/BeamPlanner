@@ -18,7 +18,7 @@ class OperationsFragmentTests(unittest.TestCase):
     def setUpClass(cls):
         cls.temp = TempV2(target_count=8)
         cls.addClassCleanup(cls.temp.cleanup)
-        cls.workspace = cls.temp.settings.default_workspace
+        cls.workspace = cls.temp.workspace
         with session(cls.temp.settings.db_path) as db:
             cls.version = latest_schedule(db, cls.workspace)["id"]
             cls.event_ids = [event["id"] for event in list_events(db, cls.workspace)]

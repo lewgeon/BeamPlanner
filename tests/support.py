@@ -17,6 +17,8 @@ from beamplanner.storage import init_db, session  # noqa: E402
 
 
 class TempV2:
+    workspace = "ws-demo"
+    user_id = "user-a"
     password = "demo123456"
 
     def __init__(self, target_count: int = 8) -> None:
@@ -32,13 +34,19 @@ class TempV2:
         )
         init_db(self.settings.db_path)
         with session(self.settings.db_path) as connection:
-            seed_workspace(connection, self.settings, target_count=target_count)
+            seed_workspace(
+                connection,
+                self.settings,
+                workspace_id=self.workspace,
+                user_id=self.user_id,
+                target_count=target_count,
+            )
             self.user = create_user(
                 connection,
-                self.settings.demo_user,
+                self.user_id,
                 self.password,
-                display_name=self.settings.demo_user,
-                user_id=self.settings.demo_user,
+                display_name=self.user_id,
+                user_id=self.user_id,
             )
 
     def cleanup(self) -> None:

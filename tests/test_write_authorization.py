@@ -22,14 +22,15 @@ class WriteAuthorizationTests(FormClient, unittest.TestCase):
         self.temp = TempV2(target_count=5)
         self.addCleanup(self.temp.cleanup)
         self.db_path = self.temp.settings.db_path
-        self.workspace = self.temp.settings.default_workspace
+        self.workspace = self.temp.workspace
         with session(self.db_path) as db:
             self.admin = create_user(db, "operator", self.temp.password, role="admin")
             self.observer = create_user(db, "observer", self.temp.password)
-            add_workspace_member(db, self.workspace, self.observer["id"])
+            add_workspace_member(db, self.workspace, self.observer["id"], role="member")
             self.new = create_user(db, "new_station", self.temp.password)
             self.empty = create_user(db, "radar", self.temp.password)
-            create_workspace(db, "empty", "空站", user_id=self.empty["id"], role="owner", simulation=True)
+            create_workspace(db, "empty", "空站", simulation=True)
+            add_workspace_member(db, "empty", self.empty["id"], role="owner")
         test = self
         class Handler(BeamHandler):
             def _current_user(self, db):

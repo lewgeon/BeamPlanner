@@ -5,8 +5,8 @@ import unittest
 
 from tests.support import ROOT  # noqa: F401
 
-from beamplanner.gain import analytic_case, compute_gain
-from beamplanner.utility import compute_utility, validate_policy
+from beamplanner.gain import compute_gain, covariance_from_prior
+from beamplanner.utility import compute_utility, prepare_policy
 
 POLICY = {
     "version": "test",
@@ -22,7 +22,7 @@ POLICY = {
 
 class GainUtilityTests(unittest.TestCase):
     def test_analytic_gain_is_ln_101(self) -> None:
-        result = analytic_case()
+        result = compute_gain([[10000.0, 0.0], [0.0, 1.0]], [[100.0, 0.0], [0.0, 0.01]])
         self.assertEqual(result.status, "known")
         self.assertAlmostEqual(result.g_nats, math.log(101), places=10)
         self.assertAlmostEqual(result.area_ratio, 1 / 101, places=10)
@@ -44,7 +44,7 @@ class GainUtilityTests(unittest.TestCase):
             remaining_seconds=86400,
             duration_s=300,
             setup_s=480,
-            policy=POLICY,
+            policy=prepare_policy(POLICY),
         )
         long = compute_utility(
             g_nats=math.log(101),
@@ -52,7 +52,7 @@ class GainUtilityTests(unittest.TestCase):
             remaining_seconds=86400,
             duration_s=1800,
             setup_s=480,
-            policy=POLICY,
+            policy=prepare_policy(POLICY),
         )
         self.assertEqual(short.status, "known")
         self.assertGreater(short.value, long.value)
@@ -65,15 +65,29 @@ class GainUtilityTests(unittest.TestCase):
             remaining_seconds=86400,
             duration_s=900,
             setup_s=480,
-            policy=POLICY,
+            policy=prepare_policy(POLICY),
         )
         self.assertEqual(result.status, "unknown")
         self.assertIsNone(result.value)
         self.assertTrue(result.unknown)
 
+    def test_policy_names_each_missing_weight_and_reference_even_when_zero(self):
+        for section in ("weights", "refs"):
+            for key in POLICY[section]:
+                with self.subTest(key=key), self.assertRaisesRegex(ValueError, f"缺少.*{key}"):
+                    prepare_policy({**POLICY, section: {k: v for k, v in POLICY[section].items() if k != key}})
+        self.assertEqual(prepare_policy(POLICY).weights["w_e"], 0)
+
+    def test_prior_distinguishes_explicit_zero_correlation_from_missing(self):
+        prior = {"sigma_range_m": 10, "sigma_range_rate_mps": 2}
+        self.assertIsNone(covariance_from_prior(prior))
+        self.assertIsNone(covariance_from_prior({**prior, "correlation": "unknown"}))
+        self.assertIsNone(covariance_from_prior({**prior, "correlation": False}))
+        self.assertEqual(covariance_from_prior({**prior, "correlation": 0}), [[100, 0], [0, 4]])
+
     def test_policy_rejects_bad_weights(self) -> None:
         with self.assertRaises(ValueError):
-            validate_policy({**POLICY, "weights": {"w_g": 0.0, "w_u": 0.2, "w_t": 0.8, "w_e": 0, "w_c": 0}})
+            prepare_policy({**POLICY, "weights": {"w_g": 0.0, "w_u": 0.2, "w_t": 0.8, "w_e": 0, "w_c": 0}})
 
 
 if __name__ == "__main__":

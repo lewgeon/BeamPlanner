@@ -1,20 +1,17 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterator
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from .models import Window
-from .utils import parse_iso
 
 AU_METERS = 149_597_870_700.0
 EARTH_RADIUS_M = 6_371_000.0
 OBLIQUITY = math.radians(23.4392911)
 J2000 = datetime(2000, 1, 1, 12, tzinfo=timezone.utc)
-
-
-def _julian_date(value: datetime) -> float:
-    return 2451545.0 + (value - J2000).total_seconds() / 86400.0
 
 
 def _kepler(m_rad: float, e: float) -> float:
@@ -37,12 +34,19 @@ def earth_equatorial(value: datetime) -> list[float]:
     return _ecliptic_to_equatorial([radius * math.cos(mean_longitude), radius * math.sin(mean_longitude), 0.0])
 
 
-def station_equatorial(value: datetime, profile: dict[str, Any]) -> list[float]:
+def _station_parameters(profile: dict[str, Any]) -> tuple[float, float, float]:
     station = profile["station"]
     lat = math.radians(float(station["latitude_deg"]))
     lon = math.radians(float(station["longitude_deg"]))
-    altitude = float(station.get("altitude_m", 0.0))
-    radius = (EARTH_RADIUS_M + altitude) / AU_METERS
+    altitude = station["altitude_m"]
+    return lat, lon, (EARTH_RADIUS_M + altitude) / AU_METERS
+
+
+def station_equatorial(value: datetime, profile: dict[str, Any]) -> list[float]:
+    return _station_position(value, *_station_parameters(profile))
+
+
+def _station_position(value: datetime, lat: float, lon: float, radius: float) -> list[float]:
     days = (value - J2000).total_seconds() / 86400.0
     gmst = math.radians(280.46061837 + 360.98564736629 * days)
     theta = gmst + lon
@@ -53,8 +57,8 @@ def station_equatorial(value: datetime, profile: dict[str, Any]) -> list[float]:
     ]
 
 
-def target_equatorial(value: datetime, target: dict[str, Any]) -> list[float] | None:
-    elements = target.get("elements") or {}
+def _orbit_parameters(target: dict[str, Any]) -> tuple[float, ...] | None:
+    elements = target.get("elements")
     try:
         a = float(elements["a_au"])
         e = float(elements["e"])
@@ -67,6 +71,16 @@ def target_equatorial(value: datetime, target: dict[str, Any]) -> list[float] | 
     if a <= 0 or e < 0 or e >= 1:
         return None
     period_days = 365.2568983 * a**1.5
+    return a, e, inc, raan, argp, m0, period_days
+
+
+def target_equatorial(value: datetime, target: dict[str, Any]) -> list[float] | None:
+    orbit = _orbit_parameters(target)
+    return None if orbit is None else _target_position(value, orbit)
+
+
+def _target_position(value: datetime, orbit: tuple[float, ...]) -> list[float]:
+    a, e, inc, raan, argp, m0, period_days = orbit
     days = (value - J2000).total_seconds() / 86400.0
     mean_anomaly = (m0 + 2.0 * math.pi * days / period_days) % (2.0 * math.pi)
     eccentric = _kepler(mean_anomaly, e)
@@ -105,8 +119,13 @@ def visibility(
     target_position = target_equatorial(value, target)
     if target_position is None:
         return None
-    earth_position = earth or earth_equatorial(value)
-    station_position = station or station_equatorial(value, profile)
+    earth_position = earth_equatorial(value) if earth is None else earth
+    station_position = station_equatorial(value, profile) if station is None else station
+    return _visibility(target_position, earth_position, station_position, profile["station"])
+
+
+def _visibility(target_position: list[float], earth_position: list[float],
+                station_position: list[float], station_section: dict[str, Any]) -> dict[str, Any] | None:
     topocentric = _sub(target_position, earth_position)
     topocentric = _sub(topocentric, station_position)
     range_au = _norm(topocentric)
@@ -114,17 +133,67 @@ def visibility(
         return None
     up = _norm(station_position)
     altitude = math.degrees(math.asin(max(-1.0, min(1.0, _dot(topocentric, station_position) / (range_au * up)))))
-    station_section = profile["station"]
-    visible = (
-        altitude >= float(station_section.get("min_elevation_deg", 15.0))
-        and range_au <= float(station_section.get("max_range_au", 0.5))
-    )
+    min_elevation_deg = station_section["min_elevation_deg"]
+    max_range_au = station_section["max_range_au"]
+    visible = altitude >= min_elevation_deg and range_au <= max_range_au
     return {"visible": visible, "altitude_deg": altitude, "range_au": range_au}
 
 
-def _times(start: datetime, end: datetime, step_s: int) -> list[datetime]:
+@dataclass
+class VisibleSegments:
+    start: datetime | None = None
+    max_el: float = 0.0
+    min_range: float = 0.0
+    segments: list[tuple[datetime, datetime, float, float]] = field(default_factory=list)
+
+    def add(self, at: datetime, state: dict[str, Any] | None) -> None:
+        if state is None or not state["visible"]:
+            self.close(at)
+        elif self.start is None:
+            self.start = at
+            self.max_el = state["altitude_deg"]
+            self.min_range = state["range_au"]
+        else:
+            self.max_el = max(self.max_el, state["altitude_deg"])
+            self.min_range = min(self.min_range, state["range_au"])
+
+    def close(self, at: datetime) -> None:
+        if self.start is not None:
+            self.segments.append((self.start, at, self.max_el, self.min_range))
+            self.start = None
+
+
+def _times(start: datetime, end: datetime, step_s: int) -> Iterator[datetime]:
     count = int((end - start).total_seconds() // step_s)
-    return [start + timedelta(seconds=index * step_s) for index in range(count + 1)]
+    for index in range(count + 1):
+        yield start + timedelta(seconds=index * step_s)
+
+
+def _scan_segments(targets: list[dict[str, Any]], profile: dict[str, Any], start: datetime,
+                   end: datetime, step_s: int) -> list[VisibleSegments]:
+    tracks = [VisibleSegments() for _ in targets]
+    active = [(orbit, track) for target, track in zip(targets, tracks)
+              if (orbit := _orbit_parameters(target)) is not None]
+    if active:
+        station = profile["station"]
+        station_parameters = _station_parameters(profile)
+        for value in _times(start, end, step_s):
+            earth = earth_equatorial(value)
+            position = _station_position(value, *station_parameters)
+            for orbit, track in active:
+                track.add(value, _visibility(_target_position(value, orbit), earth, position, station))
+        for _, track in active:
+            track.close(end)
+    return tracks
+
+
+def coarse_windows_for_targets(targets: list[dict[str, Any]], profile: dict[str, Any], start: datetime,
+                               end: datetime, step_s: int) -> list[list[Window]]:
+    return [
+        [Window(first, last, elevation, distance, step_s)
+         for first, last, elevation, distance in track.segments if last > first]
+        for track in _scan_segments(targets, profile, start, end, step_s)
+    ]
 
 
 def coarse_windows(
@@ -134,50 +203,24 @@ def coarse_windows(
     end: datetime,
     step_s: int = 3600,
 ) -> list[Window]:
-    times = _times(start, end, step_s)
-    windows: list[Window] = []
-    active = False
-    window_start = start
-    max_el = 0.0
-    min_range = float("inf")
-    for value in times:
-        earth = earth_equatorial(value)
-        station = station_equatorial(value, profile)
-        state = visibility(value, target, profile, earth=earth, station=station)
-        visible = bool(state and state["visible"])
-        if visible and not active:
-            active = True
-            window_start = value
-            max_el = state["altitude_deg"]
-            min_range = state["range_au"]
-        elif visible and active:
-            max_el = max(max_el, state["altitude_deg"])
-            min_range = min(min_range, state["range_au"])
-        elif not visible and active:
-            if (value - window_start).total_seconds() > 0:
-                windows.append(
-                    Window(
-                        start=window_start,
-                        end=value,
-                        max_elevation_deg=max_el,
-                        min_range_au=min_range,
-                        coarse_step_s=step_s,
-                    )
-                )
-            active = False
-            max_el = 0.0
-            min_range = float("inf")
-    if active and (end - window_start).total_seconds() > 0:
-        windows.append(
-            Window(
-                start=window_start,
-                end=end,
-                max_elevation_deg=max_el,
-                min_range_au=min_range,
-                coarse_step_s=step_s,
-            )
-        )
-    return windows
+    """按粗筛步长扫描区间，得到连续可见时间段的窗口列表。
+
+    逐点计算地球与台站位置及目标可见性，把连续可见的采样点合并成窗口，并在
+    窗口内累计最大仰角与最小距离。窗口边界取在采样点上，精度受 step_s 限制，
+    需要后续 refine_window 细化。末尾仍可见时窗口延伸到 end；只保留时长为正
+    的窗口。visibility 返回 None 时按不可见处理，不抛错。
+
+    Args:
+        target: 目标字典，含轨道根数。
+        profile: 设备配置，提供站址与最低仰角、最大测距。
+        start: 扫描起点。
+        end: 扫描终点。
+        step_s: 粗筛步长（秒），默认 3600。
+
+    Returns:
+        Window 列表，按时间先后排列；区间内没有可见时段时返回空列表。
+    """
+    return coarse_windows_for_targets([target], profile, start, end, step_s)[0]
 
 
 def refine_window(
@@ -188,32 +231,28 @@ def refine_window(
     annual_end: datetime,
     step_s: int = 60,
 ) -> Window:
+    """把粗筛窗口细化为起止时刻更准、步长更小的可见窗口。
+
+    在粗筛窗口前后各扩展一个粗筛步长的范围内，按 step_s 重新逐点判断可见性，
+    把连续可见时间合并成若干段，再选出与粗筛窗口重叠且最长的一段。扩展前后
+    边界是为了抵消粗筛按步长取整造成的起点、终点误差。
+
+    Args:
+        window: 粗筛得到的可见窗口。
+        target: 目标字典，含轨道根数。
+        profile: 设备配置，提供站址与最低仰角、最大测距。
+        annual_start: 普查区间起点，细化搜索不得早于它。
+        annual_end: 普查区间终点，细化搜索不得晚于它。
+        step_s: 细化步长（秒），默认 60。
+
+    Returns:
+        细化后的 Window：写入新的起止时刻与 refined_step_s，保留原窗口的
+        coarse_step_s、method 与 quality。若区间内找不到可见段，原样返回
+        输入窗口，不抛错。
+    """
     search_start = max(annual_start, window.start - timedelta(seconds=window.coarse_step_s))
     search_end = min(annual_end, window.end + timedelta(seconds=window.coarse_step_s))
-    times = _times(search_start, search_end, step_s)
-    segments: list[tuple[datetime, datetime, float, float]] = []
-    active = False
-    seg_start = search_start
-    max_el = 0.0
-    min_range = float("inf")
-    for value in times:
-        earth = earth_equatorial(value)
-        station = station_equatorial(value, profile)
-        state = visibility(value, target, profile, earth=earth, station=station)
-        visible = bool(state and state["visible"])
-        if visible and not active:
-            active = True
-            seg_start = value
-            max_el = state["altitude_deg"]
-            min_range = state["range_au"]
-        elif visible and active:
-            max_el = max(max_el, state["altitude_deg"])
-            min_range = min(min_range, state["range_au"])
-        elif not visible and active:
-            segments.append((seg_start, value, max_el, min_range))
-            active = False
-    if active:
-        segments.append((seg_start, search_end, max_el, min_range))
+    segments = _scan_segments([target], profile, search_start, search_end, step_s)[0].segments
     if not segments:
         return window
     overlapping = [
@@ -229,17 +268,4 @@ def refine_window(
         refined_step_s=step_s,
         method=window.method,
         quality=window.quality,
-    )
-
-
-def parse_window(value: dict[str, Any]) -> Window:
-    return Window(
-        start=parse_iso(value["start_utc"]),
-        end=parse_iso(value["end_utc"]),
-        max_elevation_deg=float(value.get("max_elevation_deg", 0.0)),
-        min_range_au=float(value.get("min_range_au", 0.0)),
-        coarse_step_s=int(value.get("coarse_step_s", 3600)),
-        refined_step_s=value.get("refined_step_s"),
-        method=value.get("method", "range_rate"),
-        quality=value.get("quality", {}),
     )

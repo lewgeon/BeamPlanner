@@ -12,6 +12,8 @@ from beamplanner.config import PROJECT_ROOT, load_equipment
 from beamplanner.demo import synthetic_target
 from beamplanner.live_event import build_event_from_target
 from beamplanner.models import Window
+from beamplanner.quality import prepare_physical
+from beamplanner.utility import prepare_policy
 from beamplanner.proposals import build_proposal, setup_plan
 from beamplanner.schedule import validate_items
 from beamplanner.storage import get_proposal, insert_proposals, latest_profile, list_targets, session
@@ -46,6 +48,8 @@ def _proposal(profile: dict, target: dict, seconds: int = 600, workspace: str = 
         workspace_id=workspace,
         profile=profile,
         target=target,
+        physical=prepare_physical(target["physical"]),
+        policy=prepare_policy(profile["policy"]),
         window=window,
         duration_s=300,
         catalog_version_id=None,
@@ -224,7 +228,7 @@ class SetupPersistenceTests(unittest.TestCase):
 
     def test_proposal_setup_fields_round_trip(self) -> None:
         with session(self.temp.settings.db_path) as connection:
-            workspace = self.temp.settings.default_workspace
+            workspace = self.temp.workspace
             profile = latest_profile(connection, workspace)
             target = next(
                 item for item in list_targets(connection, 2)

@@ -7,7 +7,7 @@ import sqlite3
 from copy import deepcopy
 from typing import Any, Mapping
 
-from beamplanner.storage import audit, get_workspace, is_member, latest_profile, save_profile, write_transaction
+from beamplanner.storage import audit, get_workspace, is_member, latest_profile_for_edit, save_profile, write_transaction
 from beamplanner.events import reassess_workspace_events
 
 from .equipment_fields import can_edit_equipment, parse_equipment_form
@@ -32,7 +32,7 @@ def save_equipment_edit(connection: sqlite3.Connection, workspace_id: str, base_
     with write_transaction(connection):
         if not is_member(connection, workspace_id, actor):
             raise PermissionError("当前用户不属于该工作区")
-        profile = latest_profile(connection, workspace_id)
+        profile = latest_profile_for_edit(connection, workspace_id)
         if not can_edit_equipment(get_workspace(connection, workspace_id), profile):
             raise PermissionError("该工作区的设备配置只读")
         if not base_version or base_version != profile["identity"]["version"]:
@@ -40,8 +40,9 @@ def save_equipment_edit(connection: sqlite3.Connection, workspace_id: str, base_
         updated = deepcopy(profile)
         changes = []
         for field, value in parse_equipment_form(form).items():
-            if value != profile[field.group].get(field.key):
-                updated[field.group][field.key] = value
+            current = profile.get(field.group, {}).get(field.key)
+            if value != current or isinstance(current, bool) or (field.integer and type(current) is not int):
+                updated.setdefault(field.group, {})[field.key] = value
                 changes.append(field.label)
         if changes:
             updated["identity"]["version"] = _next_version(connection, workspace_id, profile["identity"]["id"])

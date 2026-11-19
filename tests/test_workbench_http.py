@@ -1,6 +1,7 @@
 """Exercise the equipment → catalogue → proposal transition through actual HTTP forms."""
 from __future__ import annotations
 
+import json
 import threading
 import unittest
 from http.server import ThreadingHTTPServer
@@ -10,7 +11,8 @@ from tests.support import TempV2
 from tests.test_ui_workbench import _Doc
 from tests.http_forms import FormClient
 from app.server import BeamHandler
-from beamplanner.storage import latest_catalog, latest_schedule, list_proposals, session
+from beamplanner.events import ingest_event, load_fixture_events
+from beamplanner.storage import latest_catalog, latest_profile, latest_schedule, list_proposals, session
 
 
 class WorkbenchHTTPTests(FormClient, unittest.TestCase):
@@ -26,7 +28,7 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
         worker.start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
-        self.workspace = self.temp.settings.default_workspace
+        self.workspace = self.temp.workspace
         self.assertEqual(self.sign_in(self.temp.user["username"], self.temp.password)[0], 303)
 
     def test_account_return_links_are_local_and_scoped_to_current_membership(self):
@@ -49,6 +51,129 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
         status, redirect, _ = self.request("/actions/account_name", fields)
         self.assertEqual(status, 303)
         self.assertEqual(parse_qs(urlsplit(redirect).query)["return_to"], [origin])
+
+    def test_legacy_profile_can_be_repaired_by_entering_explicit_zero_altitude(self):
+        with session(self.temp.settings.db_path) as db:
+            profile = latest_profile(db, self.workspace)
+            del profile["station"]["altitude_m"]
+            profile["constraints"]["setup_seconds"] = float(profile["constraints"]["setup_seconds"])
+            db.execute("UPDATE equipment_profiles SET payload=? WHERE workspace_id=?",
+                       (json.dumps(profile), self.workspace))
+
+        status, _, page = self.request("/")
+        self.assertEqual(status, 422)
+        self.assertIn("海拔", page)
+        edit_url = next(a.attrs["href"] for a in _Doc(page).tags("a") if a.deep_text() == "打开设备配置")
+        status, _, page = self.request(edit_url)
+        self.assertEqual(status, 200)
+        editor = next(f for f in _Doc(page).tags("form") if f.attrs.get("action") == "/actions/update_equipment")
+        values = {n.attrs["name"]: n.attrs.get("value", "") for n in editor.walk() if n.tag == "input"}
+        self.assertEqual(values["altitude_m"], "")
+        self.assertEqual(self.request("/actions/update_equipment", values)[0], 422)
+        self.assertEqual(self.request("/actions/update_equipment", {**values, "altitude_m": "0"})[0], 303)
+        with session(self.temp.settings.db_path) as db:
+            saved = latest_profile(db, self.workspace)
+            self.assertEqual(saved["station"]["altitude_m"], 0)
+            self.assertIs(type(saved["constraints"]["setup_seconds"]), int)
+
+    def test_unnamed_target_flows_through_event_and_schedule_fragments(self):
+        event = load_fixture_events(self.temp.settings.fixture_dir / "events.json")[0]
+        target_id = "tgt-unnamed-test"
+        event["key"] = "unnamed-test"
+        event["target"]["id"] = target_id
+        event["target"]["canonical_id"] = None
+        del event["target"]["name"]
+        with session(self.temp.settings.db_path) as db:
+            result = ingest_event(db, workspace_id=self.workspace, profile=latest_profile(db, self.workspace),
+                                  event=event)
+            event_id = result["event_id"]
+            candidate = list_proposals(db, self.workspace, event_id=event_id)[0]
+        query = urlencode({"workspace": self.workspace, "event": event_id})
+        for path in ("/?tab=events&" + query, "/api/operations/events?region=inspector&" + query):
+            status, _, html = self.request(path)
+            self.assertEqual(status, 200)
+            self.assertIn("未命名目标", html)
+            self.assertNotIn(target_id, html)
+            self.assertIn(candidate["id"], html)
+        notice = self.request("/api/notifications?" + urlencode({"workspace": self.workspace}))[2]
+        self.assertIn("未命名目标", notice)
+        self.assertNotIn(target_id, notice)
+
+        fields = {"workspace": self.workspace, "csrf": self.csrf_at("/")}
+        status, preview_url, _ = self.request("/actions/preview", {**fields, "proposal_id": candidate["id"]})
+        self.assertEqual(status, 303)
+        preview_id = parse_qs(urlsplit(preview_url).query)["preview"][0]
+        status, _, html = self.request(preview_url)
+        self.assertEqual(status, 200)
+        self.assertIn("未命名任务", html)
+        self.assertNotIn(target_id, html)
+        self.assertIn(f'name="csrf" value="{fields["csrf"]}"', html)
+        fragment_url = "/api/operations/schedule?" + urlencode({"workspace": self.workspace, "preview": preview_id})
+        status, _, fragment = self.request(fragment_url)
+        self.assertEqual(status, 200)
+        self.assertIn(f"preview={preview_id}", fragment)
+        self.assertNotIn("disabled", _Doc(html).by_class("op-confirm")[0].walk()[-1].attrs)
+        with session(self.temp.settings.db_path) as db:
+            original_diff = db.execute("SELECT diff FROM previews WHERE id=?", (preview_id,)).fetchone()[0]
+        complete = json.loads(original_diff)
+        missing_unschedulable = {key: value for key, value in complete.items() if key != "unschedulable"}
+        bad_added = {**complete, "added": [{"kind": "task"}]}
+        for invalid, field in (({}, "diff.added"), ({**complete, "unschedulable": ["旧文本"]}, "diff.unschedulable"),
+                               (missing_unschedulable, "diff.unschedulable"), (bad_added, "第 1 项的 id")):
+            with self.subTest(invalid=invalid):
+                with session(self.temp.settings.db_path) as db:
+                    db.execute("UPDATE previews SET diff=? WHERE id=?", (json.dumps(invalid), preview_id))
+                invalid_page = self.request(preview_url)[2]
+                self.assertIn("变更明细无法读取", invalid_page)
+                self.assertIn(field, invalid_page)
+                self.assertIn("disabled", _Doc(invalid_page).by_class("op-confirm")[0].walk()[-1].attrs)
+        with session(self.temp.settings.db_path) as db:
+            db.execute("UPDATE previews SET diff=? WHERE id=?", (original_diff, preview_id))
+        status, _, _ = self.request("/actions/confirm", {**fields, "preview_id": preview_id,
+                                                        "idempotency_key": "unnamed-test"})
+        self.assertEqual(status, 303)
+        with session(self.temp.settings.db_path) as db:
+            version = latest_schedule(db, self.workspace)
+            item = next(item for item in version["items"] if item.get("proposal_id") == candidate["id"])
+            self.assertEqual((item["label"], item["setup_seconds"], item["setup_scope"]),
+                             ("未命名任务", candidate["setup_seconds"], candidate["setup_scope"]))
+        for path in ("/?tab=schedule", "/api/operations/schedule?workspace=" + self.workspace):
+            status, _, html = self.request(path)
+            self.assertEqual(status, 200)
+            self.assertIn("未命名任务", html)
+            self.assertNotIn(target_id, html)
+
+        with session(self.temp.settings.db_path) as db:
+            del item["setup_scope"]
+            db.execute("UPDATE schedule_versions SET items=? WHERE id=?", (json.dumps(version["items"]), version["id"]))
+        for path in ("/?tab=schedule", "/api/operations/schedule?workspace=" + self.workspace):
+            status, _, body = self.request(path)
+            self.assertEqual(status, 422)
+            self.assertIn(version["id"], body)
+            self.assertIn("setup_scope", body)
+
+    def test_catalog_summary_failure_can_be_rebuilt_from_the_error_page(self):
+        fields = {"workspace": self.workspace, "csrf": self.csrf_at("/")}
+        self.assertEqual(self.request("/actions/survey", fields)[0], 303)
+        with session(self.temp.settings.db_path) as db:
+            revision = latest_catalog(db, self.workspace)
+            coverage = revision["coverage"]
+            del coverage["diff_counts"]
+            db.execute("UPDATE catalog_versions SET coverage=? WHERE id=?", (json.dumps(coverage), revision["id"]))
+        query = urlencode({"workspace": self.workspace, "catalog": revision["id"]})
+        status, _, page = self.request("/?tab=catalog&" + query)
+        self.assertEqual(status, 422)
+        self.assertIn(revision["id"], page)
+        self.assertIn("coverage.diff_counts", page)
+        self.assertEqual(self.request("/api/catalog/results?" + query)[0], 422)
+        rebuild = next(node for node in _Doc(page).tags("form") if node.attrs["action"] == "/actions/survey")
+        payload = {node.attrs["name"]: node.attrs["value"] for node in rebuild.walk() if node.tag == "input"}
+        self.assertEqual(payload, fields)
+        self.assertEqual(self.request(rebuild.attrs["action"], payload)[0], 303)
+        with session(self.temp.settings.db_path) as db:
+            newest = latest_catalog(db, self.workspace)
+            self.assertEqual(newest["parent_id"], revision["id"])
+            self.assertEqual(newest["coverage"]["diff_counts"], {"added": 0, "changed": 0, "removed": 0})
 
     def test_edit_uses_form_units_invalidates_open_preview_and_builds_new_catalogue(self):
         ok, _, home = self.request("/")

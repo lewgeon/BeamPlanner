@@ -4,8 +4,9 @@ from datetime import datetime
 from typing import Any
 
 from .ephemeris import coarse_windows, refine_window
-from .models import Window
+from .models import Window, target_label
 from .proposals import setup_plan
+from .quality import prepare_physical
 from .utils import iso, utcnow
 
 _ORBIT_KEYS = ("a_au", "e", "i_deg", "raan_deg", "argp_deg", "mean_anomaly_deg")
@@ -38,39 +39,8 @@ def _require_physical(target: dict[str, Any]) -> None:
     physical = target.get("physical")
     if not isinstance(physical, dict) or not physical:
         raise ValueError("目标缺少物理参数：physical 为空")
-    try:
-        diameter = float(physical["diameter_km"])
-        albedo = float(physical["albedo"])
-    except (KeyError, TypeError, ValueError):
-        raise ValueError("目标缺少有效直径或反照率：diameter_km、albedo") from None
-    if diameter <= 0 or not 0 < albedo <= 1:
+    if not prepare_physical(physical).usable_for_event:
         raise ValueError("目标物理参数无效：diameter_km 需大于 0，albedo 需在 (0, 1] 内")
-
-
-def _duration_floor(profile: dict[str, Any]) -> tuple[int, int]:
-    """从设备约束中取出准备时长与最短积分时长。
-
-    setup_seconds: 每次开机准备时间
-    floor_seconds: 取设备连续观测上限与方案候选最短时长（_SHORTEST_PROPOSAL_SECONDS）的较小值，避免把不可能达成的时长当成窗口门槛。完整可行性仍由方案层按 300/900/1800 逐档尝试。
-
-    Args:
-        profile: 设备配置，constraints 中须含 setup_seconds 与 max_continuous_seconds。
-
-    Returns:
-        (准备时长秒数, 最短积分时长秒数)。
-
-    Raises:
-        ValueError: constraints 缺失、两个字段缺失或不是整数，或 setup_seconds 为负、max_continuous_seconds 不为正。
-    """
-    constraints = profile.get("constraints") or {}
-    try:
-        setup_seconds = int(constraints["setup_seconds"])
-        max_continuous = int(constraints["max_continuous_seconds"])
-    except (KeyError, TypeError, ValueError):
-        raise ValueError("设备配置缺少 setup_seconds 或 max_continuous_seconds") from None
-    if setup_seconds < 0 or max_continuous <= 0:
-        raise ValueError("设备配置的 setup_seconds 或 max_continuous_seconds 取值无效")
-    return setup_seconds, min(_SHORTEST_PROPOSAL_SECONDS, max_continuous)
 
 
 def _best_window(windows: list[Window]) -> Window:
@@ -122,8 +92,16 @@ def build_event_from_target(
         raise ValueError("粗筛与细化步长必须为正整数")
     _require_orbit(target)
     _require_physical(target)
-    _, floor_seconds = _duration_floor(profile)
-    setup_seconds, setup_scope = setup_plan(profile, target)
+    try:
+        max_continuous_seconds = profile["constraints"]["max_continuous_seconds"]
+        setup_seconds, setup_scope = setup_plan(profile, target)
+        if setup_seconds < 0 or max_continuous_seconds <= 0:
+            raise ValueError("设备配置的准备时间或连续观测上限取值无效")
+    except KeyError as exc:
+        raise ValueError(f"设备配置缺少观测约束：{exc.args[0]}") from None
+    except TypeError as exc:
+        raise ValueError("设备配置的准备时间和连续观测上限需要整数秒") from exc
+    floor_seconds = min(_SHORTEST_PROPOSAL_SECONDS, max_continuous_seconds)
     required_seconds = (
         floor_seconds if setup_scope == "pre" else setup_seconds + floor_seconds
     )
@@ -131,7 +109,7 @@ def build_event_from_target(
     windows = coarse_windows(target, profile, start, end, coarse_step_s)
     if not windows:
         raise ValueError(
-            f"{target.get('name') or target['id']} 在 {iso(start)} 至 {iso(end)} 内没有可见窗口；"
+            f"{target_label(target.get('name'), target['id'])} 在 {iso(start)} 至 {iso(end)} 内没有可见窗口；"
             "可扩大搜索区间，或检查设备最低仰角与最大测距"
         )
     window = refine_window(_best_window(windows), target, profile, start, end, refine_step_s)
@@ -143,12 +121,12 @@ def build_event_from_target(
             f"不足 {required_seconds} 秒"
         )
 
-    station = profile.get("station") or {}
+    station = profile["station"]
     try:
         reference = {
             "latitude_deg": float(station["latitude_deg"]),
             "longitude_deg": float(station["longitude_deg"]),
-            "altitude_m": float(station.get("altitude_m", 0.0)),
+            "altitude_m": station["altitude_m"],
         }
     except (KeyError, TypeError, ValueError):
         raise ValueError(
@@ -156,8 +134,6 @@ def build_event_from_target(
         ) from None
 
     target_payload = dict(target)
-    target_payload.setdefault("canonical_id", target_payload["id"])
-    target_payload.setdefault("name", target_payload["id"])
     target_payload.setdefault("source", "synthetic")
     target_payload["is_synthetic"] = True
     now = iso(utcnow())

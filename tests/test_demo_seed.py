@@ -16,11 +16,15 @@ from beamplanner.storage import (
     latest_profile,
     latest_schedule,
     list_events,
+    list_proposals,
     session,
 )
 
 
 class SeedWithoutEventFixtureTests(unittest.TestCase):
+    workspace = "ws-demo"
+    user_id = "user-a"
+
     def setUp(self) -> None:
         self.directory = Path(tempfile.mkdtemp(prefix="beamplanner-seed-"))
         base = load_settings()
@@ -40,23 +44,66 @@ class SeedWithoutEventFixtureTests(unittest.TestCase):
 
     def test_missing_event_fixture_does_not_block_seed(self) -> None:
         with session(self.settings.db_path) as connection:
-            summary = seed_workspace(connection, self.settings, target_count=4)
+            summary = seed_workspace(
+                connection,
+                self.settings,
+                workspace_id=self.workspace,
+                user_id=self.user_id,
+                target_count=4,
+            )
 
         self.assertEqual(summary["event_fixture"], "missing")
-        self.assertEqual(summary["backfill_events"], 0)
+        self.assertEqual(summary["backfill_events_added"], 0)
         self.assertIsNotNone(summary["catalog"])
 
         with session(self.settings.db_path) as connection:
-            workspace = self.settings.default_workspace
+            workspace = self.workspace
             self.assertEqual(list_events(connection, workspace), [])
             self.assertIsNotNone(latest_profile(connection, workspace))
             self.assertIsNotNone(latest_catalog(connection, workspace))
             self.assertIsNotNone(latest_schedule(connection, workspace))
 
+    def test_zero_new_targets_keeps_fixture_targets_in_the_survey(self) -> None:
+        settings = replace(self.settings, fixture_dir=load_settings().fixture_dir)
+        with session(settings.db_path) as connection:
+            summary = seed_workspace(connection, settings, workspace_id=self.workspace,
+                                     user_id=self.user_id, target_count=0)
+            catalog = latest_catalog(connection, self.workspace)
+        self.assertEqual(summary["backfill_events_added"], 2)
+        self.assertEqual(summary["targets"], 2)
+        self.assertEqual(catalog["target_count"], 2)
+
+    def test_seed_rerun_reports_actual_counts_and_the_existing_catalog(self) -> None:
+        settings = replace(self.settings, fixture_dir=load_settings().fixture_dir)
+        with session(settings.db_path) as connection:
+            args = dict(workspace_id=self.workspace, user_id=self.user_id)
+            first = seed_workspace(connection, settings, **args, target_count=8)
+            self.assertGreater(first["opportunities"], 0)
+            self.assertGreater(first["proposals"], 0)
+            self.assertEqual(first["backfill_events_added"], 2)
+            catalog = latest_catalog(connection, self.workspace)
+            expected_catalog_proposals = list_proposals(connection, self.workspace, catalog["id"])
+            self.assertGreater(len(list_proposals(connection, self.workspace)), len(expected_catalog_proposals))
+            for with_catalog in (True, False):
+                with self.subTest(with_catalog=with_catalog):
+                    result = seed_workspace(connection, settings, **args, target_count=1, with_catalog=with_catalog)
+                    self.assertEqual(result["targets"], connection.execute("SELECT count(*) FROM targets").fetchone()[0])
+                    self.assertGreater(result["targets"], 1)
+                    self.assertEqual(result["catalog"], catalog["id"])
+                    self.assertEqual(result["opportunities"], catalog["opportunity_count"])
+                    self.assertEqual(result["proposals"], len(expected_catalog_proposals))
+                    self.assertEqual(result["backfill_events_added"], 0)
+
     def test_seeded_equipment_payload_is_profile_shaped(self) -> None:
         with session(self.settings.db_path) as connection:
-            seed_workspace(connection, self.settings, target_count=4)
-            profile = latest_profile(connection, self.settings.default_workspace)
+            seed_workspace(
+                connection,
+                self.settings,
+                workspace_id=self.workspace,
+                user_id=self.user_id,
+                target_count=4,
+            )
+            profile = latest_profile(connection, self.workspace)
         self.assertEqual(profile["schema_version"], EQUIPMENT_SCHEMA_VERSION)
         self.assertIsInstance(profile["identity"], dict)
         self.assertIn("id", profile["identity"])

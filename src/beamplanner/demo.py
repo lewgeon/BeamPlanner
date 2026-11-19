@@ -14,14 +14,13 @@ from .config import (
 from .events import ingest_fixture_events
 from .schedule import seed_schedule
 from .storage import (
+    add_workspace_member,
     create_workspace,
     insert_catalog,
     insert_proposals,
     latest_catalog,
-    latest_schedule,
     list_targets,
     save_profile,
-    session,
     upsert_target,
 )
 from .utils import iso, parse_iso, stable_id
@@ -36,7 +35,26 @@ KNOWN_NAMES = [
 ]
 
 
+DEMO_DB_PATH = "data/demo.db"
+DEMO_WORKSPACE_ID = "ws-station"
+
+
 def synthetic_target(index: int) -> dict[str, Any]:
+    """按索引生成确定性的合成小行星目标档案。
+
+    同一索引始终得到同一份参数，便于演示和测试复现。
+    前 len(KNOWN_NAMES) 个索引沿用真实小行星命名，其余使用 SYN-NNN；
+    协方差每五个目标缺一个，用来覆盖「已知协方差」与「短弧未知收益」两条分支。
+    本函数只返回字典，不写数据库。
+
+    Args:
+        index: 目标序号，从 0 开始。
+
+    Returns:
+        目标字典，含 id、canonical_id、name、aliases、object_type、
+        orbit_version、elements、physical、covariance、covariance_status、
+        source 与 is_synthetic。
+    """
     if index < len(KNOWN_NAMES):
         canonical_id, name, aliases = KNOWN_NAMES[index]
         canonical = canonical_id
@@ -95,36 +113,35 @@ def seed_workspace(
     connection: sqlite3.Connection,
     settings: Settings,
     *,
+    workspace_id: str,
+    user_id: str,
     with_catalog: bool = True,
     target_count: int = 100,
 ) -> dict[str, Any]:
     profile = load_equipment(settings.equipment_path)
     create_workspace(
         connection,
-        settings.default_workspace,
-        "DEMO-1 合成工作区",
+        workspace_id,
+        "演示观测站（合成）",
         simulation=True,
-        user_id=settings.demo_user,
-        role="researcher",
     )
+    add_workspace_member(connection, workspace_id, user_id, role="owner")
     create_workspace(
         connection,
         "ws-other",
         "另一租户合成工作区",
         simulation=True,
-        user_id="user-b",
-        role="researcher",
     )
-    save_profile(connection, settings.default_workspace, profile)
+    save_profile(connection, workspace_id, profile)
     save_profile(connection, "ws-other", profile)
     seed_targets(connection, target_count)
-    baseline = seed_schedule(connection, settings.default_workspace, profile)
+    baseline = seed_schedule(connection, workspace_id, profile)
     event_fixture = settings.fixture_dir / "events.json"
     event_fixture_status = "loaded"
     if event_fixture.is_file():
         events = ingest_fixture_events(
             connection,
-            workspace_id=settings.default_workspace,
+            workspace_id=workspace_id,
             profile=profile,
             path=event_fixture,
             backfill=True,
@@ -133,52 +150,39 @@ def seed_workspace(
     else:
         events = {"inserted": 0, "attempted": 0, "notifications": 0}
         event_fixture_status = "missing"
-    catalog = None
-    proposals = 0
-    if with_catalog and latest_catalog(connection, settings.default_workspace) is None:
+    catalog = latest_catalog(connection, workspace_id)
+    if with_catalog and catalog is None:
         survey = profile["survey"]
-        catalog, proposal_rows, _diff = build_catalog(
-            workspace_id=settings.default_workspace,
+        limit = int(survey["max_targets"])
+        if target_count > 0:
+            limit = min(limit, target_count)
+        catalog, proposal_rows = build_catalog(
+            workspace_id=workspace_id,
             profile=profile,
-            targets=list_targets(connection, target_count),
+            targets=list_targets(connection, limit),
             start=parse_iso(survey["annual_start"]),
             end=parse_iso(survey["annual_end"]),
             parent=None,
-            policy_version=profile["policy"]["version"],
             change_reason="首次年度目录（合成工作区）",
-            max_targets=int(survey["max_targets"]),
             coarse_step_s=int(survey["coarse_step_s"]),
             refine_step_s=int(survey["refine_step_s"]),
             max_proposals=int(survey["max_proposals"]),
         )
         insert_catalog(connection, catalog)
         insert_proposals(connection, proposal_rows)
-        proposals = len(proposal_rows)
-    schedule = latest_schedule(connection, settings.default_workspace) or baseline
+    proposals = 0
+    if catalog is not None:
+        proposals = connection.execute(
+            "SELECT count(*) FROM proposals WHERE workspace_id = ? AND catalog_version_id = ?",
+            (workspace_id, catalog["id"]),
+        ).fetchone()[0]
     return {
-        "workspace": settings.default_workspace,
-        "targets": len(list_targets(connection, target_count)),
-        "backfill_events": events["inserted"],
+        "workspace": workspace_id,
+        "targets": connection.execute("SELECT count(*) FROM targets").fetchone()[0],
+        "backfill_events_added": events["inserted"],
         "event_fixture": event_fixture_status,
         "catalog": catalog["id"] if catalog else None,
         "opportunities": catalog["opportunity_count"] if catalog else 0,
         "proposals": proposals,
-        "schedule": schedule["id"],
+        "schedule": baseline["id"],
     }
-
-
-
-def main() -> None:
-    from .config import load_settings
-    from .storage import init_db
-
-    settings = load_settings()
-    init_db(settings.db_path)
-    with session(settings.db_path) as connection:
-        summary = seed_workspace(connection, settings)
-    for key, value in summary.items():
-        print(f"{key}: {value}")
-
-
-if __name__ == "__main__":
-    main()

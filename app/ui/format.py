@@ -73,6 +73,10 @@ def fmt_num(value: Any, digits: int = 3) -> str:
         return esc(value)
 
 
+def target_label(name: str | None, target_id: str | None) -> str:
+    return name if isinstance(name, str) and name.strip() and name != target_id else "未命名目标"
+
+
 def fmt_text(value: Any, placeholder: str = MISSING) -> str:
     """任意文本显示：``None``/空串统一回退占位符，避免出现字面量空值。"""
     if value is None:

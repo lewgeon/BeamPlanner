@@ -2,9 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
-import re
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 from typing import Any
 
 
@@ -30,10 +28,6 @@ def parse_iso(value: str) -> datetime:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(timezone.utc)
-
-
-def parse_date(value: str) -> date:
-    return date.fromisoformat(value[:10])
 
 
 def json_dumps(value: Any) -> str:
@@ -62,37 +56,6 @@ def f_bounded(value: float) -> float:
     if value <= 0:
         return 0.0
     return value / (1.0 + value)
-
-
-def normalize_text(value: str) -> str:
-    return re.sub(r"\s+", " ", value or "").strip()
-
-
-def minutes_between(start: datetime, end: datetime) -> float:
-    return max(0.0, (end - start).total_seconds() / 60.0)
-
-
-def days_between(start: datetime, end: datetime) -> float:
-    return max(0.0, (end - start).total_seconds() / 86400.0)
-
-
-def clamp(value: float, low: float, high: float) -> float:
-    return max(low, min(high, value))
-
-
-def safe_div(numerator: float, denominator: float) -> float:
-    if denominator == 0:
-        return 0.0
-    return numerator / denominator
-
-
-def logdet2(matrix: list[list[float]]) -> float:
-    a, b = matrix[0]
-    c, d = matrix[1]
-    det = a * d - b * c
-    if det <= 0:
-        raise ValueError("矩阵非正定")
-    return math.log(det)
 
 
 def inverse2(matrix: list[list[float]]) -> list[list[float]]:

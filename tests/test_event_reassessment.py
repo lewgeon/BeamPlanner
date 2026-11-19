@@ -18,7 +18,7 @@ from beamplanner.utils import json_dumps, json_loads
 class EventReassessmentTests(unittest.TestCase):
     def setUp(self):
         self.temp = TempV2(target_count=2)
-        self.workspace = self.temp.settings.default_workspace
+        self.workspace = self.temp.workspace
         self.db = self.temp.settings.db_path
         self.fixtures = {e["key"]: e for e in load_fixture_events(self.temp.settings.fixture_dir / "events.json")}
         with session(self.db) as con:
@@ -30,7 +30,7 @@ class EventReassessmentTests(unittest.TestCase):
 
     def edit(self, con, **changes):
         base = latest_profile(con, self.workspace)["identity"]["version"]
-        return save_equipment_edit(con, self.workspace, base, {**self.base_inputs, **changes}, self.temp.settings.demo_user)
+        return save_equipment_edit(con, self.workspace, base, {**self.base_inputs, **changes}, self.temp.user["id"])
 
     def test_gates_and_restoration_keep_old_records_without_new_notifications(self):
         with session(self.db) as con:
@@ -69,10 +69,9 @@ class EventReassessmentTests(unittest.TestCase):
             self.assertEqual(list_notifications(con, self.workspace), [])
             self.assertEqual(con.execute("select count(*) from source_snapshots where workspace_id=?", (self.workspace,)).fetchone()[0], 2)
 
-    def test_legacy_snapshot_reassessment_never_revives_replaced_orbit_or_writes_target(self):
+    def test_reassessment_never_revives_replaced_orbit_or_writes_target(self):
         with session(self.db) as con:
             ev = deepcopy(self.fixtures["evt-2027-qb2-update"])
-            ev.pop("reference_station")
             new = ingest_event(con, workspace_id=self.workspace, profile=latest_profile(con, self.workspace), event=ev)
             update_id = new["event_id"]
             old = next(e for e in list_events(con, self.workspace) if e["target_id"] == "tgt-2027-qb2" and e["id"] != update_id)
@@ -101,21 +100,60 @@ class EventReassessmentTests(unittest.TestCase):
             self.assertEqual(get_target(con, "tgt-2027-qb2"), target)
             self.assertEqual(get_event(con, self.workspace, update_id)["status"], "active")
 
-    def test_bad_source_snapshot_or_missing_geometry_blocks_only_affected_event(self):
+    def test_missing_geometry_limits_only_the_affected_event(self):
         with session(self.db) as con:
-            for idx, e in enumerate(list_events(con, self.workspace)):
-                snap_id = e["payload"]["source_snapshot_id"]
-                payload = json_loads(con.execute("SELECT payload FROM source_snapshots WHERE id=?", (snap_id,)).fetchone()[0], {})
-                payload["event"]["nominal_window"].pop("distance_au")
-                con.execute("UPDATE source_snapshots SET payload=? WHERE id=?", ("invalid JSON" if idx == 0 else json_dumps(payload), snap_id))
+            event, other = list_events(con, self.workspace)
+            snap_id = event["payload"]["source_snapshot_id"]
+            payload = json_loads(con.execute("SELECT payload FROM source_snapshots WHERE id=?", (snap_id,)).fetchone()[0], {})
+            payload["event"]["nominal_window"].pop("distance_au")
+            con.execute("UPDATE source_snapshots SET payload=? WHERE id=?", (json_dumps(payload), snap_id))
             con.commit()
             self.edit(con, frequency_ghz="10")
-            events = list_events(con, self.workspace)
-            self.assertEqual(len(events), 2)
-            notes = [e["payload"]["assessment_note"] for e in events]
-            self.assertTrue(any("缺少可追溯" in n for n in notes))
-            self.assertTrue(any("几何" in n for n in notes))
-            self.assertTrue(all(not e["payload"]["proposal_ids"] for e in events))
+            affected = get_event(con, self.workspace, event["id"])["payload"]
+            self.assertIn("几何", affected["assessment_note"])
+            self.assertEqual(affected["proposal_ids"], [])
+            self.assertTrue(get_event(con, self.workspace, other["id"])["payload"]["proposal_ids"])
+
+    def test_missing_link_or_damaged_snapshot_rolls_back_equipment_edit(self):
+        with session(self.db) as con:
+            event = list_events(con, self.workspace)[0]
+            snap_id = event["payload"]["source_snapshot_id"]
+            original = con.execute("SELECT payload FROM source_snapshots WHERE id=?", (snap_id,)).fetchone()[0]
+            old_profile = latest_profile(con, self.workspace)
+            old_proposals = list_proposals(con, self.workspace)
+            missing = dict(event["payload"])
+            del missing["source_snapshot_id"]
+            for broken_link in (missing, {**missing, "source_snapshot_id": 2**63}):
+                con.execute("UPDATE events SET payload=? WHERE id=?", (json_dumps(broken_link), event["id"]))
+                con.commit()
+                with self.assertRaisesRegex(ValueError, rf"{event['id']}.*缺少有效的原始快照关联"):
+                    self.edit(con, frequency_ghz="10")
+                self.assertEqual(latest_profile(con, self.workspace), old_profile)
+                self.assertEqual(list_proposals(con, self.workspace), old_proposals)
+
+            con.execute("UPDATE events SET payload=? WHERE id=?", (json_dumps(event["payload"]), event["id"]))
+            mismatched = json_loads(original, None)
+            mismatched["event"]["event_type"] = "orbit_update" if event["event_type"] == "new_discovery" else "new_discovery"
+            for damaged in ("invalid JSON", json_dumps(mismatched)):
+                con.execute("UPDATE source_snapshots SET payload=? WHERE id=?", (damaged, snap_id))
+                con.commit()
+                with self.assertRaisesRegex(ValueError, rf"{event['id']}.*快照 {snap_id} 无法读取"):
+                    self.edit(con, frequency_ghz="10")
+                self.assertEqual(latest_profile(con, self.workspace), old_profile)
+                self.assertEqual(list_proposals(con, self.workspace), old_proposals)
+
+    def test_out_of_range_json_number_keeps_its_snapshot_link(self):
+        with session(self.db) as con:
+            fixture = deepcopy(self.fixtures["evt-2027-tc3-live"])
+            fixture["nominal_window"]["distance_au"] = json_loads("1e309", None)
+            result = ingest_event(con, workspace_id=self.workspace, profile=latest_profile(con, self.workspace), event=fixture)
+            self.assertEqual(result["proposals"], 0)
+            con.commit()
+            profile = self.edit(con, frequency_ghz="10")
+            event = get_event(con, self.workspace, result["event_id"])["payload"]
+            self.assertIsInstance(event["source_snapshot_id"], int)
+            self.assertEqual(event["profile_version"], profile["identity"]["version"])
+            self.assertIn("几何", event["assessment_note"])
 
     def test_notifications_explain_actual_gates_and_known_nominal_gain(self):
         with session(self.db) as con:

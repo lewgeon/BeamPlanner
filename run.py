@@ -20,10 +20,12 @@ def main() -> None:
 
     from app.server import serve
 
-    host = args.host or settings.host
-    port = args.port or settings.port
-    print(f"beamplanner v2 运行于 http://{host}:{port}")
-    print(f"数据库：{settings.db_path}")
+    if args.host is not None and not args.host.strip():
+        parser.error("--host 需要监听地址")
+    host = settings.host if args.host is None else args.host
+    port = settings.port if args.port is None else args.port
+    if port == 0:
+        parser.error("--port 或 BEAM_PORT 需要指定固定端口，不能为 0")
     serve(host=host, port=port, settings=settings)
 
 

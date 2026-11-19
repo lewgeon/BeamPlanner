@@ -8,6 +8,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .equipment_fields import FIELDS
+from .utils import parse_iso
+
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 EQUIPMENT_SCHEMA_VERSION = 3
@@ -28,7 +31,7 @@ def _read_dotenv(path: Path) -> None:
 
 
 def _env(name: str, default: str = "") -> str:
-    return os.environ.get(name, default).strip()
+    return os.environ.get(name, "").strip() or default
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -50,11 +53,10 @@ def _contact_email(name: str) -> str:
     return address
 
 
-def _resolve(value: str, default: str) -> Path:
-    candidate = Path(value or default)
-    if not candidate.is_absolute():
-        candidate = PROJECT_ROOT / candidate
-    return candidate
+def project_path(value: str | Path) -> Path:
+    """相对路径按项目根展开为绝对路径，绝对路径原样返回。"""
+    path = Path(value)
+    return path if path.is_absolute() else PROJECT_ROOT / path
 
 
 @dataclass(frozen=True)
@@ -65,9 +67,6 @@ class Settings:
 
     environment: str
     release_id: str
-    default_workspace: str
-    demo_user: str
-    simulation: bool
     equipment_path: Path
     fixture_dir: Path
     llm_endpoint: str
@@ -97,15 +96,12 @@ def load_settings() -> Settings:
     return Settings(
         host=_env("BEAM_HOST", "127.0.0.1"),
         port=int(_env("BEAM_PORT", "8000")),
-        db_path=_resolve(_env("BEAM_DB_PATH"), "data/beamplanner.db"),
+        db_path=project_path(_env("BEAM_DB_PATH", "data/beamplanner.db")),
 
         environment=_env("BEAM_ENV", "local"),
         release_id=_env("BEAM_RELEASE_ID", "local-dev"),
-        default_workspace=_env("BEAM_DEFAULT_WORKSPACE", "ws-demo"),
-        demo_user=_env("BEAM_DEMO_USER", "user-a"),
-        simulation=_env_bool("BEAM_SIMULATION", True),
-        equipment_path=_resolve(_env("BEAM_EQUIPMENT_CONFIG"), "configs/equipment_demo.toml"),
-        fixture_dir=_resolve(_env("BEAM_FIXTURE_DIR"), "data/fixtures"),
+        equipment_path=project_path(_env("BEAM_EQUIPMENT_CONFIG", "configs/equipment_demo.toml")),
+        fixture_dir=project_path(_env("BEAM_FIXTURE_DIR", "data/fixtures")),
         llm_endpoint=_env("BEAM_LLM_ENDPOINT"),
         llm_api_key=_env("BEAM_LLM_API_KEY"),
         llm_model=_env("BEAM_LLM_MODEL"),
@@ -120,9 +116,48 @@ def load_settings() -> Settings:
     )
 
 
+class EquipmentProfileError(ValueError):
+    """设备配置在进入计算前须满足的输入契约。"""
+
+
+def validate_equipment(profile: object) -> None:
+    if not isinstance(profile, dict):
+        raise EquipmentProfileError("设备配置需要是一个对象")
+    for field in FIELDS:
+        section = profile.get(field.group)
+        if not isinstance(section, dict):
+            raise EquipmentProfileError(f"请填写设备配置节 [{field.group}]")
+        try:
+            field.validate_stored(section.get(field.key))
+        except ValueError as exc:
+            raise EquipmentProfileError(str(exc)) from exc
+
+    survey = profile.get("survey")
+    if not isinstance(survey, dict):
+        raise EquipmentProfileError("请填写年度目录配置（survey）")
+    for key, label in (
+        ("coarse_step_s", "粗筛步长"), ("refine_step_s", "细化步长"),
+        ("max_targets", "目标配额"), ("max_proposals", "方案配额"),
+    ):
+        value = survey.get(key)
+        if type(value) is not int or value <= 0:
+            raise EquipmentProfileError(f"{label}（{key}）需要大于零的整数")
+    dates = []
+    for key, label in (("annual_start", "年度扫描开始"), ("annual_end", "年度扫描结束")):
+        value = survey.get(key)
+        if not isinstance(value, str):
+            raise EquipmentProfileError(f"{label}（{key}）需要 ISO 日期时间文本")
+        try:
+            dates.append(parse_iso(value))
+        except (ValueError, OverflowError) as exc:
+            raise EquipmentProfileError(f"{label}（{key}）需要有效的 ISO 日期时间") from exc
+    if dates[0] >= dates[1]:
+        raise EquipmentProfileError("年度扫描结束（annual_end）必须晚于开始（annual_start）")
+
+
 def load_equipment(path: Path) -> dict[str, Any]:
-    """
-    打开一个 TOML 文件，解析成 Python 字典返回。
-    """
+    """读取并校验 TOML 设备配置。"""
     with path.open("rb") as handle:
-        return tomllib.load(handle)
+        profile = tomllib.load(handle)
+    validate_equipment(profile)
+    return profile

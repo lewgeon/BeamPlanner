@@ -17,12 +17,8 @@ PAGE_RENDERERS: dict[str, Callable[[Mapping[str, Any]], str]] = {
 
 
 def render_page(ctx: Mapping[str, Any]) -> str:
-    """按工作区页面分发，默认打开年度机会目录。"""
-    tab = ctx.get("tab") or "catalog"
-    if tab not in PAGE_RENDERERS:
-        tab = "catalog"
-    context = {**ctx, "tab": tab}
-    return document(context, PAGE_RENDERERS[tab](context))
+    """按入口确定的页面分发工作台上下文。"""
+    return document(ctx, PAGE_RENDERERS[ctx["tab"]](ctx))
 
 
 __all__ = ["PAGE_RENDERERS", "render_page"]

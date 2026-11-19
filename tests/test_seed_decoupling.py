@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from ast import literal_eval
 import os
 import shutil
 import subprocess
@@ -11,7 +12,8 @@ from pathlib import Path
 
 import tests.support  # noqa: F401
 
-from beamplanner.config import load_settings
+from beamplanner.config import load_settings, project_path
+from beamplanner.demo import DEMO_DB_PATH, DEMO_WORKSPACE_ID
 from beamplanner.storage import init_db, list_workspaces, session
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -37,13 +39,33 @@ class SeedDecouplingTests(unittest.TestCase):
         prepare_database(settings)
 
         with session(settings.db_path) as connection:
-            self.assertEqual(list_workspaces(connection, settings.demo_user), [])
+            self.assertEqual(list_workspaces(connection, "user-a"), [])
             row = connection.execute("SELECT COUNT(*) AS n FROM workspaces").fetchone()
             self.assertEqual(row["n"], 0)
 
     def test_demo_loader_defaults_to_separate_database(self) -> None:
-        source = (ROOT / "scripts" / "seed_demo.py").read_text(encoding="utf-8")
-        self.assertIn('"--db", default="data/demo.db"', source)
+        self.assertEqual(project_path(DEMO_DB_PATH), ROOT / "data" / "demo.db")
+        self.assertEqual(DEMO_WORKSPACE_ID, "ws-station")
+        for name in ("seed_demo.py", "prepare_demo_workspace.py", "demo_inject_target.py"):
+            source = (ROOT / "scripts" / name).read_text(encoding="utf8")
+            self.assertIn('"--db", default=DEMO_DB_PATH', source)
+            self.assertIn('"--workspace", default=DEMO_WORKSPACE_ID', source)
+
+    def test_source_dry_run_reports_request_without_creating_database(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "unopened.db"
+            env = {**os.environ, "BEAM_DB_PATH": str(path), "PYTHONIOENCODING": "utf-8"}
+            args = [sys.executable, "-B", str(ROOT / "scripts/fetch_source.py"), "--workspace", "test-station",
+                    "--start", "2027-02-01", "--end", "2027-02-05"]
+            dry_run = subprocess.run(args + ["--dry-run"], capture_output=True, encoding="utf-8", env=env)
+            self.assertEqual(dry_run.returncode, 0, dry_run.stderr)
+            result = literal_eval(dry_run.stdout)
+            self.assertEqual((result["workspace"], result["method"]), ("test-station", "GET"))
+            self.assertIn("date-min=2027-02-01&date-max=2027-02-05", result["url"])
+            self.assertFalse(path.exists())
+            actual = subprocess.run(args, capture_output=True, encoding="utf-8", env=env)
+            self.assertEqual(actual.returncode, 2)
+            self.assertIn("工作区 'test-station' 不存在", actual.stderr)
 
     def test_demo_loader_distinguishes_duplicate_from_invalid_username(self) -> None:
         directory = Path(tempfile.mkdtemp(prefix="beamplanner-seed-"))

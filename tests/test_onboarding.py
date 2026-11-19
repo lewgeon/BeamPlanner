@@ -6,6 +6,7 @@ import threading
 import unittest
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 import tests.support  # noqa: F401
 
@@ -15,6 +16,7 @@ from tests.test_ui_workbench import _Doc
 from app.server import BeamHandler
 from beamplanner.auth import create_user
 from beamplanner.storage import (
+    add_workspace_member,
     create_workspace,
     init_db,
     latest_profile,
@@ -89,9 +91,8 @@ class OnboardingServiceTests(unittest.TestCase):
                 "ws-empty",
                 "空工作区",
                 simulation=True,
-                user_id=self.user["id"],
-                role="owner",
             )
+            add_workspace_member(connection, "ws-empty", self.user["id"], role="owner")
 
         with session(self.db_path) as connection:
             result = create_profile(connection, "ws-empty", self.user["id"], FORM)
@@ -142,6 +143,13 @@ class OnboardingHTTPTests(FormClient, unittest.TestCase):
         self.assertIn("建立观测站", body)
         self.assertIn('name="workspace_name"', body)
 
+        with patch("app.onboarding.add_workspace_member", side_effect=ValueError("成员写入失败")):
+            status, _, body = self.request("/actions/onboarding", {**FORM, "csrf": self.csrf_at("/onboarding")})
+        self.assertEqual(status, 422)
+        self.assertIn("成员写入失败", body)
+        with session(self.settings.db_path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM workspaces").fetchone()[0], 0)
+
         status, location, _ = self.request(
             "/actions/onboarding", {**FORM, "csrf": self.csrf_at("/onboarding")}
         )
@@ -176,7 +184,8 @@ class OnboardingHTTPTests(FormClient, unittest.TestCase):
             with self.subTest(action=action):
                 if action == "equipment_create":
                     with session(self.settings.db_path) as db:
-                        create_workspace(db, "west", "西站", simulation=True, user_id=self.user["id"], role="owner")
+                        create_workspace(db, "west", "西站", simulation=True)
+                        add_workspace_member(db, "west", self.user["id"], role="owner")
                 status, _, body = self.request("/actions/" + action, {**bad, "workspace": "west", "csrf": self.csrf_at(csrf_path)})
                 self.assertEqual(status, 422)
                 page = _Doc(body)

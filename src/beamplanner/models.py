@@ -47,11 +47,13 @@ class UtilityResult:
     policy_version: str = ""
 
 
-@dataclass
-class EvaluateResult:
-    proposal: dict[str, Any]
-    gain: GainResult
-    utility: UtilityResult
+def target_name(name: str | None, target_id: str | None) -> str | None:
+    return name if isinstance(name, str) and name.strip() and name != target_id else None
+
+
+def target_label(name: str | None, target_id: str | None, *, fallback: str = "未命名目标") -> str:
+    label = target_name(name, target_id)
+    return fallback if label is None else label
 
 
 MODE_LABELS = {

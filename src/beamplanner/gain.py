@@ -4,7 +4,7 @@ import math
 from typing import Any
 
 from .models import GainResult
-from .utils import inverse2, logdet2
+from .utils import inverse2
 
 
 def _cholesky2(matrix: list[list[float]]) -> list[list[float]]:
@@ -21,15 +21,16 @@ def _cholesky2(matrix: list[list[float]]) -> list[list[float]]:
 
 
 def covariance_from_prior(prior: dict[str, Any]) -> list[list[float]] | None:
+    correlation = prior.get("correlation")
+    if type(correlation) is bool:
+        return None
     try:
         sr = float(prior.get("sigma_range_m"))
         sv = float(prior.get("sigma_range_rate_mps"))
-    except (TypeError, ValueError):
+        rho = float(correlation)
+    except (TypeError, ValueError, OverflowError):
         return None
-    if sr <= 0 or sv <= 0:
-        return None
-    rho = float(prior.get("correlation", 0.0) or 0.0)
-    if abs(rho) >= 1:
+    if not (0 < sr < math.inf and 0 < sv < math.inf and -1 < rho < 1):
         return None
     return [[sr * sr, rho * sr * sv], [rho * sr * sv, sv * sv]]
 
@@ -60,7 +61,3 @@ def compute_gain(prior: list[list[float]], noise: list[list[float]]) -> GainResu
         )
     except (ValueError, ZeroDivisionError) as exc:
         return GainResult(g_nats=None, status="unknown", dimension=2, reason=str(exc))
-
-
-def analytic_case() -> GainResult:
-    return compute_gain([[10000.0, 0.0], [0.0, 1.0]], [[100.0, 0.0], [0.0, 0.01]])

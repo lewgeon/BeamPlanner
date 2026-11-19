@@ -315,9 +315,7 @@ def _audit(ctx: Mapping[str, Any]) -> str:
 
 
 def render_admin_page(ctx: Mapping[str, Any]) -> str:
-    view = ctx.get("view", "users")
-    if view not in _VIEWS:
-        view = "users"
+    view = ctx["view"]
     sections = {"users": _users, "workspaces": _workspaces, "audit": _audit}
     user = ctx["user"]
     nav = []

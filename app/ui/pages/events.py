@@ -7,7 +7,7 @@ from typing import Any, Mapping, Sequence
 from ..components import (
     button, csrf_field, empty_state, form, hidden_fields, page_head, status_badge, table,
 )
-from ..format import esc, fmt_num, fmt_text, fmt_utc, label_of, mapping_value, record_list
+from ..format import MISSING, esc, fmt_num, fmt_text, fmt_utc, label_of, mapping_value, record_list, target_label
 from ..nav import page_url
 
 _INJECTIONS = (
@@ -22,7 +22,7 @@ _EVENT_TYPES = {"new_discovery": "新发现", "orbit_update": "轨道更新"}
 
 def _target_name(event: Mapping[str, Any]) -> str:
     target = mapping_value(mapping_value(event.get("payload")).get("target"))
-    return str(target.get("name") or target.get("canonical_id") or event.get("target_id") or "未识别目标")
+    return target_label(target.get("name"), event.get("target_id"))
 
 
 def _event_type(event: Mapping[str, Any]) -> str:
@@ -50,7 +50,7 @@ def _message_list(events: Sequence[Mapping[str, Any]], selected_id: str, workspa
     )
 
 
-def _proposal_table(proposals: Sequence[Mapping[str, Any]], workspace: str, event_rank: str, labels: Any) -> str:
+def _proposal_table(proposals: Sequence[Mapping[str, Any]], workspace: str, event_rank: str | None, labels: Any) -> str:
     rows = []
     for item in proposals:
         href = page_url(workspace, "proposal", proposal=item.get("id"))
@@ -80,7 +80,7 @@ def _proposal_table(proposals: Sequence[Mapping[str, Any]], workspace: str, even
 
 def render_inspector(ctx: Mapping[str, Any]) -> str:
     selected = mapping_value(ctx.get("selected_event"))
-    workspace = str((ctx.get("workspace") or {}).get("id") or "")
+    workspace = ctx["workspace"]["id"]
     if not selected:
         return '<section class="op-inspector" id="sec-selected">' + empty_state(
             "尚未选择事件", "事件到达后会显示对应目标的观测方案。"
@@ -90,37 +90,53 @@ def render_inspector(ctx: Mapping[str, Any]) -> str:
     candidates = [p for p in proposals if p.get("status", "active") == "active"]
     archived = [p for p in proposals if p.get("status", "active") != "active"]
     labels = ctx.get("labels")
-    rank = label_of(labels, "ranking", selected.get("ranking_mode"))
+    event_rank = selected.get("ranking_mode")
+    rank = label_of(labels, "ranking", event_rank)
     payload = mapping_value(selected.get("payload"))
     target = mapping_value(payload.get("target"))
+    window = mapping_value(payload.get("nominal_window"))
+    synthetic = bool(target.get("is_synthetic")) or payload.get("data_nature") == "simulation"
     meta = [
+        ("发现时间（UTC）", fmt_utc(payload.get("discovered_at"))),
         ("获取时间（UTC）", fmt_utc(selected.get("fetched_at"))),
+        ("数据源", fmt_text(payload.get("source"))),
         ("事件版本", "v" + fmt_text(selected.get("event_version"))),
         ("轨道版本", fmt_text(target.get("orbit_version"))),
         ("排序依据", fmt_text(rank)),
     ]
     metadata = "".join(f"<div><dt>{name}</dt><dd>{value}</dd></div>" for name, value in meta)
-    source = payload.get("source")
+    window_html = ""
+    if window:
+        elevation = fmt_num(window.get("max_elevation_deg"), 1)
+        distance = fmt_num(window.get("distance_au"), 3)
+        window_html = (
+            '<dl class="op-event-meta">'
+            f'<div><dt>名义窗口（UTC）</dt><dd>{fmt_utc(window.get("start_utc"))} ~ {fmt_utc(window.get("end_utc"))}</dd></div>'
+            f'<div><dt>最大仰角</dt><dd>{elevation}{"°" if elevation != MISSING else ""}</dd></div>'
+            f'<div><dt>最近距离</dt><dd>{distance}{" AU" if distance != MISSING else ""}</dd></div>'
+            '</dl>'
+        )
     assessment = payload.get("assessment_note")
     archive_html = ""
     if archived:
         archive_html = (
             f'<details class="op-details"><summary>历史方案 · {len(archived)}</summary>'
-            + _proposal_table(archived, workspace, selected.get("ranking_mode") or "", labels) + '</details>'
+            + _proposal_table(archived, workspace, event_rank, labels) + '</details>'
         )
     return (
         '<section class="op-inspector" id="sec-selected" aria-labelledby="selected-title">'
-        f'<p class="op-type">{esc(_event_type(selected))}</p>'
+        f'<p class="op-type">{esc(_event_type(selected))}{" · 合成数据" if synthetic else ""}</p>'
         f'<div class="op-inspector-title"><h2 id="selected-title">{esc(_target_name(selected))}</h2>'
         + status_badge(selected.get("feasibility_status") or "", labels=labels)
         + f'</div><dl class="op-event-meta">{metadata}</dl>'
+        + window_html
         + f'<h3>候选观测方案 <small>{len(candidates)}</small></h3>'
         + (f'<p class="op-note">{esc(assessment)}</p>' if assessment else "")
-        + _proposal_table(candidates, workspace, selected.get("ranking_mode") or "", labels)
+        + _proposal_table(candidates, workspace, event_rank, labels)
         + archive_html
         + '<details class="op-details"><summary>事件记录</summary><dl class="op-record">'
         f'<div><dt>事件标识</dt><dd>{fmt_text(event_id)}</dd></div>'
-        f'<div><dt>数据源</dt><dd>{fmt_text(source)}</dd></div>'
+
         f'<div><dt>发布时间（UTC）</dt><dd>{fmt_utc(selected.get("published_at"))}</dd></div>'
         f'<div><dt>增益状态</dt><dd>{fmt_text(selected.get("g_status"))}</dd></div>'
         '</dl></details></section>'
@@ -147,7 +163,7 @@ def _notifications(items: Sequence[Mapping[str, Any]], workspace: str) -> str:
 def render_inbox(ctx: Mapping[str, Any]) -> str:
     events = record_list(ctx.get("events"))
     selected = mapping_value(ctx.get("selected_event"))
-    workspace = str((ctx.get("workspace") or {}).get("id") or "")
+    workspace = ctx["workspace"]["id"]
     return (
         f'<div class="op-inbox" id="event-inbox" data-event="{esc(selected.get("id"))}">'
         + _message_list(events, selected.get("id") or "", workspace)
@@ -156,7 +172,7 @@ def render_inbox(ctx: Mapping[str, Any]) -> str:
 
 
 def render(ctx: Mapping[str, Any]) -> str:
-    workspace = str((ctx.get("workspace") or {}).get("id") or "")
+    workspace = ctx["workspace"]["id"]
     enable = button(
         "开启桌面通知", variant="secondary", size="sm", type_="button", attrs='id="enable-notifications"',
     )

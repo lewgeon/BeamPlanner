@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import unittest
+from unittest.mock import patch
 
 from tests.support import TempV2
 
-from beamplanner.events import ingest_fixture_events
+from beamplanner.events import ingest_event, ingest_fixture_events, load_fixture_events
 from beamplanner.proposals import rank_proposals
 from beamplanner.storage import (
     insert_notification,
@@ -16,6 +17,7 @@ from beamplanner.storage import (
     list_proposals,
     session,
 )
+from beamplanner.utils import sha256_text
 
 
 class EventTests(unittest.TestCase):
@@ -44,7 +46,7 @@ class EventTests(unittest.TestCase):
         self.temp.cleanup()
 
     def test_recent_inbox_and_poll_cursor_do_not_consume_newer_unread(self) -> None:
-        workspace = self.temp.settings.default_workspace
+        workspace = self.temp.workspace
         with session(self.temp.settings.db_path) as db:
             ids = [insert_notification(db, workspace_id=workspace, event_id=None,
                                        proposal_id=None, type="test", dedupe_key=str(i),
@@ -60,7 +62,7 @@ class EventTests(unittest.TestCase):
 
     def test_backfill_does_not_create_notifications(self) -> None:
         with session(self.temp.settings.db_path) as connection:
-            workspace = self.temp.settings.default_workspace
+            workspace = self.temp.workspace
             self.assertEqual(len(list_events(connection, workspace)), 2)
             self.assertEqual(list_notifications(connection, workspace), [])
             profile = latest_profile(connection, workspace)
@@ -79,7 +81,7 @@ class EventTests(unittest.TestCase):
 
     def test_duplicate_event_is_idempotent(self) -> None:
         with session(self.temp.settings.db_path) as connection:
-            workspace = self.temp.settings.default_workspace
+            workspace = self.temp.workspace
             profile = latest_profile(connection, workspace)
             first = ingest_fixture_events(
                 connection,
@@ -104,9 +106,28 @@ class EventTests(unittest.TestCase):
             self.assertEqual(second["duplicate"], 1)
             self.assertEqual(len(list_notifications(connection, workspace)), 1)
 
+    def test_candidate_ranking_is_shared_and_snapshot_digest_matches_stored_json(self) -> None:
+        fixtures = load_fixture_events(self.temp.settings.fixture_dir / "events.json")
+        fixture = next(event for event in fixtures if event["key"] == "evt-2027-tc3-live")
+        workspace = self.temp.workspace
+        with session(self.temp.settings.db_path) as connection:
+            profile = latest_profile(connection, workspace)
+            for backfill in (False, True):
+                with self.subTest(backfill=backfill), patch("beamplanner.events.rank_proposals", wraps=rank_proposals) as rank:
+                    result = ingest_event(connection, workspace_id=workspace, profile=profile,
+                                          event={**fixture, "key": f"candidate-ranking-{backfill}"}, backfill=backfill)
+                    self.assertEqual(result["proposals"], 3)
+                    self.assertEqual(result["notifications"], int(not backfill))
+                    self.assertEqual(rank.call_count, 1)
+                    snapshot = connection.execute(
+                        "SELECT payload, sha256 FROM source_snapshots WHERE workspace_id=? ORDER BY id DESC LIMIT 1",
+                        (workspace,),
+                    ).fetchone()
+                    self.assertEqual(snapshot["sha256"], sha256_text(snapshot["payload"]))
+
     def test_short_arc_enters_feasibility_track(self) -> None:
         with session(self.temp.settings.db_path) as connection:
-            workspace = self.temp.settings.default_workspace
+            workspace = self.temp.workspace
             profile = latest_profile(connection, workspace)
             ingest_fixture_events(
                 connection,
@@ -125,7 +146,7 @@ class EventTests(unittest.TestCase):
 
     def test_orbit_update_supersedes_old_proposals(self) -> None:
         with session(self.temp.settings.db_path) as connection:
-            workspace = self.temp.settings.default_workspace
+            workspace = self.temp.workspace
             profile = latest_profile(connection, workspace)
             ingest_fixture_events(
                 connection,

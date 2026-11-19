@@ -46,10 +46,8 @@ def page_url(workspace_id: str, tab: str, **extra: Any) -> str:
     return esc("/?" + urlencode(query))
 
 
-def _nav_link(ctx: Mapping[str, Any], tab: str, current: str) -> str:
-    workspace_id = (ctx.get("workspace") or {}).get("id", "")
+def _nav_link(workspace_id: str, tab: str, current: str, unread: int) -> str:
     selected = ' aria-current="page"' if current == tab else ""
-    unread = int(ctx.get("unread") or (ctx.get("stats") or {}).get("unread") or 0)
     badge = ""
     if tab == "events" and unread > 0:
         badge = f'<span id="unread-count" class="nav-item__badge" aria-label="{unread} 条未读通知">{unread}</span>'
@@ -60,8 +58,8 @@ def _nav_link(ctx: Mapping[str, Any], tab: str, current: str) -> str:
     )
 
 
-def _primary_nav(ctx: Mapping[str, Any], current: str) -> str:
-    links = "".join(_nav_link(ctx, tab, current) for tab in ("catalog", "schedule", "events", "equipment"))
+def _primary_nav(workspace_id: str, current: str, unread: int) -> str:
+    links = "".join(_nav_link(workspace_id, tab, current, unread) for tab in ("catalog", "schedule", "events", "equipment"))
     return f'<nav id="primary-nav" class="primary-nav" aria-label="主导航">{links}</nav>'
 
 
@@ -92,20 +90,19 @@ def account_controls(user: Mapping[str, Any], csrf: str, *, origin: str = "") ->
 
 
 def render_topbar(ctx: Mapping[str, Any]) -> str:
-    workspace = ctx.get("workspace") or {}
-    workspaces = ctx.get("workspaces") or []
-    tab = ctx.get("tab") or DEFAULT_TAB
-    user = ctx.get("user") or {}
+    workspace_id = ctx["workspace"]["id"]
+    workspaces = ctx["workspaces"]
+    tab = ctx["tab"]
     current = tab
     if tab == "proposal":
-        current = "events" if (ctx.get("proposal") or {}).get("event_id") else DEFAULT_TAB
-    origin = ctx.get("account_origin") or "/?" + urlencode({"workspace": workspace.get("id", ""), "tab": tab})
-    user_block = account_controls(user, ctx.get("csrf") or "", origin=origin) if user else ""
+        proposal = ctx["proposal"]
+        current = "events" if proposal is not None and proposal["event_id"] is not None else DEFAULT_TAB
+    user_block = account_controls(ctx["user"], ctx["csrf"], origin=ctx["account_origin"])
     switcher = ""
     if len(workspaces) > 1:
         options = "".join(
-            f'<option value="{esc(w.get("id"))}"{" selected" if w.get("id") == workspace.get("id") else ""}>'
-            f'{esc(w.get("name"))}</option>' for w in workspaces
+            f'<option value="{esc(w["id"])}"{" selected" if w["id"] == workspace_id else ""}>'
+            f'{esc(w["name"])}</option>' for w in workspaces
         )
         switcher = (
             '<form action="/" method="get" class="workspace-switch">'
@@ -115,6 +112,6 @@ def render_topbar(ctx: Mapping[str, Any]) -> str:
     return (
         '<header class="topbar"><div class="brand">'
         '<img src="/static/mark.svg" alt="" width="24" height="24">'
-        f'<span>{BRAND_NAME}</span></div>{_primary_nav(ctx, current)}'
+        f'<span>{BRAND_NAME}</span></div>{_primary_nav(workspace_id, current, ctx["unread"])}'
         f'<div class="shell-tools">{switcher}{layout_toggle()}{user_block}</div></header>'
     )

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import argparse
+import secrets
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -9,9 +11,10 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "src"))
 
 from app.render import render_page  # noqa: E402
-from app.server import BeamHandler  # noqa: E402
-from beamplanner.config import load_settings  # noqa: E402
-from beamplanner.demo import seed_workspace  # noqa: E402
+from app.server import BeamHandler, COOKIE_NAME  # noqa: E402
+from beamplanner.auth import create_session, create_user  # noqa: E402
+from beamplanner.config import load_settings, project_path  # noqa: E402
+from beamplanner.demo import DEMO_WORKSPACE_ID, seed_workspace  # noqa: E402
 from beamplanner.events import ingest_fixture_events  # noqa: E402
 from beamplanner.schedule import confirm_preview, preview_proposal  # noqa: E402
 from beamplanner.storage import (  # noqa: E402
@@ -19,40 +22,53 @@ from beamplanner.storage import (  # noqa: E402
     init_db,
     latest_schedule,
     list_notifications,
-    list_proposals,
     session,
 )
 
 
 def main() -> None:
-    settings = replace(load_settings(), db_path=ROOT / "data" / "test_v2.db")
-    if settings.db_path.exists():
-        settings.db_path.unlink()
+    parser = argparse.ArgumentParser(description="在独立的新数据库中验证工作台流程")
+    parser.add_argument("--db", required=True)
+    args = parser.parse_args()
+    settings = load_settings()
+    db_path = project_path(args.db)
+    if db_path.exists() or db_path.resolve() == settings.db_path.resolve():
+        parser.error("--db 需要尚未创建的独立数据库路径")
+    settings = replace(settings, db_path=db_path)
     init_db(settings.db_path)
     with session(settings.db_path) as connection:
-        summary = seed_workspace(connection, settings, target_count=8)
+        owner = create_user(connection, "owner", secrets.token_urlsafe(16))
+        token, _ = create_session(connection, owner["id"])
+        summary = seed_workspace(
+            connection,
+            settings,
+            workspace_id=DEMO_WORKSPACE_ID,
+            user_id=owner["id"],
+            target_count=8,
+        )
         print("seed:", summary)
 
     handler = object.__new__(BeamHandler)
     handler.settings = settings
+    handler.headers = {"Cookie": f"{COOKIE_NAME}={token}"}
     for tab in ("equipment", "catalog", "events", "proposal", "schedule"):
-        ctx = handler._context({"tab": [tab], "workspace": [settings.default_workspace]})
+        ctx = handler._context({"tab": [tab], "workspace": [DEMO_WORKSPACE_ID]})
         page = render_page(ctx)
         assert "beamplanner" in page
         print(tab, "page", len(page))
 
-    ctx = handler._context({"tab": ["catalog"], "workspace": [settings.default_workspace]})
+    ctx = handler._context({"tab": ["catalog"], "workspace": [DEMO_WORKSPACE_ID]})
     utility = [item for item in ctx["proposals"] if item["ranking_mode"] == "utility"]
     if not utility:
         raise AssertionError("没有收益轨方案")
     proposal = utility[0]
     print("selected proposal:", proposal["id"], "U", proposal["u_value"])
     with session(settings.db_path) as connection:
-        profile = handler._context({"workspace": [settings.default_workspace]})["profile"]
-        base = latest_schedule(connection, settings.default_workspace)
+        profile = ctx["profile"]
+        base = latest_schedule(connection, DEMO_WORKSPACE_ID)
         preview = preview_proposal(
             connection,
-            workspace_id=settings.default_workspace,
+            workspace_id=DEMO_WORKSPACE_ID,
             profile=profile,
             proposal=proposal,
             base_version=base,
@@ -62,7 +78,7 @@ def main() -> None:
         if preview["status"] == "ready":
             result = confirm_preview(
                 connection,
-                workspace_id=settings.default_workspace,
+                workspace_id=DEMO_WORKSPACE_ID,
                 profile=profile,
                 preview_id=preview["id"],
                 idempotency_key="smoke-key",
@@ -70,7 +86,7 @@ def main() -> None:
             )
             again = confirm_preview(
                 connection,
-                workspace_id=settings.default_workspace,
+                workspace_id=DEMO_WORKSPACE_ID,
                 profile=profile,
                 preview_id=preview["id"],
                 idempotency_key="smoke-key",
@@ -83,7 +99,7 @@ def main() -> None:
 
         injected = ingest_fixture_events(
             connection,
-            workspace_id=settings.default_workspace,
+            workspace_id=DEMO_WORKSPACE_ID,
             profile=profile,
             path=settings.fixture_dir / "events.json",
             backfill=False,
@@ -93,7 +109,7 @@ def main() -> None:
         print("injected:", injected["inserted"], "notifications:", injected["notifications"])
         duplicate = ingest_fixture_events(
             connection,
-            workspace_id=settings.default_workspace,
+            workspace_id=DEMO_WORKSPACE_ID,
             profile=profile,
             path=settings.fixture_dir / "events.json",
             backfill=False,
@@ -101,15 +117,11 @@ def main() -> None:
             actor="smoke",
         )
         assert duplicate["inserted"] == 0
-        notifications = list_notifications(connection, settings.default_workspace)
+        notifications = list_notifications(connection, DEMO_WORKSPACE_ID)
         assert notifications
         assert get_proposal(connection, "ws-other", proposal["id"]) is None
         print("notifications:", len(notifications), "tenant isolation: ok")
 
-    try:
-        settings.db_path.unlink()
-    except PermissionError:
-        pass
     print("smoke passed")
 
 

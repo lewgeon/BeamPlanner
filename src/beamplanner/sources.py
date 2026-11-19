@@ -5,15 +5,14 @@ import urllib.error
 import urllib.request
 from typing import Any
 
-from .config import Settings
 from .storage import insert_snapshot
-from .utils import iso, sha256_text, utcnow
+from .utils import iso, json_dumps, sha256_text, utcnow
 
 CAD_URL = "https://ssd-api.jpl.nasa.gov/cad.api"
 SCOUT_DOC_URL = "https://ssd-api.jpl.nasa.gov/doc/scout.html"
 
 
-def fetch_json(url: str, settings: Settings) -> tuple[dict[str, Any], str, int]:
+def fetch_json(url: str) -> tuple[dict[str, Any], str, int]:
     request = urllib.request.Request(
         url,
         headers={
@@ -51,15 +50,11 @@ def fetch_cad_snapshot(
     connection: Any,
     *,
     workspace_id: str,
-    settings: Settings,
     start: str,
     end: str,
-    dry_run: bool = False,
 ) -> dict[str, Any]:
     url = cad_url(start, end)
-    if dry_run:
-        return {"dry_run": True, "url": url, "method": "GET", "expected": "JPL CAD JSON"}
-    payload, raw, status = fetch_json(url, settings)
+    payload, raw, status = fetch_json(url)
     fetched_at = iso(utcnow())
     digest = sha256_text(raw)
     snapshot_id = insert_snapshot(
@@ -70,7 +65,7 @@ def fetch_cad_snapshot(
         fetched_at=fetched_at,
         http_status=status,
         sha256=digest,
-        payload=payload,
+        payload_json=json_dumps(payload),
         license_text="JPL SSD API 使用政策；仅保存响应快照，不转售",
         notes="CAD 接近事件，不等于雷达可测性或威胁结论",
     )
@@ -84,9 +79,3 @@ def fetch_cad_snapshot(
         "count": len(payload.get("data", [])),
         "fields": payload.get("fields", []),
     }
-
-
-def fixture_events(settings: Settings) -> dict[str, Any]:
-    path = settings.fixture_dir / "events.json"
-    with path.open(encoding="utf-8") as handle:
-        return json.load(handle)

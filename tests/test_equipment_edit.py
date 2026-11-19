@@ -53,8 +53,8 @@ class EquipmentSaveTests(unittest.TestCase):
     def setUp(self):
         self.temp = TempV2(target_count=2)
         self.settings = self.temp.settings
-        self.workspace = self.settings.default_workspace
-        self.actor = self.settings.demo_user
+        self.workspace = self.temp.workspace
+        self.actor = self.temp.user["id"]
         with session(self.settings.db_path) as con:
             self.profile = latest_profile(con, self.workspace)
         self.version = self.profile["identity"]["version"]

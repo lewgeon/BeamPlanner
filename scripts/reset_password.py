@@ -10,7 +10,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "src"))
 
 from app.accounts import reset_password
-from beamplanner.config import load_settings
+from beamplanner.config import load_settings, project_path
 from beamplanner.storage import init_db, session
 
 
@@ -19,7 +19,7 @@ def main() -> int:
     parser.add_argument("--username", required=True)
     parser.add_argument("--db", type=Path)
     args = parser.parse_args()
-    path = ROOT / args.db if args.db else load_settings().db_path
+    path = project_path(args.db) if args.db else load_settings().db_path
     if not path.is_file():
         parser.error("账号数据库不存在")
     init_db(path)

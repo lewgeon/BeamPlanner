@@ -1,21 +1,30 @@
 from __future__ import annotations
 
-import json
 import time
 import uuid
-from datetime import datetime, timedelta
+from dataclasses import replace
+from datetime import datetime, timezone
 from typing import Any
 
-from .ephemeris import coarse_windows, parse_window, refine_window
+from .ephemeris import coarse_windows_for_targets, refine_window
+from .models import Window
 from .proposals import build_proposal
+from .quality import prepare_physical
+from .utility import prepare_policy
 from .utils import iso, json_dumps, sha256_text, stable_id, utcnow
+
+
+# 按粗筛距离优先细化，并为排序靠前的窗口计算多档观测时长。
+WINDOWS_PER_TARGET = 4
+REFINE_WINDOW_LIMIT = 40
+MULTI_DURATION_WINDOW_LIMIT = 20
 
 
 def _catalog_id(workspace_id: str, generated_at: datetime) -> str:
     return stable_id("cat", workspace_id, iso(generated_at), uuid.uuid4().hex[:10])
 
 
-def _opportunity(target: dict[str, Any], window: Any) -> dict[str, Any]:
+def _opportunity(target: dict[str, Any], window: Window) -> dict[str, Any]:
     data = window.as_dict()
     data["target_id"] = target["id"]
     data["opportunity_id"] = stable_id("opp", target["id"], data["start_utc"], data["end_utc"])
@@ -25,22 +34,22 @@ def _opportunity(target: dict[str, Any], window: Any) -> dict[str, Any]:
 
 
 def _match_key(opportunity: dict[str, Any]) -> tuple[str, str, str]:
-    return (opportunity["target_id"], opportunity.get("method", "range_rate"), opportunity["start_utc"])
+    return (opportunity["target_id"], opportunity["method"], opportunity["start_utc"])
 
 
 def diff_catalogs(
     previous: dict[str, Any] | None, current: dict[str, Any]
 ) -> dict[str, list[dict[str, Any]]]:
-    if not previous:
+    if previous is None:
         return {"added": [], "removed": [], "changed": []}
-    old = {_match_key(item): item for item in previous.get("opportunities", [])}
-    new = {_match_key(item): item for item in current.get("opportunities", [])}
+    old = {_match_key(item): item for item in previous["opportunities"]}
+    new = {_match_key(item): item for item in current["opportunities"]}
     added = [new[key] for key in new.keys() - old.keys()]
     removed = [old[key] for key in old.keys() - new.keys()]
     changed = []
     for key in old.keys() & new.keys():
         before, after = old[key], new[key]
-        if before.get("end_utc") != after.get("end_utc") or before.get("quality") != after.get("quality"):
+        if before["end_utc"] != after["end_utc"] or before["quality"] != after["quality"]:
             changed.append({"before": before, "after": after})
     added.sort(key=lambda item: (item["target_id"], item["start_utc"]))
     removed.sort(key=lambda item: (item["target_id"], item["start_utc"]))
@@ -56,27 +65,26 @@ def build_catalog(
     start: datetime,
     end: datetime,
     parent: dict[str, Any] | None,
-    policy_version: str,
     change_reason: str,
-    max_targets: int = 100,
-    coarse_step_s: int = 3600,
-    refine_step_s: int = 60,
-    max_proposals: int = 220,
-) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
+    coarse_step_s: int,
+    refine_step_s: int,
+    max_proposals: int,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     started = time.perf_counter()
-    selected = targets[:max_targets]
-    opportunities: list[dict[str, Any]] = []
+    policy = prepare_policy(profile.get("policy"))
+    policy_version = policy.version
+    candidates: list[tuple[dict[str, Any], Window]] = []
     failures: list[dict[str, Any]] = []
     visible_targets = 0
     generated_at = utcnow()
-    for target in selected:
-        windows = coarse_windows(target, profile, start, end, coarse_step_s)
+    all_windows = coarse_windows_for_targets(targets, profile, start, end, coarse_step_s)
+    for target, windows in zip(targets, all_windows):
         if not windows:
-            failures.append({"target_id": target["id"], "reason": "年度粗筛无可见窗口"})
+            failures.append({"target_id": target["id"], "target_name": target["name"], "reason": "年度粗筛无可见窗口"})
             continue
         visible_targets += 1
-        for window in windows[:4]:
-            opportunities.append(_opportunity(target, window))
+        candidates.extend((target, window) for window in windows[:WINDOWS_PER_TARGET])
+    opportunities = [_opportunity(target, window) for target, window in candidates]
     input_payload = {
         "identity": {"id": profile["identity"]["id"], "version": profile["identity"]["version"]},
         "targets": [
@@ -88,11 +96,16 @@ def build_catalog(
                 "covariance": target.get("covariance"),
                 "covariance_status": target.get("covariance_status"),
             }
-            for target in selected
+            for target in targets
         ],
         "start": iso(start),
         "end": iso(end),
         "coarse_step_s": coarse_step_s,
+        "refine_step_s": refine_step_s,
+        "max_proposals": max_proposals,
+        "windows_per_target": WINDOWS_PER_TARGET,
+        "refine_window_limit": REFINE_WINDOW_LIMIT,
+        "multi_duration_window_limit": MULTI_DURATION_WINDOW_LIMIT,
         "policy_version": policy_version,
     }
     input_hash = sha256_text(json_dumps(input_payload))
@@ -106,7 +119,7 @@ def build_catalog(
         "generated_at": iso(generated_at),
         "input_hash": input_hash,
         "policy_version": policy_version,
-        "target_count": len(selected),
+        "target_count": len(targets),
         "opportunity_count": len(opportunities),
         "n_visible": visible_targets,
         "coverage": {
@@ -114,9 +127,9 @@ def build_catalog(
             "range_end": iso(end),
             "coarse_step_s": coarse_step_s,
             "refine_step_s": refine_step_s,
-            "evaluated_targets": len(selected),
+            "evaluated_targets": len(targets),
             "visible_targets": visible_targets,
-            "coverage_ratio": round(visible_targets / len(selected), 4) if selected else 0.0,
+            "coverage_ratio": round(visible_targets / len(targets), 4) if targets else 0.0,
             "failures": failures,
             "unassessed": [],
             "elapsed_ms": 0,
@@ -128,21 +141,20 @@ def build_catalog(
     }
 
     proposals: list[dict[str, Any]] = []
-    targets_by_id = {target["id"]: target for target in selected}
     ordered = sorted(
-        opportunities,
-        key=lambda item: (item["min_range_au"], item["start_utc"]),
+        candidates,
+        key=lambda candidate: (round(candidate[1].min_range_au, 6), candidate[1].start.isoformat()),
     )
-    refine_quota = min(40, len(ordered))
-    for index, opportunity in enumerate(ordered):
-        target = targets_by_id.get(opportunity["target_id"])
-        if target is None:
-            continue
-        window = parse_window(opportunity)
-        if index < refine_quota:
+    physical_by_target = {target["id"]: prepare_physical(target["physical"])
+                          for target, windows in zip(targets, all_windows) if windows}
+    for index, (target, window) in enumerate(ordered):
+        # Candidate ranking and unrefined plans use the published coarse precision.
+        window = replace(window, start=window.start.astimezone(timezone.utc), end=window.end.astimezone(timezone.utc),
+                         max_elevation_deg=round(window.max_elevation_deg, 3), min_range_au=round(window.min_range_au, 6))
+        if index < REFINE_WINDOW_LIMIT:
             window = refine_window(window, target, profile, start, end, refine_step_s)
         durations = [900]
-        if index < 20:
+        if index < MULTI_DURATION_WINDOW_LIMIT:
             durations = [300, 900, 1800]
         for duration in durations:
             proposal = build_proposal(
@@ -150,6 +162,8 @@ def build_catalog(
                 profile=profile,
                 target=target,
                 window=window,
+                physical=physical_by_target[target["id"]],
+                policy=policy,
                 duration_s=duration,
                 catalog_version_id=catalog_id,
                 now=generated_at,
@@ -164,20 +178,4 @@ def build_catalog(
     catalog["coverage"]["proposal_count"] = len(proposals)
     diff = diff_catalogs(parent, catalog)
     catalog["coverage"]["diff_counts"] = {key: len(value) for key, value in diff.items()}
-    return catalog, proposals, diff
-
-
-def summarize_catalog(catalog: dict[str, Any]) -> dict[str, Any]:
-    coverage = catalog.get("coverage", {})
-    return {
-        "id": catalog["id"],
-        "generated_at": catalog["generated_at"],
-        "target_count": catalog["target_count"],
-        "opportunity_count": catalog["opportunity_count"],
-        "n_visible": catalog["n_visible"],
-        "coverage_ratio": coverage.get("coverage_ratio"),
-        "elapsed_ms": coverage.get("elapsed_ms"),
-        "coarse_step_s": coverage.get("coarse_step_s"),
-        "data_nature": coverage.get("data_nature"),
-        "diff_counts": coverage.get("diff_counts", {}),
-    }
+    return catalog, proposals

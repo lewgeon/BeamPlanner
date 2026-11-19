@@ -198,17 +198,17 @@ def _edit_form(ctx: Mapping[str, Any], profile: Mapping[str, Any], workspace_id:
 
 
 def render(ctx: Mapping[str, Any]) -> str:
-    profile = ctx.get("profile") or {}
-    workspace = ctx.get("workspace") or {}
-    workspace_id = str(workspace.get("id") or "")
+    profile = ctx["profile"]
+    workspace = ctx["workspace"]
+    workspace_id = workspace["id"]
     catalog_url = page_url(workspace_id, "catalog")
     action = f'<a class="btn btn--secondary" href="{catalog_url}">查看年度目录 <span aria-hidden="true">→</span></a>'
-    if not profile:
+    if profile is None:
         return render_form(
             "/actions/equipment_create",
-            str(ctx.get("csrf") or ""),
+            ctx["csrf"],
             workspace_id=workspace_id,
-            workspace_name=str(workspace.get("name") or ""),
+            workspace_name=workspace["name"],
             draft=ctx.get("equipment_draft"),
             error=str(ctx.get("equipment_error") or ""),
             field_errors=ctx.get("equipment_field_errors"),

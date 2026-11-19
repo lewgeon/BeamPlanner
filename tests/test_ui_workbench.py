@@ -150,7 +150,7 @@ class UIWorkbenchTests(unittest.TestCase):
         self.handler = object.__new__(BeamHandler)
         self.handler.settings = self.temp.settings
         self.handler._user = self.temp.user
-        self.workspace_id = self.temp.settings.default_workspace
+        self.workspace_id = self.temp.workspace
         with session(self.temp.settings.db_path) as connection:
             catalog = latest_catalog(connection, self.workspace_id)
             proposals = (
@@ -308,6 +308,36 @@ class UIWorkbenchTests(unittest.TestCase):
                     self.assertEqual(
                         len(badges), 0, "未读数为 0 时不得渲染角标（R1.4）"
                     )
+
+    def test_navigation_reads_zero_from_the_unread_field(self) -> None:
+        ctx = self._context("events")
+        ctx["stats"] = {"unread": 9}
+        ctx["unread"] = 0
+        self.assertFalse(_Doc(render_page(ctx)).by_id("unread-count"))
+        ctx["unread"] = 3
+        badge, = _Doc(render_page(ctx)).by_id("unread-count")
+        self.assertEqual(badge.deep_text(), "3")
+
+    def test_workbench_queries_follow_the_selected_page(self) -> None:
+        with session(self.temp.settings.db_path) as connection:
+            workspace = connection.execute("SELECT * FROM workspaces WHERE id=?", (self.workspace_id,)).fetchone()
+            queries = []
+            connection.set_trace_callback(queries.append)
+            self.handler._workbench_context(connection, self.temp.user, [dict(workspace)], {"tab": ["equipment"]})
+            equipment_sql = "\n".join(queries)
+            for table in ("catalog_versions", "events", "proposals", "schedule_versions", "audit_log"):
+                self.assertNotIn(f"FROM {table}", equipment_sql)
+            self.assertIn("MAX(id)", equipment_sql)
+            self.assertEqual(equipment_sql.count("read_at IS NULL"), 1)
+
+            queries.clear()
+            context = self.handler._workbench_context(connection, self.temp.user, [dict(workspace)], {"tab": ["events"]})
+            self.assertGreater(len(context["events"]), 1)
+            event_id = context["selected_event"]["id"]
+            self.assertEqual(set(context["event_proposals"]), {event_id})
+            proposal_queries = [sql for sql in queries if "FROM proposals" in sql]
+            self.assertEqual(len(proposal_queries), 1)
+            self.assertIn(f"event_id = '{event_id}'", proposal_queries[0])
 
     def test_section_links_resolve(self) -> None:
         for tab in TABS:
