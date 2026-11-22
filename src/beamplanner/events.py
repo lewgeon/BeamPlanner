@@ -182,23 +182,48 @@ def _event_target(event: dict[str, Any]) -> dict[str, Any] | None:
 
 def _event_proposals(*, workspace_id: str, profile: dict[str, Any], event: dict[str, Any],
                      event_id: str, target: dict[str, Any] | None) -> tuple[list[dict[str, Any]], str]:
+    """为事件名义窗口生成 300 / 900 / 1800 秒三档观测方案。
+
+    目标缺失、参考站址不匹配、设备不支持窗口方法、物理参数不足或策略无法解析时，
+    返回空方案列表和原因；三档时长都容不下窗口时同样返回空列表。
+
+    生成观测方案的核心功能由 build_proposal() 函数实现。
+
+    Args:
+        workspace_id: 工作区标识。
+        profile: 当前设备配置，提供约束、雷达参数与效用策略。
+        event: 规范化后的事件，提供名义窗口与名义可行性标记。
+        event_id: 事件标识，写入方案的事件关联字段。
+        target: 目标档案；缺失时无法生成方案。
+
+    Returns:
+        `(方案列表, 评估说明)`。方案按 300、900、1800 秒的顺序生成；
+        没有可用方案时列表为空，说明给出原因。
+    """
+    # 1. 没有目标档案就没有方案可挂，直接结束。
     if target is None:
         return [], "缺少目标资料。"
+    # 2. 取事件携带的名义窗口，并核对参考站址、距离范围和最低仰角。
     window, note = _event_window(event, profile)
     if window is None:
         return [], note
+    # 3. 设备得支持这个窗口的测距/测速方式。
     constraints = profile["constraints"]
     methods = constraints.get("supported_methods")
     if methods is None or window.method not in methods:
         return [], "设备未配置测距/测速方式。"
+    # 4. 直径和反照率决定 RCS 与信噪比，缺一项就不出方案。
     physical = prepare_physical(target["physical"])
     if not physical.usable_for_event:
         return [], "缺少有效的直径或反照率，不能估计观测质量。"
+    # 5. 效用策略也来自设备配置；解析失败只返回原因，不向调用方抛错。
     try:
         policy = prepare_policy(profile.get("policy"))
     except ValueError as exc:
         return [], f"设备效用策略无法计算：{exc}"
     proposals = []
+    # 6. 固定试 300 / 900 / 1800 秒三档；排不进窗口或超过连续上限的档位由
+    #    build_proposal 返回 None，这里只收下可行的方案。
     for duration in (300, 900, 1800):
         try:
             proposal = build_proposal(
@@ -210,23 +235,51 @@ def _event_proposals(*, workspace_id: str, profile: dict[str, Any], event: dict[
         except (ArithmeticError, AttributeError, KeyError, TypeError, ValueError):
             return [], "事件资料或设备参数不足以计算质量与收益。"
         if proposal:
+            # 质量、增益或效用出现非有限值时，宁可整体返回空，也不给出不可比较的方案。
             readings = (proposal["quality"]["snr_db"], proposal["g_nats"], proposal["u_value"])
             if any(not math.isfinite(v) for v in readings if v is not None):
                 return [], "事件资料无法给出有限的质量或收益估计。"
             # build_proposal 的原始 ID 刻画事件、窗口和时长；设备修订也参与新方案的身份。
             proposal["id"] = stable_id("prop", proposal["id"], profile["identity"]["id"], profile["identity"]["version"])
             proposals.append(proposal)
+    # 7. 三档全部被拒：通常是窗口太短、准备时间占满或连续观测上限小于 300 秒。
     if not proposals:
         return [], "准备时间、窗口长度或连续观测上限无法容纳候选时长。"
+    # 8. 有方案就返回；若某档信噪比低于门限，说明这些方案只按名义可行性供人工评估。
     insufficient = next((p["quality"] for p in proposals if p["quality"]["status"] == INSUFFICIENT), None)
     if insufficient is not None:
         return proposals, f"部分积分时长的预测信噪比低于 {insufficient['min_snr_db']:g} dB 门限，相关方案按名义可行性供人工评估。"
     return proposals, "按本站参考站址的合成名义窗口评估。"
 
 
-def _assess(connection: Any, workspace: str, profile: dict[str, Any], event_id: str,
-            event: dict[str, Any], target: dict[str, Any] | None,
-            snapshot_id: int) -> tuple[int, dict[str, str], dict[str, Any] | None]:
+def _assess(
+    connection: Any,
+    workspace: str,
+    profile: dict[str, Any],
+    event_id: str,
+    event: dict[str, Any],
+    target: dict[str, Any] | None,
+    snapshot_id: int
+) -> tuple[int, dict[str, str], dict[str, Any] | None]:
+    """评估事件并写入方案，更新事件的评估状态。
+
+    方案由 _event_proposals() 生成；有可用方案时，优先取效用轨或可行性—紧迫性轨
+    的第一条作为事件的首选评估状态，否则回落到信息需求轨。随后把目标、快照、
+    设备版本、方案 ID 与评估说明写回事件 payload。
+
+    Args:
+        connection: 已打开的 SQLite 连接，调用方须已开启写事务。
+        workspace: 工作区标识。
+        profile: 当前设备配置，用于生成方案。
+        event_id: 事件标识。
+        event: 规范化后的事件字典。
+        target: 目标档案；事件缺少目标时为 None。
+        snapshot_id: 原始事件快照的标识。
+
+    Returns:
+        (方案数, 事件评估状态, 首选方案)。评估状态包含 ranking_mode、g_status、
+        feasibility_status 与 assessment_note；没有可用方案时首选方案为 None。
+    """
     proposals, note = _event_proposals(workspace_id=workspace, profile=profile, event=event,
                                        event_id=event_id, target=target)
     grouped = rank_proposals(proposals)
@@ -345,18 +398,63 @@ def ingest_event(
     backfill: bool = False,
     actor: str = "source-sync",
 ) -> dict[str, Any]:
+    """
+    实质就是调用 _ingest_event()，只不过多了一层保障 _begin_ingest()。
+    """
+
     _begin_ingest(connection, workspace_id)
     return _ingest_event(connection, workspace_id, profile, event, backfill, actor)
 
 
 def _begin_ingest(connection: Any, workspace_id: str) -> None:
+    """事件写入前进行检查
+    1. 确保当前连接处于写事务中；
+    2. 在事务内检查旧事件的去重键格式是否可比较。
+    """
+
     if not connection.in_transaction:
         connection.execute("BEGIN IMMEDIATE")
     require_canonical_event_keys(connection, workspace_id)
 
 
-def _ingest_event(connection: Any, workspace_id: str, profile: dict[str, Any], event: dict[str, Any],
-                  backfill: bool, actor: str) -> dict[str, Any]:
+def _ingest_event(
+    connection: Any,
+    workspace_id: str,
+    profile: dict[str, Any],
+    event: dict[str, Any],
+    backfill: bool,
+    actor: str
+)-> dict[str, Any]:
+    """把一条目标事件写入数据库，并为它生成候选方案（回填时不发通知）。
+
+    “事件”是 events 表的一行，表示“这个目标被列为待观测对象”，带目标资料、
+    最佳窗口和发现时间。
+
+    生成候选方案这一核心功能由 _assess() 完成，本函数负责规范化、查重、
+    新旧判定、写快照与事件、让旧记录失效、发通知和汇总结果
+
+    三种结局：
+    - 重复：同一来源、标识和版本已入库，直接返回已有事件，不再写任何东西。
+    - 更旧：同目标已有更高版本；快照和事件仍写入，但事件标为失效，只留追溯，
+      不生成方案、不发通知。
+    - 正常：写快照、更新目标档案、写事件，让同目标的旧记录失效，再生成方案；
+      非回填时发通知。
+
+    Args:
+        connection: 已打开的 SQLite 连接，调用方须已开启写事务。
+        workspace_id: 工作区标识。
+        profile: 当前设备配置，用于生成事件方案。
+        event: 原始事件字典，写入前会规范化；原始报文另存为快照。
+        backfill: True 表示历史补录，不创建通知。
+        actor: 写入审计记录的操作者标识。
+
+    Returns:
+        结果字典：状态、事件 ID、方案数、通知数，正常事件还带评估状态。
+
+    Raises:
+        ValueError: 事件字段或目标资料不满足入库契约。
+    """
+    # 1. 规范事件、取目标、算去重键；已存在同一事件就直接返回。
     raw_event = event
     event = _normalize_event(event)
     target = _event_target(event)
@@ -365,6 +463,7 @@ def _ingest_event(connection: Any, workspace_id: str, profile: dict[str, Any], e
     if existing:
         return {"status": DUPLICATE, "event_id": existing["id"], "notifications": 0, "proposals": 0}
 
+    # 2. 查同目标的最新事件，判断这条是否更旧（版本小，或同版本但不是轨道更新）。
     event["target"] = target
     version = event["event_version"]
     event_type = event["event_type"]
@@ -377,6 +476,7 @@ def _ingest_event(connection: Any, workspace_id: str, profile: dict[str, Any], e
         ).fetchone()
     stale = bool(previous and (previous["event_version"], previous["event_type"] == "orbit_update")
                  > (version, event_type == "orbit_update"))
+    # 3. 原始报文先存快照；新旧事件都存，供追溯。
     fetched_at = event.get("fetched_at") or utcnow().isoformat()
     snapshot_json = json_dumps({"event": raw_event})
     snapshot_id = insert_snapshot(
@@ -391,9 +491,11 @@ def _ingest_event(connection: Any, workspace_id: str, profile: dict[str, Any], e
         license_text=event.get("license", "团队合成测试事件"),
         notes=event.get("notes", ""),
     )
+    # 4. 只有不旧、且不会覆盖更新的档案时，才更新共享的 targets 表。
     if target and not stale and not _target_snapshot_is_newer(connection, target["id"], version, event_type):
         target["source_snapshot_id"] = snapshot_id
         upsert_target(connection, target)
+    # 5. 写入事件行，状态先记 ACTIVE；更旧的情况下一步再改。
     event_id = "evt-" + stable_id("evt", workspace_id, dedupe_key).split("-", 1)[1]
     row = {
         "id": event_id,
@@ -415,12 +517,14 @@ def _ingest_event(connection: Any, workspace_id: str, profile: dict[str, Any], e
     insert_event(connection, row)
     audit(connection, workspace_id, "event", event_id, "event_ingested", actor, event.get("key", ""))
 
+    # 6. 更旧：刚写入的事件立即标为失效，只留追溯，不生成方案和通知。
     if stale:
         update_event(connection, workspace_id, event_id, status=SUPERSEDED,
                      payload={**event, "source_snapshot_id": snapshot_id, "proposal_ids": [],
                               "assessment_note": "已有更新的目标轨道，保留事件供追溯。"})
         return {"status": INSERTED, "event_id": event_id, "proposals": 0, "notifications": 0,
                 "ranking_mode": INFORMATION_NEEDED, "g_status": UNKNOWN, "feasibility_status": UNKNOWN}
+    # 7. 新记录生效：同目标的旧事件失效；有旧记录或本次是轨道更新时，旧方案也失效。
     if previous:
         connection.execute(f"UPDATE events SET status='{SUPERSEDED}' WHERE workspace_id=? AND target_id=? AND id<>?",
                            (workspace_id, target["id"], event_id))
@@ -429,8 +533,10 @@ def _ingest_event(connection: Any, workspace_id: str, profile: dict[str, Any], e
             f"UPDATE proposals SET status='{SUPERSEDED}' WHERE workspace_id=? AND target_id=? AND status='{ACTIVE}' "
             "AND (event_id IS NOT NULL OR ?='orbit_update')", (workspace_id, target["id"], event_type),
         )
+    # 8. 按名义窗口生成方案并写库，同时更新事件的评估状态。
     proposal_count, state, best = _assess(connection, workspace_id, profile, event_id, event, target, snapshot_id)
     notifications = 0
+    # 9. 回填历史事件时不发通知，避免一次补数据把用户刷屏。
     if not backfill:
         name = target_label(target["name"], target["id"]) if target is not None else "未命名目标"
         notif_key = f"{dedupe_key}:notify"
@@ -446,6 +552,7 @@ def _ingest_event(connection: Any, workspace_id: str, profile: dict[str, Any], e
         )
         notifications = 1 if created is not None else 0
         audit(connection, workspace_id, "event", event_id, "notification_created", actor)
+    # 10. 汇总本次摄入结果。
     return {
         "status": INSERTED,
         "event_id": event_id,

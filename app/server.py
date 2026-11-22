@@ -941,6 +941,19 @@ class BeamHandler(BaseHTTPRequestHandler):
         self._send_html(content)
 
     def _api_notifications(self, query: dict[str, list[str]]) -> None:
+        """前端每 30 秒来取一次新通知。
+
+        只返回 since 之后的通知（最多 30 条），并告诉页面还有几条未读，
+        让页面把新通知插进列表、更新“事件”上的角标。
+
+        Args:
+            query: URL 参数。workspace 是工作区，since 是上次取到的通知
+                编号；没带或不是数字时当作 0，从头取。
+
+        Returns:
+            无返回值。
+            结果直接以 JSON 发给浏览器：通知列表、新的编号、未读条数。
+        """
         workspace_id = query.get("workspace", [""])[0].strip()
         try:
             since = int(query.get("since", ["0"])[0] or 0)

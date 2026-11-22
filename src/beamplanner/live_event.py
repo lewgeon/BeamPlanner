@@ -16,6 +16,7 @@ _SHORTEST_PROPOSAL_SECONDS = 300
 def _require_orbit(target: dict[str, Any]) -> None:
     """
     校验目标轨道根数是否齐全且处于可计算范围。
+    无返回值，发现问题时直接报错。
     """
     elements = target.get("elements")
     if not isinstance(elements, dict) or not elements:
@@ -35,6 +36,7 @@ def _require_orbit(target: dict[str, Any]) -> None:
 def _require_physical(target: dict[str, Any]) -> None:
     """
     校验目标物理参数是否可用于雷达截面积与收益计算。
+    无返回值，发现问题时直接报错。
     """
     physical = target.get("physical")
     if not isinstance(physical, dict) or not physical:
@@ -64,25 +66,30 @@ def build_event_from_target(
     refine_step_s: int = 60,
     source: str = "virtual-demo",
 ) -> dict[str, Any]:
-    """用合成二体星历把一个目标构造成可注入的新发现事件。
+    """算出目标在指定区间内的最佳可观测窗口，并组装成一条「新发现事件」。
 
-    先按粗筛步长找出区间内的可见窗口，再按最大仰角、最小距离、最早开始选出一个窗口并细化，最后组装成 ingest_event 可接受的事件字典。
-    窗口数值全部来自计算，不接受调用方手写。
+    “事件”在这里是 events 表的一行，表示“把这个目标列为待观测对象”：它带上
+    目标资料、最佳窗口和发现时间，供事件页展示、生成候选方案和发通知。窗口
+    数值全部来自星历计算，不接受调用方手写。
+
+    选窗口的规则：先粗筛出区间内所有可见窗口，取仰角最高、其次距离最近、再次
+    开始最早的一个，再按细化步长算出精确起止。
 
     Args:
-        target: 目标字典，须含 id、elements 与 physical。
-        profile: 当前工作区的设备配置，须含 station 与 constraints。
-        start: 搜索区间起点。
-        end: 搜索区间终点。
+        target: 目标资料，须含 id、轨道根数 elements 和物理参数 physical。
+        profile: 设备配置，须含站址 station 和观测约束 constraints。
+        start: 搜索区间的起点。
+        end: 搜索区间的终点。
         coarse_step_s: 粗筛步长（秒）。
         refine_step_s: 细化步长（秒）。
-        source: 事件来源标识，写入事件快照。
+        source: 事件来源标识。
 
     Returns:
-        事件字典，含 key、target、reference_station、nominal_window 与时间戳。
+        可直接交给 ingest_event 的事件字典，含目标、最佳窗口和时间戳。
 
     Raises:
-        ValueError: 目标资料不足、区间无效、无可见窗口，或窗口短于当前准备口径所需的最短时长。
+        ValueError: 目标资料不足、区间无效、没有可见窗口，或窗口短于准备时间和
+            最短观测时长的要求。
     """
     if end <= start:
         raise ValueError("搜索区间无效：end 必须晚于 start")

@@ -11,6 +11,22 @@ from .tokens import DEFAULT_THEME, THEMES
 
 
 def document(ctx: Mapping[str, Any], body: str) -> str:
+    """输入页面上下文和主体 HTML，输出完整的 HTML 文档。
+    唯一一次调用就是在 app/ui/__init__.py。
+
+    按当前 tab 选择页面样式与脚本，按主题令牌设置 html 的主题与密度，
+    并输出顶栏、消息条、页脚和静态资源引用；设备首次配置与编辑时改用
+    entry.js 与 onboarding.css。
+
+    Args:
+        ctx: 页面上下文，需含 tab、theme、workspace、notification_cursor、
+            msg、msg_level、account_view_fields；可选 profile、settings、
+            edit_equipment。
+        body: 页面主体 HTML，插入 main 内容区。
+
+    Returns:
+        带 doctype、head、body 的完整 HTML 文档。
+    """
     tab = ctx["tab"]
     spec = THEMES[ctx["theme"]]
     message = flash(ctx["msg"], ctx["msg_level"]) if ctx["msg"] else ""

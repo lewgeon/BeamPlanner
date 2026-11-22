@@ -121,6 +121,12 @@ class EquipmentProfileError(ValueError):
 
 
 def validate_equipment(profile: object) -> None:
+    """校验 profile 是否存在问题，无返回值。发现问题时直接报错
+
+    1. profile 必须是 dict
+    2. station, radar, constraints 中的元素必须合法
+    3. survey 中的元素必须合法
+    """
     if not isinstance(profile, dict):
         raise EquipmentProfileError("设备配置需要是一个对象")
     for field in FIELDS:

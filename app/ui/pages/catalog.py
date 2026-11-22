@@ -310,6 +310,19 @@ def render_results(ctx: Mapping[str, Any]) -> str:
 
 
 def render(ctx: Mapping[str, Any]) -> str:
+    """渲染「年度机会目录」整页。
+
+    无目录时只输出生成入口与空状态；已有目录时依次输出年历统计、候选方案与
+    机会窗口结果、目录版本记录。若目录所用的设备配置版本与当前配置不一致，
+    额外提示需要重新生成。
+
+    Args:
+        ctx: 页面上下文，需含 workspace；可选 catalog（当前目录版本）、
+            profile（当前设备配置）、proposals（该目录的候选方案）、csrf。
+
+    Returns:
+        页面主体的 HTML 片段。
+    """
     catalog = ctx.get("catalog") or {}
     workspace = ctx["workspace"]["id"]
     profile = ctx.get("profile") or {}
