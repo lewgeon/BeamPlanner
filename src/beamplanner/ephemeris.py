@@ -263,18 +263,18 @@ def refine_window(
 
     Returns:
         细化后的 Window：写入新的起止时刻与 refined_step_s，保留原窗口的
-        coarse_step_s、method 与 quality。若区间内找不到可见段，原样返回
+        coarse_step_s、method 与 quality。若找不到相交的可见段，原样返回
         输入窗口，不抛错。
     """
     search_start = max(annual_start, window.start - timedelta(seconds=window.coarse_step_s))
     search_end = min(annual_end, window.end + timedelta(seconds=window.coarse_step_s))
     segments = _scan_segments([target], profile, search_start, search_end, step_s)[0].segments
-    if not segments:
-        return window
     overlapping = [
         seg for seg in segments if seg[0] < window.end and seg[1] > window.start
     ]
-    chosen = max(overlapping, key=lambda seg: (seg[1] - seg[0]).total_seconds()) if overlapping else segments[0]
+    if not overlapping:
+        return window
+    chosen = max(overlapping, key=lambda seg: (seg[1] - seg[0]).total_seconds())
     return Window(
         start=chosen[0],
         end=chosen[1],

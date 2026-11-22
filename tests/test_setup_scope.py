@@ -18,7 +18,7 @@ from beamplanner.utility import prepare_policy
 from beamplanner.proposals import build_proposal, setup_plan
 from beamplanner.schedule import validate_items
 from beamplanner.storage import get_proposal, insert_proposals, latest_profile, list_targets, session
-from beamplanner.utils import iso
+from beamplanner.utils import iso, parse_iso
 
 _PROFILE = load_equipment(PROJECT_ROOT / "configs" / "equipment_demo.toml")
 
@@ -124,6 +124,16 @@ class EventWindowTests(unittest.TestCase):
     def test_pre_scope_with_unknown_covariance_uses_window_message(self) -> None:
         with self.assertRaisesRegex(ValueError, "窗口内准备口径.*不足 780 秒"):
             self._build(_profile("pre"), synthetic_target(0), 600)
+
+    def test_event_keeps_its_coarse_window_when_refinement_is_disjoint(self) -> None:
+        event = build_event_from_target(
+            synthetic_target(11), _profile("pre"),
+            parse_iso("2027-01-01T21:00:00Z"), parse_iso("2027-01-08T21:00:00Z"),
+            coarse_step_s=108000, refine_step_s=86400,
+        )
+        window = event["nominal_window"]
+        self.assertEqual(window["start_utc"], "2027-01-04T09:00:00+00:00")
+        self.assertEqual(window["end_utc"], "2027-01-06T21:00:00+00:00")
 
 
 class SetupOverlapTests(unittest.TestCase):

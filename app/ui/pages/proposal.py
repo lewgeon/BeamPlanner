@@ -38,7 +38,24 @@ def _setup_label(proposal: Mapping[str, Any]) -> str:
     return f"准备：窗口内 {duration}" if duration else "准备：窗口内"
 
 
-def _window(proposal: Mapping[str, Any], target: Mapping[str, Any], method: str) -> str:
+def _catalog_windows(trace: Mapping[str, Any] | None) -> str:
+    if trace is None:
+        return '<p class="op-note">该目录方案未保存计算窗口证据。</p>'
+
+    def interval(window: Mapping[str, Any]) -> str:
+        pattern = "%Y-%m-%d %H:%M:%S"
+        return f'{fmt_utc(window["start_utc"], pattern)} – {fmt_utc(window["end_utc"], pattern)}'
+
+    coarse = trace["coarse"]
+    refined = trace["refined"]
+    return field_list((
+        ("目录粗筛窗口（UTC）", interval(coarse) if coarse else "未找到关联窗口"),
+        ("方案计算窗口（UTC）", interval(refined) if refined else "采用目录粗筛窗口"),
+    ), columns=1)
+
+
+def _window(proposal: Mapping[str, Any], target: Mapping[str, Any], method: str,
+            catalog_windows: Mapping[str, Any] | None) -> str:
     canonical_id = target.get("canonical_id")
     if canonical_id == proposal.get("target_id"):
         canonical_id = None
@@ -51,6 +68,7 @@ def _window(proposal: Mapping[str, Any], target: Mapping[str, Any], method: str)
         + '</div><div class="op-band">'
         f'<span>{esc(method)}</span><span>积分 {fmt_text(proposal.get("duration_s"))} s</span>'
         f'<span>{_setup_label(proposal)}</span></div>'
+        + (_catalog_windows(catalog_windows) if proposal.get("catalog_version_id") else "")
         + '<details class="op-details"><summary>方案记录与目标档案</summary>'
         + field_list((
             ("方案标识", fmt_text(proposal.get("id"))),
@@ -164,6 +182,6 @@ def render(ctx: Mapping[str, Any]) -> str:
         '<div class="ops op-proposal">' + _origin(ctx, proposal, workspace)
         + f'<div class="op-decision-head">{title}<div class="op-tags">{tags}</div></div>'
         + '<div class="op-decision-grid"><div class="op-analysis">'
-        + _window(proposal, target, method) + _gain(proposal) + _quality(proposal, labels)
+        + _window(proposal, target, method, ctx.get("proposal_catalog_windows")) + _gain(proposal) + _quality(proposal, labels)
         + '</div>' + _decision(ctx, proposal, workspace) + '</div></div>'
     )

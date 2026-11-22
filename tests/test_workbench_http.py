@@ -12,6 +12,8 @@ from tests.test_ui_workbench import _Doc
 from tests.http_forms import FormClient
 from app.server import BeamHandler
 from beamplanner_status import UTILITY
+from beamplanner.catalog import CATALOG_WINDOW_EVIDENCE
+from beamplanner.demo import synthetic_target
 from beamplanner.events import ingest_event, load_fixture_events
 from beamplanner.storage import latest_catalog, latest_profile, latest_schedule, list_proposals, session
 
@@ -52,6 +54,42 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
         status, redirect, _ = self.request("/actions/account_name", fields)
         self.assertEqual(status, 303)
         self.assertEqual(parse_qs(urlsplit(redirect).query)["return_to"], [origin])
+
+    def test_catalog_proposal_displays_its_source_and_shifted_calculation_window(self):
+        status, _, _ = self.request("/actions/survey", {
+            "workspace": self.workspace, "csrf": self.csrf_at("/"),
+        })
+        self.assertEqual(status, 303)
+        with session(self.temp.settings.db_path) as db:
+            catalog = latest_catalog(db, self.workspace)
+            windows = {item["opportunity_id"]: item for item in catalog["opportunities"]}
+            target_id = synthetic_target(2)["id"]
+            proposal = next(item for item in list_proposals(db, self.workspace, catalog["id"])
+                            if item["target_id"] == target_id and item["duration_s"] == 300
+                            and item["start_utc"] == "2027-01-01T01:16:00+00:00")
+            trace = next(item for item in proposal["evidence"] if item["kind"] == CATALOG_WINDOW_EVIDENCE)
+            source = windows[proposal["opportunity_id"]]
+            refined = trace["refined_window"]
+            self.assertEqual((source["start_utc"], source["end_utc"]),
+                             ("2027-01-01T02:00:00+00:00", "2027-01-01T13:00:00+00:00"))
+            self.assertEqual((refined["start_utc"], refined["end_utc"]),
+                             ("2027-01-01T01:16:00+00:00", "2027-01-01T12:47:00+00:00"))
+        path = "/?" + urlencode({"workspace": self.workspace, "tab": "proposal", "proposal": proposal["id"]})
+        status, _, page = self.request(path)
+        self.assertEqual(status, 200)
+        fields = {row.children[0].deep_text(): row.children[1].deep_text()
+                  for row in _Doc(page).by_class("fields__row")}
+        for label, window in (("目录粗筛窗口（UTC）", source), ("方案计算窗口（UTC）", refined)):
+            expected = " – ".join(window[key][:19].replace("T", " ") for key in ("start_utc", "end_utc"))
+            self.assertEqual(fields[label], expected)
+
+        with session(self.temp.settings.db_path) as db:
+            legacy_evidence = [item for item in proposal["evidence"] if item != trace]
+            db.execute("UPDATE proposals SET evidence=? WHERE id=?", (json.dumps(legacy_evidence), proposal["id"]))
+        status, _, page = self.request(path)
+        self.assertEqual(status, 200)
+        self.assertIn("该目录方案未保存计算窗口证据", page)
+        self.assertNotIn("方案计算窗口（UTC）", page)
 
     def test_legacy_profile_can_be_repaired_by_entering_explicit_zero_altitude(self):
         with session(self.temp.settings.db_path) as db:

@@ -20,7 +20,7 @@ from beamplanner.auth import (
     revoke_session,
     validate_login_username,
 )
-from beamplanner.catalog import build_catalog
+from beamplanner.catalog import CATALOG_WINDOW_EVIDENCE, build_catalog
 from beamplanner.config import EquipmentProfileError, Settings
 from beamplanner.events import ingest_fixture_events
 from beamplanner.models import FEASIBILITY_LABELS, MODE_LABELS, RANKING_LABELS
@@ -167,6 +167,20 @@ def _account_back(connection: Any, user: dict[str, Any], origin: str) -> str:
 def _catalog_proposals(connection: Any, workspace_id: str, catalog_id: str) -> list[dict[str, Any]]:
     proposals = list_proposals(connection, workspace_id, catalog_id)
     return [item for group in rank_proposals(proposals).values() for item in group]
+
+
+def _proposal_with_catalog_windows(
+    connection: Any, workspace_id: str, proposal: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    trace = next((item for item in proposal["evidence"]
+                  if isinstance(item, dict) and item.get("kind") == CATALOG_WINDOW_EVIDENCE), None)
+    if trace is None:
+        return proposal, None
+    catalog = get_catalog(connection, workspace_id, proposal["catalog_version_id"])
+    coarse = next((window for window in catalog["opportunities"]
+                   if window["opportunity_id"] == proposal["opportunity_id"]), None) if catalog else None
+    display_proposal = {**proposal, "evidence": [item for item in proposal["evidence"] if item is not trace]}
+    return display_proposal, {"coarse": coarse, "refined": trace["refined_window"]}
 
 
 def _event_proposals_context(connection: Any, workspace_id: str, event: dict[str, Any] | None) -> dict[str, list]:
@@ -854,7 +868,11 @@ class BeamHandler(BaseHTTPRequestHandler):
             proposal_id = query.get("proposal", [""])[0]
             proposal = get_proposal(connection, workspace_id, proposal_id) if proposal_id else None
             target = get_target(connection, proposal["target_id"]) if proposal is not None else None
+            catalog_windows = None
+            if proposal is not None and proposal["catalog_version_id"] is not None:
+                proposal, catalog_windows = _proposal_with_catalog_windows(connection, workspace_id, proposal)
             ctx.update(proposal=proposal, proposal_target=target, schedules=list_schedule_history(connection, workspace_id),
+                       proposal_catalog_windows=catalog_windows,
                        **{key: query.get(key, [""])[0] for key in CATALOG_FILTERS})
         elif tab == "schedule":
             requested = query.get("version", [""])[0]

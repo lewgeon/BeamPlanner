@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import unittest
+from unittest.mock import patch
 
 from tests.support import TempV2
 
 from beamplanner_status import FEASIBILITY_URGENCY, UTILITY
-from beamplanner.catalog import build_catalog, diff_catalogs
+from beamplanner.catalog import CATALOG_WINDOW_EVIDENCE, build_catalog, diff_catalogs
+from beamplanner.demo import synthetic_target
 from beamplanner.storage import (
     get_proposal,
     insert_catalog,
@@ -16,6 +18,7 @@ from beamplanner.storage import (
     list_proposals,
     list_targets,
     session,
+    upsert_target,
 )
 from beamplanner.utils import parse_iso
 
@@ -83,6 +86,56 @@ class CatalogTests(unittest.TestCase):
 
         self.assertEqual(digest(), digest())
         self.assertEqual(len({digest(), digest(refine_step_s=30), digest(max_proposals=219)}), 3)
+
+    def test_unrefined_proposals_reference_the_published_coarse_window(self):
+        with session(self.temp.settings.db_path) as db:
+            profile = latest_profile(db, self.temp.workspace)
+        with patch("beamplanner.catalog.REFINE_WINDOW_LIMIT", 0):
+            catalog, proposals = build_catalog(
+                workspace_id=self.temp.workspace, profile=profile, targets=[synthetic_target(2)],
+                start=parse_iso("2027-01-01T00:00:00Z"), end=parse_iso("2027-01-02T00:00:00Z"),
+                parent=None, change_reason="test", coarse_step_s=3600, refine_step_s=60, max_proposals=3,
+            )
+        self.assertEqual(len(proposals), 3)
+        coarse, = catalog["opportunities"]
+        self.assertEqual(coarse["start_utc"], "2027-01-01T02:00:00+00:00")
+        self.assertEqual(coarse["end_utc"], "2027-01-01T13:00:00+00:00")
+        for proposal in proposals:
+            trace = next(item for item in proposal["evidence"] if item["kind"] == CATALOG_WINDOW_EVIDENCE)
+            self.assertIsNone(trace["refined_window"])
+            self.assertEqual(proposal["opportunity_id"], coarse["opportunity_id"])
+            self.assertEqual(proposal["expires_at"], coarse["end_utc"])
+
+    def test_disjoint_refinement_keeps_its_source_window_and_proposal_quota(self):
+        with session(self.temp.settings.db_path) as db:
+            profile = latest_profile(db, self.temp.workspace)
+            profile["station"].update(min_elevation_deg=0, max_range_au=1.5)
+            target = synthetic_target(51)
+            upsert_target(db, target)
+            options = dict(
+                workspace_id=self.temp.workspace, profile=profile, targets=[target],
+                start=parse_iso("2027-01-01T00:00:00Z"), end=parse_iso("2027-01-25T00:00:00Z"),
+                parent=None, change_reason="test", coarse_step_s=108000, refine_step_s=86400,
+            )
+            for budget, expected in ((6, 6), (220, 12)):
+                with self.subTest(budget=budget):
+                    catalog, proposals = build_catalog(**options, max_proposals=budget)
+                    insert_catalog(db, catalog)
+                    insert_proposals(db, proposals)
+                    stored = list_proposals(db, self.temp.workspace, catalog["id"])
+                    self.assertEqual(len(stored), expected)
+                    self.assertEqual(catalog["coverage"]["proposal_count"], expected)
+                    if budget == 220:
+                        sources = {w["start_utc"]: w["opportunity_id"] for w in catalog["opportunities"]}
+                        by_source = {p["opportunity_id"]: p for p in stored if p["duration_s"] == 300}
+                        coarse = by_source[sources["2027-01-09T18:00:00+00:00"]]
+                        refined = by_source[sources["2027-01-14T18:00:00+00:00"]]
+                        coarse_trace, refined_trace = (p["evidence"][-1]["refined_window"] for p in (coarse, refined))
+                        self.assertIsNone(coarse_trace)
+                        self.assertEqual(coarse["start_utc"], "2027-01-09T18:00:00+00:00")
+                        self.assertEqual(coarse["expires_at"], "2027-01-13T12:00:00+00:00")
+                        self.assertEqual(refined_trace["start_utc"], "2027-01-14T12:00:00+00:00")
+                        self.assertEqual(refined_trace["end_utc"], "2027-01-25T00:00:00+00:00")
 
     def test_catalog_diff_detects_changed_window(self) -> None:
         previous = {"opportunities": [{"target_id": "t1", "method": "range_rate", "start_utc": "a", "end_utc": "b", "quality": {}}]}

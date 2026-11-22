@@ -19,6 +19,7 @@ from .utils import iso, json_dumps, sha256_text, stable_id, utcnow
 WINDOWS_PER_TARGET = 4
 REFINE_WINDOW_LIMIT = 40
 MULTI_DURATION_WINDOW_LIMIT = 20
+CATALOG_WINDOW_EVIDENCE = "catalog_window"
 
 
 def _catalog_id(workspace_id: str, generated_at: datetime) -> str:
@@ -74,7 +75,7 @@ def build_catalog(
     started = time.perf_counter()
     policy = prepare_policy(profile.get("policy"))
     policy_version = policy.version
-    candidates: list[tuple[dict[str, Any], Window]] = []
+    candidates: list[tuple[dict[str, Any], Window, dict[str, Any]]] = []
     failures: list[dict[str, Any]] = []
     visible_targets = 0
     generated_at = utcnow()
@@ -84,8 +85,8 @@ def build_catalog(
             failures.append({"target_id": target["id"], "target_name": target["name"], "reason": "年度粗筛无可见窗口"})
             continue
         visible_targets += 1
-        candidates.extend((target, window) for window in windows[:WINDOWS_PER_TARGET])
-    opportunities = [_opportunity(target, window) for target, window in candidates]
+        candidates.extend((target, window, _opportunity(target, window)) for window in windows[:WINDOWS_PER_TARGET])
+    opportunities = [opportunity for _, _, opportunity in candidates]
     input_payload = {
         "identity": {"id": profile["identity"]["id"], "version": profile["identity"]["version"]},
         "targets": [
@@ -148,12 +149,19 @@ def build_catalog(
     )
     physical_by_target = {target["id"]: prepare_physical(target["physical"])
                           for target, windows in zip(targets, all_windows) if windows}
-    for index, (target, window) in enumerate(ordered):
+    for index, (target, window, opportunity) in enumerate(ordered):
         # Candidate ranking and unrefined plans use the published coarse precision.
         window = replace(window, start=window.start.astimezone(timezone.utc), end=window.end.astimezone(timezone.utc),
                          max_elevation_deg=round(window.max_elevation_deg, 3), min_range_au=round(window.min_range_au, 6))
         if index < REFINE_WINDOW_LIMIT:
             window = refine_window(window, target, profile, start, end, refine_step_s)
+        source_id = opportunity["opportunity_id"]
+        refined_window = None
+        if window.refined_step_s is not None:
+            refined_window = window.as_dict()
+            refined_window["window_id"] = stable_id(
+                "ref", source_id, refined_window["start_utc"], refined_window["end_utc"], window.refined_step_s,
+            )
         durations = [900]
         if index < MULTI_DURATION_WINDOW_LIMIT:
             durations = [300, 900, 1800]
@@ -170,6 +178,11 @@ def build_catalog(
                 now=generated_at,
             )
             if proposal:
+                proposal["opportunity_id"] = source_id
+                proposal["evidence"].append({
+                    "kind": CATALOG_WINDOW_EVIDENCE,
+                    "refined_window": refined_window,
+                })
                 proposals.append(proposal)
             if len(proposals) >= max_proposals:
                 break
