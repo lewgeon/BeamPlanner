@@ -180,8 +180,12 @@ def _diff(preview: Mapping[str, Any]) -> str:
             f'{fmt_utc(item.get("start_utc"), "%Y-%m-%d")} · {_window_text(item)} UTC</small></div></li>'
         )
     for entry in record_list(diff.get("removed")):
-        item = mapping_value(entry.get("item"))
-        rows.append(f'<li><b>移除</b><div>{_task_name(item)}<small>{fmt_text(entry.get("reason"))}</small></div></li>')
+        item = entry["item"]
+        rows.append(
+            f'<li><b>拟移除</b><div>{_task_name(item)}'
+            f'<small>{fmt_utc(item["start_utc"], None)} – {fmt_utc(item["end_utc"], None)} UTC</small>'
+            f'<small>{fmt_text(entry.get("reason"))}</small></div></li>'
+        )
     blocked = set()
     for entry in record_list(diff.get("unschedulable")):
         reason = fmt_text(entry.get("reason"))

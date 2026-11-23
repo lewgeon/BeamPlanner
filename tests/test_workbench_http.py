@@ -19,9 +19,10 @@ from beamplanner.catalog import CATALOG_WINDOW_EVIDENCE, catalog_target_coverage
 from beamplanner.demo import synthetic_target
 from beamplanner.ephemeris import visibility
 from beamplanner.events import ingest_event, load_fixture_events
+from beamplanner.schedule import validate_items
 from beamplanner.storage import (
-    get_preview, get_target, insert_preview, latest_catalog, latest_profile, latest_schedule, list_events, list_notifications,
-    list_proposals, list_schedule_history, session, upsert_target,
+    get_preview, get_target, insert_preview, insert_schedule_version, latest_catalog, latest_profile, latest_schedule,
+    list_events, list_notifications, list_proposals, list_schedule_history, session, upsert_target,
 )
 from beamplanner.utils import parse_iso
 
@@ -779,6 +780,68 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
                     else:
                         self.assertEqual(result["version"], [current["id"]])
                         self.assertNotEqual(current["id"], base_id)
+
+    def _removal_review_fixture(self):
+        with session(self.temp.settings.db_path) as db:
+            profile = latest_profile(db, self.workspace)
+            base = latest_schedule(db, self.workspace)
+            source = next(e for e in load_fixture_events(self.temp.settings.fixture_dir / "events.json")
+                          if e["key"] == "evt-2027-qb2-short-arc")
+            event = {**source, "key": "s2-replacement",
+                     "nominal_window": {**source["nominal_window"], "start_utc": "2027-04-03T23:55:00Z",
+                                        "end_utc": "2027-04-04T01:00:00Z"}}
+            entry = ingest_event(db, workspace_id=self.workspace, profile=profile, event=event, backfill=True)
+            candidate = next(p for p in list_proposals(db, self.workspace, event_id=entry["event_id"])
+                             if p["duration_s"] == 300)
+            tasks = [
+                {"id": key, "kind": "task", "label": "合作观测 <A>", "locked": False,
+                 "start_utc": start, "end_utc": end}
+                for key, start, end in (
+                    ("cross-midnight", "2027-04-03T23:59:00.250000Z", "2027-04-04T00:04:00Z"),
+                    ("same-day", "2027-04-04T00:05:00Z", "2027-04-04T00:06:00Z"),
+                    ("other-slot", "2027-04-04T01:00:00Z", "2027-04-04T01:05:00Z"),
+                )
+            ]
+            items = base["items"] + tasks
+            validation = validate_items(items, profile)
+            self.assertTrue(validation["ok"], validation)
+            review_base = {**base, "id": "s2-base", "base_version_id": base["id"],
+                           "items": items, "validation": validation}
+            insert_schedule_version(db, review_base)
+        return candidate, review_base
+
+    def test_preview_shows_exact_removal_intervals_and_publishes_only_those_removals(self):
+        candidate, base = self._removal_review_fixture()
+        fields = {"workspace": self.workspace, "csrf": self.csrf_at("/")}
+        status, preview_url, _ = self.request("/actions/preview", {**fields, "proposal_id": candidate["id"]})
+        self.assertEqual(status, 303)
+        preview_id = parse_qs(urlsplit(preview_url).query)["preview"][0]
+        with session(self.temp.settings.db_path) as db:
+            preview = get_preview(db, self.workspace, preview_id)
+            self.assertEqual(preview["status"], READY)
+            self.assertEqual(preview["base_version_id"], base["id"])
+            self.assertCountEqual([row["item"]["id"] for row in preview["diff"]["removed"]],
+                                  ["cross-midnight", "same-day"])
+            self.assertEqual(latest_schedule(db, self.workspace)["items"], base["items"])
+        page = _Doc(self.request(preview_url)[2])
+        rows = page.by_class("op-diff")[0].children
+        removals = [content for label, content in (row.children for row in rows) if label.text() == "拟移除"]
+        self.assertEqual([row.text() for row in removals], ["合作观测 <A>"] * 2)
+        self.assertCountEqual([[detail.text() for detail in row.children] for row in removals], [
+            ["2027-04-03 23:59:00.250000 – 2027-04-04 00:04:00 UTC", "与候选方案冲突，确认后移除该可调整任务"],
+            ["2027-04-04 00:05:00 – 2027-04-04 00:06:00 UTC", "与候选方案冲突，确认后移除该可调整任务"],
+        ])
+        status, published, _ = self.request("/actions/confirm", {
+            **fields, "preview_id": preview_id, "idempotency_key": "confirm-" + preview_id,
+        })
+        self.assertEqual(status, 303)
+        with session(self.temp.settings.db_path) as db:
+            current = latest_schedule(db, self.workspace)
+            self.assertEqual(parse_qs(urlsplit(published).query)["version"], [current["id"]])
+            self.assertEqual(current["base_version_id"], base["id"])
+            self.assertCountEqual([item["id"] for item in current["items"]],
+                                  [item["id"] for item in base["items"]
+                                   if item["id"] not in {"cross-midnight", "same-day"}] + ["cand-" + candidate["id"]])
 
     def test_edit_uses_form_units_invalidates_open_preview_and_builds_new_catalogue(self):
         ok, _, home = self.request("/")
