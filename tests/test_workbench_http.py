@@ -14,7 +14,7 @@ from tests.support import PLANNING_FIXTURE_TIME, TempV2
 from tests.test_ui_workbench import _Doc
 from tests.http_forms import FormClient
 from app.server import BeamHandler
-from beamplanner_status import BLOCKED, CONFIRMED, READY, UTILITY
+from beamplanner_status import BLOCKED, CONFIRMED, READY, REJECTED, UTILITY
 from beamplanner.catalog import CATALOG_WINDOW_EVIDENCE, catalog_target_coverage, catalog_window_trace
 from beamplanner.demo import synthetic_target
 from beamplanner.ephemeris import visibility
@@ -842,6 +842,66 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
             self.assertCountEqual([item["id"] for item in current["items"]],
                                   [item["id"] for item in base["items"]
                                    if item["id"] not in {"cross-midnight", "same-day"}] + ["cand-" + candidate["id"]])
+
+    def test_rejecting_removal_preview_preserves_published_schedule(self):
+        candidate, base = self._removal_review_fixture()
+        fields = {"workspace": self.workspace, "csrf": self.csrf_at("/")}
+        proposal_fields = {**fields, "proposal_id": candidate["id"]}
+        status, preview_url, _ = self.request("/actions/preview", proposal_fields)
+        self.assertEqual(status, 303)
+        preview_id = parse_qs(urlsplit(preview_url).query)["preview"][0]
+        fields["preview_id"] = preview_id
+        with session(self.temp.settings.db_path) as db:
+            preview = get_preview(db, self.workspace, preview_id)
+            self.assertEqual(preview["status"], READY)
+            self.assertEqual(len(preview["diff"]["removed"]), 2)
+            versions = list_schedule_history(db, self.workspace)
+        pending = _Doc(self.request(preview_url)[2])
+        reject_form = next(form for form in pending.tags("form") if form.attrs.get("action") == "/actions/reject")
+        reject_button = next(node for node in reject_form.walk() if node.tag == "button")
+        self.assertEqual(reject_button.deep_text(), "拒绝此次变更")
+        self.assertNotIn("disabled", reject_button.attrs)
+        confirmation = {**fields, "idempotency_key": "confirm-" + preview_id}
+        self.enterContext(patch("app.server.utcnow", return_value=PLANNING_FIXTURE_TIME + timedelta(minutes=11)))
+        status, expired_url, _ = self.request("/actions/confirm", confirmation)
+        self.assertEqual(status, 303)
+        self.assertIn("预览已过期", parse_qs(urlsplit(expired_url).query)["msg"][0])
+
+        status, rejected_url, _ = self.request("/actions/reject", fields)
+        self.assertEqual(status, 303)
+        result = parse_qs(urlsplit(rejected_url).query)
+        self.assertNotIn("msg", result)
+        self.assertEqual(result["preview"], [preview_id])
+        page = _Doc(self.request(rejected_url)[2])
+        outcome = "已拒绝此次变更，未发布新的日程版本。"
+        self.assertEqual(page.by_class("op-outcome")[0].deep_text(), outcome)
+        self.assertEqual(page.by_id("schedule-view")[0].attrs["data-version"], base["id"])
+        self.assertEqual(len([row for row in page.by_class("op-task") if row.children[0].deep_text() == "合作观测 <A>"]), 3)
+        self.assertFalse(page.by_class("op-review-actions"))
+        for previous_url in (preview_url, expired_url):
+            status, _, original_html = self.request(previous_url)
+            self.assertEqual(status, 200)
+            original_page = _Doc(original_html)
+            self.assertEqual(original_page.by_class("op-outcome")[0].deep_text(), outcome)
+            self.assertEqual([message.deep_text() for message in original_page.by_class("flash")], [])
+
+        self.assertEqual(self.request("/actions/reject", fields)[:2], (303, rejected_url))
+        status, failure_url, _ = self.request("/actions/confirm", confirmation)
+        self.assertEqual(status, 303)
+        self.assertEqual(parse_qs(urlsplit(failure_url).query)["msg"], ["该预览已拒绝，无法发布。"])
+        status, new_url, _ = self.request("/actions/preview", proposal_fields)
+        self.assertEqual(status, 303)
+        new_id = parse_qs(urlsplit(new_url).query)["preview"][0]
+        self.assertNotEqual(new_id, preview_id)
+        with session(self.temp.settings.db_path) as db:
+            self.assertEqual(latest_schedule(db, self.workspace)["items"], base["items"])
+            self.assertEqual(list_schedule_history(db, self.workspace), versions)
+            self.assertEqual(get_preview(db, self.workspace, preview_id), {**preview, "status": REJECTED})
+            self.assertEqual(get_preview(db, self.workspace, new_id)["status"], READY)
+            decisions = db.execute("SELECT proposal_id, action, actor FROM decisions").fetchall()
+            self.assertEqual([tuple(row) for row in decisions], [(candidate["id"], "rejected", self.temp.user["id"])])
+            audit = db.execute("SELECT actor FROM audit_log WHERE entity_id=? AND action='user_rejected'", (preview_id,))
+            self.assertEqual([row["actor"] for row in audit], [self.temp.user["id"]])
 
     def test_edit_uses_form_units_invalidates_open_preview_and_builds_new_catalogue(self):
         ok, _, home = self.request("/")

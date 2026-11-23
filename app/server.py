@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from beamplanner_status import ACTIVE, ALREADY_SCHEDULED, DISABLED, DUPLICATE, IDEMPOTENT, PUBLISHED, READY
+from beamplanner_status import ACTIVE, ALREADY_SCHEDULED, DISABLED, DUPLICATE, IDEMPOTENT, PUBLISHED, READY, REJECTED
 from beamplanner import __version__
 from beamplanner.auth import (
     SESSION_TTL_SECONDS,
@@ -858,16 +858,18 @@ class BeamHandler(BaseHTTPRequestHandler):
             return self._schedule_result(result)
 
         if action == "reject":
+            preview_id = form.get("preview_id", "")
             result = reject_proposal(
                 connection,
                 workspace_id=workspace_id,
-                preview_id=form.get("preview_id", ""),
+                preview_id=preview_id,
                 actor=actor,
                 note=(form.get("note") or "").strip(),
             )
             if result["status"] == ALREADY_SCHEDULED:
                 return self._schedule_result(result)
-            return "schedule", "已拒绝/暂缓；正式日程未改变。", "info"
+            self._last_preview_id = preview_id
+            return "schedule", "", "info"
 
         raise ValueError(f"未知操作：{action}")
 
@@ -966,6 +968,8 @@ class BeamHandler(BaseHTTPRequestHandler):
             ctx.update(schedule=schedule, schedules=list_schedule_history(connection, workspace_id),
                        agenda_month=query.get("agenda_month", [""])[0])
             if preview is not None:
+                if preview["status"] == REJECTED:
+                    ctx["msg"] = ""
                 proposal = get_proposal(connection, workspace_id, preview["proposal_id"])
                 deadline, time_error = preview_timing(preview, proposal, now=utcnow())
                 if (preview["status"] == READY and preview["diff"] is not None

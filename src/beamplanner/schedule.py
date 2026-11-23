@@ -314,6 +314,8 @@ def confirm_preview(
     preview = get_preview(connection, workspace_id, preview_id)
     if not preview:
         raise ValueError("预览不存在或不属于当前工作区")
+    if preview["status"] == REJECTED:
+        raise ValueError("该预览已拒绝，无法发布。")
     latest = latest_schedule(connection, workspace_id)
     if latest is not None and has_scheduled_proposal(latest, preview["proposal_id"]):
         return {"status": ALREADY_SCHEDULED, "version": latest}

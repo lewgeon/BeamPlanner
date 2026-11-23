@@ -218,7 +218,7 @@ def _preview(preview: Mapping[str, Any], ctx: Mapping[str, Any], latest: Mapping
     if status == CONFIRMED:
         reason = "该预览已发布。"
     elif status == REJECTED:
-        reason = "该预览已暂缓。"
+        reason = "已拒绝此次变更，未发布新的日程版本。"
     elif scheduled:
         reason = "方案已在当前日程中。"
     elif proposal_status == SUPERSEDED:
@@ -247,7 +247,7 @@ def _preview(preview: Mapping[str, Any], ctx: Mapping[str, Any], latest: Mapping
         + button("确认并发布新版本", disabled=not can_confirm), cls="op-confirm",
     )
     reject = form(
-        "/actions/reject", fields + button("暂缓此次变更", variant="secondary",
+        "/actions/reject", fields + button("拒绝此次变更", variant="secondary",
                                            disabled=bool(scheduled) or status not in {READY, BLOCKED}),
     )
     proposal_link = ""
@@ -266,7 +266,8 @@ def _preview(preview: Mapping[str, Any], ctx: Mapping[str, Any], latest: Mapping
             ("观测窗口结束（UTC）", fmt_utc(ctx.get("preview_window_end"), None)),
             ("预览有效至（UTC）", fmt_utc(preview.get("expires_at"), None)),
         ))
-        + _diff(preview) + f'<div class="op-review-actions">{confirm}{reject}</div>'
+        + _diff(preview)
+        + (f'<div class="op-review-actions">{confirm}{reject}</div>' if status != REJECTED else "")
         + f'<details class="op-details"><summary>预览记录</summary><dl class="op-record">'
         + f'<div><dt>预览标识</dt><dd>{fmt_text(key)}</dd></div>'
         + f'<div><dt>基准版本</dt><dd>{fmt_text(base_id, "空日程")}</dd></div>'
