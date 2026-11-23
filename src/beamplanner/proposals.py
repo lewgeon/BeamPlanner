@@ -72,7 +72,7 @@ def build_proposal(
     先过两件硬条件：积分时长不超过设备连续观测上限；窗口能容纳积分时长和
     窗口内准备时间（准备口径为 pre 时，准备在窗口前完成，不占窗口）。任一
     不满足就返回 None。然后算信噪比、二维距离—距离率信息增益 G、能耗与费用，
-    按设备效用策略合成 u_value，并按质量与 G 是否可用决定进入效用、可行性—
+    按设备效用策略合成 u_value，并按质量与 U 是否可用决定进入效用、可行性—
     紧迫性还是信息需求轨。
 
     Args:
@@ -137,7 +137,7 @@ def build_proposal(
     feasibility = _quality_status_to_feasibility(quality["status"])
     if nominal:
         feasibility = NOMINAL
-    if gain is not None and gain.status == KNOWN and feasibility == QUALIFIED:
+    if utility.value is not None and feasibility == QUALIFIED:
         ranking_mode = UTILITY
     elif feasibility in {QUALIFIED, NOMINAL}:
         ranking_mode = FEASIBILITY_URGENCY

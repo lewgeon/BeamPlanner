@@ -6,7 +6,7 @@ from dataclasses import replace
 from datetime import date, datetime, time as clock_time, timedelta, timezone
 from typing import Any
 
-from beamplanner_status import FEASIBILITY_URGENCY, KNOWN, PUBLISHED, UTILITY
+from beamplanner_status import KNOWN, PUBLISHED
 from .ephemeris import coarse_windows_for_targets, refine_window
 from .models import Window
 from .proposals import build_proposal
@@ -99,8 +99,6 @@ def build_day_proposals(catalog: dict[str, Any], profile: dict[str, Any],
                 physical=physical, policy=policy, duration_s=duration, catalog_version_id=catalog["id"], now=now,
             )
             if proposal:
-                if proposal["ranking_mode"] == UTILITY and proposal["u_value"] is None:
-                    proposal["ranking_mode"] = FEASIBILITY_URGENCY
                 proposal["id"] = stable_id("prop", catalog["id"], day.isoformat(), source_id, duration)
                 proposal["opportunity_id"] = source_id
                 proposal["evidence"].append(trace)

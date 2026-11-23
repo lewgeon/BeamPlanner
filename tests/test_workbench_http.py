@@ -14,7 +14,7 @@ from tests.support import PLANNING_FIXTURE_TIME, TempV2
 from tests.test_ui_workbench import _Doc
 from tests.http_forms import FormClient
 from app.server import BeamHandler
-from beamplanner_status import BLOCKED, CONFIRMED, READY, REJECTED, UTILITY
+from beamplanner_status import BLOCKED, CONFIRMED, FEASIBILITY_URGENCY, KNOWN, QUALIFIED, READY, REJECTED, UTILITY
 from beamplanner.catalog import CATALOG_WINDOW_EVIDENCE, catalog_target_coverage, catalog_window_trace
 from beamplanner.demo import synthetic_target
 from beamplanner.ephemeris import visibility
@@ -22,7 +22,7 @@ from beamplanner.events import ingest_event, load_fixture_events
 from beamplanner.schedule import validate_items
 from beamplanner.storage import (
     get_preview, get_target, insert_preview, insert_schedule_version, latest_catalog, latest_profile, latest_schedule,
-    list_events, list_notifications, list_proposals, list_schedule_history, session, upsert_target,
+    list_events, list_notifications, list_proposals, list_schedule_history, save_profile, session, upsert_target,
 )
 from beamplanner.utils import parse_iso
 
@@ -105,6 +105,41 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
         self.assertIn("暂无可执行方案", revised.by_id("sec-selected")[0].deep_text())
         self.assertEqual(len(revised.by_class("op-option")), 3)  # retained under historical proposals
         self.assertIn("历史方案 · 3", revised.by_id("sec-selected")[0].deep_text())
+
+    def test_event_with_gain_but_missing_cost_stays_available_and_notifies(self):
+        with session(self.temp.settings.db_path) as db:
+            profile = latest_profile(db, self.workspace)
+            profile["identity"]["version"] = "cost-policy"
+            profile["policy"]["weights"].update(w_t=0.2, w_c=0.1)
+            del profile["radar"]["electricity_price_per_kwh"]
+            save_profile(db, self.workspace, profile)
+        fields = {"workspace": self.workspace, "csrf": self.csrf_at("/"), "event_key": "evt-2027-tc3-live"}
+        status, location, _ = self.request("/actions/inject_event", fields)
+        self.assertEqual(status, 303)
+        result = parse_qs(urlsplit(location).query)
+        self.assertEqual(result["msg_level"], ["info"], result["msg"])
+        event_id = result["event"][0]
+        with session(self.temp.settings.db_path) as db:
+            event = next(item for item in list_events(db, self.workspace) if item["id"] == event_id)
+            self.assertEqual(event["ranking_mode"], FEASIBILITY_URGENCY)
+            plans = list_proposals(db, self.workspace, event_id=event_id)
+            qualified = [plan for plan in plans if plan["feasibility_status"] == QUALIFIED]
+            self.assertTrue(qualified)
+            for plan in qualified:
+                self.assertEqual(plan["g_status"], KNOWN)
+                self.assertIsNotNone(plan["g_nats"])
+                self.assertIsNone(plan["u_value"])
+                self.assertEqual(plan["ranking_mode"], FEASIBILITY_URGENCY)
+            notice, = list_notifications(db, self.workspace)
+            self.assertEqual(notice["event_id"], event_id)
+            self.assertIn("U 不可用", notice["body"])
+        page = _Doc(self.request(location)[2])
+        selected = page.by_id("sec-selected")[0]
+        self.assertIn("可行性—紧迫性轨", selected.deep_text())
+        self.assertIn("U 不可用", selected.deep_text())
+        self.assertIn("U 不可用", page.by_id("notification-list")[0].deep_text())
+        detail = page.by_class("op-option")[0].attrs["href"]
+        self.assertIn("U 不可用", self.request(detail)[2])
 
     def test_event_details_report_missing_inputs_separately_from_site_match(self):
         original = load_fixture_events(self.temp.settings.fixture_dir / "events.json")[0]

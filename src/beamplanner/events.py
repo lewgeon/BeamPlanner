@@ -393,6 +393,8 @@ def _notification_body(name: str, best: dict[str, Any] | None, note: str) -> str
             f"窗口截止 {best['expires_at']}。"
         )
     gain = f"G 估计为 {best['g_nats']:.4f} nats" if best["g_status"] == KNOWN else "G 待补"
+    if best["u_value"] is None:
+        gain += "，U 不可用"
     return (
         f"可行性—紧迫性轨：{name}，{gain}。"
         f"机会截止 {best['expires_at']}，建议 {best['duration_s']} 秒。{note}"

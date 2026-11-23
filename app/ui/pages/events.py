@@ -61,11 +61,13 @@ def _proposal_table(proposals: Sequence[Mapping[str, Any]], workspace: str, even
             state += f'<small>{esc(label_of(labels, "ranking", item["ranking_mode"]))}</small>'
         start = fmt_utc(item.get("start_utc"))
         cost = mapping_value(item.get("cost"))
+        utility = item.get("u_value")
+        utility_text = "U 不可用" if utility is None else fmt_num(utility, 3)
         rows.append(
             '<tr><td><a class="op-option" '
             f'href="{href}">{fmt_text(item.get("duration_s"))} s <span aria-hidden="true">↗</span></a>'
             f'<small>{start} UTC</small>{state}</td>'
-            f'<td>{fmt_num(item.get("g_nats"), 3)}</td><td>{fmt_num(item.get("u_value"), 3)}</td>'
+            f'<td>{fmt_num(item.get("g_nats"), 3)}</td><td>{utility_text}</td>'
             f'<td>{fmt_num(cost.get("energy_kwh"), 2)}</td></tr>'
         )
     if not rows:
@@ -74,8 +76,8 @@ def _proposal_table(proposals: Sequence[Mapping[str, Any]], workspace: str, even
         (("积分时长", "left"), ("G / nats", "right"), ("效用 U", "right"), ("能耗 / kWh", "right")),
         "".join(rows), caption="候选方案：积分时长、信息增益、效用和合成能耗估计",
     )
-    if any(item.get("g_nats") is None or item.get("u_value") is None for item in proposals):
-        result += '<p class="op-note">收益或效用缺少计算依据时显示「—」。</p>'
+    if any(item.get("g_nats") is None for item in proposals):
+        result += '<p class="op-note">G 缺少计算依据时显示「—」。</p>'
     return result
 
 
