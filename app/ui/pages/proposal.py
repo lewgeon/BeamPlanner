@@ -153,13 +153,13 @@ def _decision(ctx: Mapping[str, Any], proposal: Mapping[str, Any], workspace: st
     elif time_error:
         help_text = time_error
     elif not schedule_id:
-        help_text = "生成预览需要已发布的基准日程。"
+        help_text = "当前日程为空。生成预览后，可确认发布首版日程。"
     else:
         help_text = "先查看将新增、移除的任务及资源冲突，再决定是否发布。"
     preview_form = form(
         "/actions/preview", csrf_field(ctx.get("csrf") or "")
         + hidden_fields({"workspace": workspace, "proposal_id": proposal.get("id")})
-        + button("生成日程变更预览", disabled=scheduled or outdated or bool(time_error) or not schedule_id),
+        + button("生成日程变更预览", disabled=scheduled or outdated or bool(time_error)),
     )
     schedule_link = page_url(workspace, "schedule")
     link_text = "查看设备日程"

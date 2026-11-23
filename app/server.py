@@ -825,8 +825,6 @@ class BeamHandler(BaseHTTPRequestHandler):
             if not proposal:
                 raise ValueError("方案不存在或不属于当前工作区")
             base = latest_schedule(connection, workspace_id)
-            if not base:
-                raise ValueError("没有基准日程")
             profile = latest_profile(connection, workspace_id)
             preview = preview_proposal(
                 connection,

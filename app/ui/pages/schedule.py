@@ -205,7 +205,8 @@ def _preview(preview: Mapping[str, Any], ctx: Mapping[str, Any], latest: Mapping
     readable_diff = preview["diff"] is not None
     status = preview.get("status")
     time_error = ctx.get("preview_time_error")
-    stale = latest and preview.get("base_version_id") != latest.get("id")
+    base_id = preview.get("base_version_id")
+    stale = base_id != latest.get("id")
     proposal_status = ctx.get("preview_proposal_status")
     outdated = proposal_status in {SUPERSEDED, PROFILE_CHANGED}
     scheduled = ctx.get("preview_proposal_scheduled")
@@ -231,6 +232,8 @@ def _preview(preview: Mapping[str, Any], ctx: Mapping[str, Any], latest: Mapping
             reason += f" {detail}"
     elif not can_confirm:
         reason = "独立校验未通过，请检查资源冲突或运行约束。"
+    elif base_id is None:
+        reason = "当前日程为空。确认后发布首版日程。"
     else:
         reason = "独立校验已通过，确认后发布为新的日程版本。"
     confirm = form(
@@ -262,7 +265,7 @@ def _preview(preview: Mapping[str, Any], ctx: Mapping[str, Any], latest: Mapping
         + _diff(preview) + f'<div class="op-review-actions">{confirm}{reject}</div>'
         + f'<details class="op-details"><summary>预览记录</summary><dl class="op-record">'
         + f'<div><dt>预览标识</dt><dd>{fmt_text(key)}</dd></div>'
-        + f'<div><dt>基准版本</dt><dd>{fmt_text(preview.get("base_version_id"))}</dd></div>'
+        + f'<div><dt>基准版本</dt><dd>{fmt_text(base_id, "空日程")}</dd></div>'
         + f'<div><dt>校验器</dt><dd>{fmt_text(validation.get("validator"))}</dd></div>'
         + '</dl></details></section>'
     )
@@ -289,7 +292,8 @@ def render_schedule_view(ctx: Mapping[str, Any]) -> str:
             + _agenda(items, workspace) + '</section>'
         )
     else:
-        agenda = empty_state("尚无已发布日程", "需要先为当前工作区建立基准日程。")
+        action = f'<a class="btn btn--secondary" href="{page_url(workspace, "catalog")}">浏览年度目录</a>'
+        agenda = empty_state("尚无已发布日程", "选择候选方案并确认预览后，即可发布首版日程。", action=action)
     return (
         f'<div class="op-runbook-grid" id="schedule-view" data-version="{esc(chosen_id)}">'
         + agenda + render_calendar(ctx) + _history(versions, chosen_id, workspace) + '</div>'

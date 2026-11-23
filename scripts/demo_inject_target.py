@@ -10,24 +10,20 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "src"))
 
-from beamplanner_status import DUPLICATE, PUBLISHED, UNKNOWN  # noqa: E402
+from beamplanner_status import DUPLICATE, UNKNOWN  # noqa: E402
 from beamplanner.config import project_path  # noqa: E402
 from beamplanner.demo import DEMO_DB_PATH, DEMO_WORKSPACE_ID, synthetic_target  # noqa: E402
 from beamplanner.events import ingest_event  # noqa: E402
 from beamplanner.live_event import build_event_from_target  # noqa: E402
 from beamplanner.models import target_label  # noqa: E402
 from beamplanner.proposals import rank_proposals  # noqa: E402
-from beamplanner.schedule import validate_items  # noqa: E402
 from beamplanner.storage import (  # noqa: E402
-    audit,
     get_workspace,
-    insert_schedule_version,
     latest_profile,
-    latest_schedule,
     list_proposals,
     session,
 )
-from beamplanner.utils import parse_iso, stable_id, utcnow_iso  # noqa: E402
+from beamplanner.utils import parse_iso  # noqa: E402
 
 
 _BUILTIN_TARGETS: dict[str, tuple[int, str, list[str]]] = {
@@ -86,37 +82,6 @@ def _load_target(value: str) -> tuple[str, dict[str, Any]]:
     return value, _builtin_target(value)
 
 
-def _ensure_empty_baseline(
-    connection: Any, workspace_id: str, profile: dict[str, Any]
-) -> dict[str, Any] | None:
-    """确认工作区已有日程基准版本；没有时写入一个空基准并返回该版本。"""
-    if latest_schedule(connection, workspace_id):
-        return None
-    version = {
-        "id": stable_id("sch", workspace_id, "demo-baseline"),
-        "workspace_id": workspace_id,
-        "base_version_id": None,
-        "status": PUBLISHED,
-        "actor": "demo-inject",
-        "idempotency_key": None,
-        "items": [],
-        "validation": validate_items([], profile),
-        "diff": {"added": [], "removed": [], "kept": [], "moved": [], "unschedulable": []},
-        "created_at": utcnow_iso(),
-    }
-    insert_schedule_version(connection, version)
-    audit(
-        connection,
-        workspace_id,
-        "schedule",
-        version["id"],
-        "baseline_created",
-        "demo-inject",
-        "演示空基线",
-    )
-    return version
-
-
 def _format_number(value: Any) -> str:
     return UNKNOWN if value is None else f"{float(value):.4f}"
 
@@ -172,7 +137,6 @@ def main() -> int:
                 event=event,
                 actor="demo-inject",
             )
-            baseline = _ensure_empty_baseline(connection, args.workspace, profile)
             proposals = list_proposals(connection, args.workspace, event_id=result["event_id"])
             workspace_name = workspace["name"]
     except (KeyError, TypeError, ValueError) as exc:
@@ -196,7 +160,6 @@ def main() -> int:
     print(f"g_nats={_format_number(best.get('g_nats')) if best else UNKNOWN}")
     print(f"u_value={_format_number(best.get('u_value')) if best else UNKNOWN}")
     print(f"notifications={result['notifications']}")
-    print(f"schedule_baseline={'created' if baseline else 'existing'}")
     if result["status"] == DUPLICATE:
         print("说明：同一目标的事件已存在，本次没有重复创建。")
     return 0

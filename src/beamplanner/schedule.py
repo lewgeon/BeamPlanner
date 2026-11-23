@@ -200,11 +200,11 @@ def preview_proposal(
     workspace_id: str,
     profile: dict[str, Any],
     proposal: dict[str, Any],
-    base_version: dict[str, Any],
+    base_version: dict[str, Any] | None,
     actor: str,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    if has_scheduled_proposal(base_version, proposal["id"]):
+    if base_version is not None and has_scheduled_proposal(base_version, proposal["id"]):
         return {"status": ALREADY_SCHEDULED, "version": base_version}
     if proposal.get("status") == SUPERSEDED:
         raise ValueError("轨道已更新，请选择最新事件中的方案")
@@ -214,7 +214,8 @@ def preview_proposal(
     _, time_error = proposal_timing(proposal, now=now)
     if time_error:
         raise ValueError(time_error)
-    base_items = [dict(item) for item in base_version["items"]]
+    base_id = base_version["id"] if base_version is not None else None
+    base_items = base_version["items"] if base_version is not None else []
     target = get_target(connection, proposal["target_id"])
     name = target["name"] if target is not None else None
     candidate = {
@@ -273,11 +274,11 @@ def preview_proposal(
             ["科学评分低或被标记未知，不影响用户最终科学决定"] if proposal.get("u_value") is None else []
         ),
     }
-    preview_id = stable_id("prev", workspace_id, proposal["id"], base_version["id"], iso(now), uuid.uuid4().hex[:8])
+    preview_id = stable_id("prev", workspace_id, proposal["id"], base_id, iso(now), uuid.uuid4().hex[:8])
     preview = {
         "id": preview_id,
         "workspace_id": workspace_id,
-        "base_version_id": base_version["id"],
+        "base_version_id": base_id,
         "proposal_id": proposal["id"],
         "diff": diff,
         "validation": validation,
@@ -327,21 +328,20 @@ def confirm_preview(
     _, time_error = preview_timing(preview, current_proposal, now=now)
     if time_error:
         raise ValueError(time_error)
-    if latest is None:
-        raise ValueError("没有基准日程版本")
-    if latest["id"] != preview["base_version_id"]:
+    base_id = latest["id"] if latest is not None else None
+    if base_id != preview["base_version_id"]:
         raise ValueError("基准日程版本已变化，必须重新预览")
     diff = preview["diff"]
     if diff is None:
         raise ValueError(preview["diff_error"] + "，请重新生成预览")
-    items = apply_schedule_diff(latest["items"], diff)
+    items = apply_schedule_diff(latest["items"] if latest is not None else [], diff)
     validation = validate_items(items, profile)
     if not validation["ok"]:
         raise ValueError("最终计划未通过独立校验：" + validation["violations"][0]["message"])
     version = {
         "id": version_id,
         "workspace_id": workspace_id,
-        "base_version_id": latest["id"],
+        "base_version_id": base_id,
         "status": PUBLISHED,
         "actor": actor,
         "idempotency_key": idempotency_key,

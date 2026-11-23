@@ -1036,7 +1036,8 @@ def insert_preview(connection: sqlite3.Connection, preview: dict[str, Any]) -> N
         (
             preview["id"],
             preview["workspace_id"],
-            preview["base_version_id"],
+            # An empty base has no version ID. The preview column is NOT NULL.
+            "" if preview["base_version_id"] is None else preview["base_version_id"],
             preview["proposal_id"],
             json_dumps(preview.get("diff", {})),
             json_dumps(preview.get("validation", {})),
@@ -1054,6 +1055,8 @@ def get_preview(connection: sqlite3.Connection, workspace_id: str, preview_id: s
     if not row:
         return None
     data = dict(row)
+    if data["base_version_id"] == "":
+        data["base_version_id"] = None
     try:
         data["diff"] = _read_schedule_diff(data, "预览")
     except ScheduleItemsError as exc:
