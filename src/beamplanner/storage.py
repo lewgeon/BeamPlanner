@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from contextlib import contextmanager
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -926,6 +927,9 @@ def list_proposals(
     catalog_version_id: str | None = None,
     event_id: str | None = None,
     limit: int | None = None,
+    *,
+    target_id: str | None = None,
+    observing_day: date | None = None,
 ) -> list[dict[str, Any]]:
     sql = "SELECT * FROM proposals WHERE workspace_id = ?"
     params: list[Any] = [workspace_id]
@@ -935,6 +939,12 @@ def list_proposals(
     if event_id:
         sql += " AND event_id = ?"
         params.append(event_id)
+    if target_id:
+        sql += " AND target_id = ?"
+        params.append(target_id)
+    if observing_day is not None:
+        sql += " AND start_utc >= ? AND start_utc < ?"
+        params.extend((observing_day.isoformat(), (observing_day + timedelta(days=1)).isoformat()))
     sql += " ORDER BY COALESCE(u_value, -1) DESC, target_id, duration_s"
     if limit:
         sql += " LIMIT ?"

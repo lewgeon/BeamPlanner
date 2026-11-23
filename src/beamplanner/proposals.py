@@ -183,8 +183,8 @@ def build_proposal(
         "duration_s": duration_s,
         "setup_seconds": setup_s,
         "setup_scope": setup_scope,
-        "start_utc": iso(start),
-        "end_utc": iso(end),
+        "start_utc": start.astimezone(timezone.utc).isoformat(),
+        "end_utc": end.astimezone(timezone.utc).isoformat(),
         "g_nats": gain.g_nats if gain else None,
         "g_status": g_status,
         "g_dim": 2,
@@ -201,7 +201,7 @@ def build_proposal(
                 "note": "合成二体几何；正式版本需替换为 JPL Horizons/SBDB 来源快照",
             }
         ],
-        "expires_at": iso(window.end),
+        "expires_at": window.end.astimezone(timezone.utc).isoformat(),
         "status": ACTIVE,
     }
 

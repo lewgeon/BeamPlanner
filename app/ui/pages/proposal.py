@@ -15,6 +15,9 @@ def _origin(ctx: Mapping[str, Any], proposal: Mapping[str, Any], workspace: str)
         text, href = "返回巡天事件", page_url(workspace, "events", event=proposal["event_id"])
     else:
         filters = {key: ctx[key] for key in ("month", "track", "q", "page", "target", "day") if ctx.get(key)}
+        day = mapping_value(ctx.get("proposal_catalog_windows")).get("day")
+        if day:
+            filters.update(view="proposals", target=proposal["target_id"], day=day)
         text = "返回年度目录"
         href = page_url(workspace, "catalog", catalog=proposal.get("catalog_version_id"), **filters) + "#catalog-results"
     return f'<a class="op-back" href="{href}"><span aria-hidden="true">←</span> {text}</a>'
@@ -47,10 +50,10 @@ def _catalog_windows(trace: Mapping[str, Any] | None) -> str:
         return f'{fmt_utc(window["start_utc"], pattern)} – {fmt_utc(window["end_utc"], pattern)}'
 
     coarse = trace["coarse"]
-    refined = trace["refined"]
+    calculation = trace["refined"]
     return field_list((
         ("目录粗筛窗口（UTC）", interval(coarse) if coarse else "未找到关联窗口"),
-        ("方案计算窗口（UTC）", interval(refined) if refined else "采用目录粗筛窗口"),
+        ("方案计算窗口（UTC）", interval(calculation) if calculation else "采用目录粗筛窗口"),
     ), columns=1)
 
 
@@ -88,11 +91,13 @@ def _gain(proposal: Mapping[str, Any]) -> str:
         for key, value in components.items() if isinstance(value, (int, float))
     )
     reason = components.get("g_reason") if proposal.get("g_status") != KNOWN else ""
+    g_value = f'{fmt_num(proposal["g_nats"], 4)} <small>nats</small>' if proposal.get("g_status") == KNOWN else "G 不可用"
+    u_value = fmt_num(proposal["u_value"], 4) if proposal.get("u_value") is not None else "U 不可用"
     return (
         '<section class="op-sheet"><div class="op-section-head"><h2>信息增益与效用分解</h2></div>'
         '<p class="op-note">G 表示二维距离—距离率局部高斯信息增益。U 按本站策略综合收益、紧迫性与资源成本。</p>'
-        f'<div class="op-reading-pair"><div><span>信息增益 G</span><strong>{fmt_num(proposal.get("g_nats"), 4)}'
-        f' <small>nats</small></strong></div><div><span>效用 U</span><strong>{fmt_num(proposal.get("u_value"), 4)}</strong></div></div>'
+        f'<div class="op-reading-pair"><div><span>信息增益 G</span><strong>{g_value}</strong></div>'
+        f'<div><span>效用 U</span><strong>{u_value}</strong></div></div>'
         + (f'<p class="op-note">{fmt_text(reason)}</p>' if reason else "")
         + '<details class="op-details"><summary>查看计算分量</summary>'
         + table((("分量", "left"), ("数值", "right")), parts, caption="信息增益与效用分量",

@@ -15,7 +15,7 @@ from app.render import render_page  # noqa: E402
 from app.server import BeamHandler, COOKIE_NAME  # noqa: E402
 from beamplanner.auth import create_session, create_user  # noqa: E402
 from beamplanner.config import load_settings, project_path  # noqa: E402
-from beamplanner.demo import DEMO_WORKSPACE_ID, seed_workspace  # noqa: E402
+from beamplanner.demo import DEMO_WORKSPACE_ID, seed_workspace, synthetic_target  # noqa: E402
 from beamplanner.events import ingest_fixture_events  # noqa: E402
 from beamplanner.schedule import confirm_preview, preview_proposal  # noqa: E402
 from beamplanner.storage import (  # noqa: E402
@@ -58,7 +58,12 @@ def main() -> None:
         assert "beamplanner" in page
         print(tab, "page", len(page))
 
-    ctx = handler._context({"tab": ["catalog"], "workspace": [DEMO_WORKSPACE_ID]})
+    selection = {"catalog": summary["catalog"], "target": synthetic_target(2)["id"], "day": "2027-01-01"}
+    with session(settings.db_path) as connection:
+        handler._begin_authorized_write(connection, owner["id"], "member", DEMO_WORKSPACE_ID)
+        handler._dispatch("generate_day_proposals", selection, connection, DEMO_WORKSPACE_ID, owner["id"])
+    ctx = handler._context({"tab": ["catalog"], "workspace": [DEMO_WORKSPACE_ID],
+                            **{key: [value] for key, value in selection.items()}})
     utility = [item for item in ctx["proposals"] if item["ranking_mode"] == UTILITY]
     if not utility:
         raise AssertionError("没有收益轨方案")

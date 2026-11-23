@@ -220,6 +220,31 @@ async function checkNarrowUnread(page) {
   }
 }
 
+async function checkDayProposals(page, day, coarseStart, localNavigation = false) {
+  await page.goto(base.href);
+  const result = page.locator("#catalog-results");
+  assert.equal(await result.locator('a[href*="tab=proposal"]').count(), 0);
+  const picker = page.locator(".cat-coverage-picker");
+  const target = await picker.locator("option").filter({hasText: "Ryugu"}).getAttribute("value");
+  await picker.locator('select[name="target"]').selectOption(target);
+  await picker.locator('input[name="day"]').fill(day);
+  await picker.getByRole("button", {name: "查看覆盖"}).click();
+  const generate = result.getByRole("button", {name: "生成当天候选方案"});
+  await generate.click();
+  if (localNavigation) {
+    await page.evaluate(() => { window.dayNavigation = true; });
+    await result.locator('[data-focus-key="view-windows"]').click();
+    await page.waitForURL(url => url.searchParams.get("view") === "windows");
+    await result.locator('[data-focus-key="view-proposals"]').click();
+    await page.waitForURL(url => url.searchParams.get("view") === "proposals");
+    assert.equal(await page.evaluate(() => window.dayNavigation), true);
+  }
+  await result.locator('.cat-open a').first().click();
+  assert.ok((await page.locator(".op-window").textContent()).includes(coarseStart));
+  await page.getByRole("button", {name: "生成日程变更预览"}).click();
+  await page.waitForURL(url => url.searchParams.has("preview"));
+}
+
 async function main() {
   const browser = await chromium.launch({executablePath: process.env.BEAM_CHROMIUM || undefined});
   try {
@@ -231,6 +256,8 @@ async function main() {
     await checkHistory(page);
     await checkLayout(page);
     await checkNarrowUnread(page);
+    await page.setViewportSize({width: 390, height: 780});
+    await checkDayProposals(page, "2027-01-16", "2027-01-15 23:00:00", true);
     assert.deepEqual(errors, []);
 
     const noJs = await browser.newPage({javaScriptEnabled: false});
@@ -239,7 +266,8 @@ async function main() {
     assert.equal(await noJs.locator("#layout-toggle").isVisible(), false);
     await noJs.locator('[data-focus-key="view-windows"]').click();
     assert.match(await noJs.locator("#catalog-results th:nth-child(3)").textContent(), /距离/);
-    console.log("Verified catalogue history, race handling, focus, layout, field geometry and non-JS navigation.");
+    await checkDayProposals(noJs, "2027-01-17", "2027-01-16 23:00:00");
+    console.log("Verified catalogue history, race handling, focus, layout, field geometry and day proposal previews with and without JS.");
   } finally {
     await browser.close();
   }

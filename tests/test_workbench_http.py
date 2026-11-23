@@ -4,7 +4,9 @@ from __future__ import annotations
 import json
 import threading
 import unittest
+from datetime import date, timedelta
 from http.server import ThreadingHTTPServer
+from unittest.mock import patch
 from urllib.parse import urlsplit, parse_qs, urlencode
 
 from tests.support import TempV2
@@ -12,10 +14,10 @@ from tests.test_ui_workbench import _Doc
 from tests.http_forms import FormClient
 from app.server import BeamHandler
 from beamplanner_status import UTILITY
-from beamplanner.catalog import CATALOG_WINDOW_EVIDENCE
+from beamplanner.catalog import CATALOG_WINDOW_EVIDENCE, catalog_target_coverage, catalog_window_trace
 from beamplanner.demo import synthetic_target
 from beamplanner.events import ingest_event, load_fixture_events
-from beamplanner.storage import latest_catalog, latest_profile, latest_schedule, list_proposals, session
+from beamplanner.storage import get_preview, get_target, latest_catalog, latest_profile, latest_schedule, list_proposals, session, upsert_target
 
 
 class WorkbenchHTTPTests(FormClient, unittest.TestCase):
@@ -60,10 +62,21 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
             "workspace": self.workspace, "csrf": self.csrf_at("/"),
         })
         self.assertEqual(status, 303)
+        target_id = synthetic_target(2)["id"]
         with session(self.temp.settings.db_path) as db:
             catalog = latest_catalog(db, self.workspace)
+            self.assertEqual(list_proposals(db, self.workspace, catalog["id"]), [])
+        status, location, _ = self.request("/actions/generate_day_proposals", {
+            "workspace": self.workspace, "csrf": self.csrf_at("/"), "catalog": catalog["id"],
+            "target": target_id, "day": "2027-01-01",
+        })
+        self.assertEqual(status, 303)
+        results = _Doc(self.request(location)[2])
+        self.assertIn("共 3 条", results.by_id("catalog-results")[0].deep_text())
+        self.assertEqual(next(a for a in results.tags("a") if a.attrs.get("data-focus-key") == "track-all")
+                         .attrs["aria-current"], "true")
+        with session(self.temp.settings.db_path) as db:
             windows = {item["opportunity_id"]: item for item in catalog["opportunities"]}
-            target_id = synthetic_target(2)["id"]
             proposal = next(item for item in list_proposals(db, self.workspace, catalog["id"])
                             if item["target_id"] == target_id and item["duration_s"] == 300
                             and item["start_utc"] == "2027-01-01T01:16:00+00:00")
@@ -90,6 +103,100 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("该目录方案未保存计算窗口证据", page)
         self.assertNotIn("方案计算窗口（UTC）", page)
+
+    def test_generates_selected_day_outside_seeded_windows_and_previews_cross_midnight_source(self):
+        target_id = synthetic_target(2)["id"]
+        day = "2027-01-16"
+        with session(self.temp.settings.db_path) as db:
+            catalog = latest_catalog(db, self.workspace)
+            baseline = latest_schedule(db, self.workspace)
+            original = list_proposals(db, self.workspace, catalog["id"])
+            self.assertTrue(any(p["target_id"] == target_id for p in original))
+            self.assertFalse(any(p["target_id"] == target_id and p["start_utc"].startswith(day) for p in original))
+            source = next(w for w in catalog["opportunities"] if w["target_id"] == target_id
+                          and w["start_utc"] == "2027-01-15T23:00:00+00:00")
+        action = "/actions/generate_day_proposals"
+        initial = self.request("/")[2]
+        self.assertIn('data-focus-key="view-windows"', initial)
+        self.assertNotIn("tab=proposal", initial)
+        filters = {"workspace": self.workspace, "tab": "catalog", "catalog": catalog["id"],
+                   "target": target_id, "day": day}
+        _, _, selected = self.request("/?" + urlencode(filters))
+        self.assertNotIn("tab=proposal", selected)
+        generate = next(f for f in _Doc(selected).tags("form") if f.attrs.get("action") == action)
+        fields = {n.attrs["name"]: n.attrs["value"] for n in generate.walk() if n.tag == "input"}
+        self.assertEqual(fields["day"], day)
+        with session(self.temp.settings.db_path) as db:
+            self.assertEqual(list_proposals(db, self.workspace, catalog["id"]), original)
+        status, redirect, _ = self.request(action, fields)
+        self.assertEqual(status, 303)
+        self.assertIn("view=proposals", redirect)
+        _, _, results = self.request(redirect)
+        links = [a.attrs["href"] for a in _Doc(results).by_class("cat-open")[0].walk() if a.tag == "a"]
+        self.assertEqual(len(links), 1)
+        detail = links[0]
+        proposal_id = parse_qs(urlsplit(detail).query)["proposal"][0]
+        with session(self.temp.settings.db_path) as db:
+            saved = list_proposals(db, self.workspace, catalog["id"], target_id=target_id,
+                                   observing_day=date.fromisoformat(day))
+            self.assertEqual(len(saved), 6)
+            self.assertTrue(all(day <= p["start_utc"] < p["end_utc"] <= "2027-01-17T00:00:00+00:00" for p in saved))
+            displayed = next(p for p in saved if p["id"] == proposal_id)
+            self.assertEqual(displayed["opportunity_id"], source["opportunity_id"])
+            trace = catalog_window_trace(displayed)
+            self.assertEqual(trace["refined_window"]["start_utc"], "2027-01-16T00:00:00+00:00")
+            self.assertTrue(trace["refined_window"]["window_id"].startswith("ref-"))
+        status, _, page = self.request(detail)
+        self.assertEqual(status, 200)
+        self.assertIn("2027-01-15 23:00:00", page)
+        self.assertIn("view=proposals", _Doc(page).by_class("op-back")[0].attrs["href"])
+        status, preview_url, _ = self.request("/actions/preview", {
+            "workspace": self.workspace, "csrf": fields["csrf"], "proposal_id": proposal_id,
+        })
+        self.assertEqual(status, 303)
+        preview_id = parse_qs(urlsplit(preview_url).query)["preview"][0]
+        self.assertIn("日程变更预览", self.request(preview_url)[2])
+        self.assertEqual(self.request(action, fields)[0], 303)
+        with session(self.temp.settings.db_path) as db:
+            self.assertEqual(list_proposals(db, self.workspace, catalog["id"], target_id=target_id,
+                                            observing_day=date.fromisoformat(day)), saved)
+            self.assertEqual(get_preview(db, self.workspace, preview_id)["proposal_id"], proposal_id)
+            self.assertEqual(latest_schedule(db, self.workspace)["id"], baseline["id"])
+
+    def test_refuses_a_day_without_a_visible_window(self):
+        first = date(2027, 1, 1)
+        with session(self.temp.settings.db_path) as db:
+            catalog = latest_catalog(db, self.workspace)
+            target, day = next((target, first + timedelta(days=n))
+                               for target, entry in catalog_target_coverage(catalog).items()
+                               for n in range(365) if first + timedelta(days=n) not in entry["dates"])
+            original = list_proposals(db, self.workspace, catalog["id"])
+        filters = {"workspace": self.workspace, "catalog": catalog["id"], "target": target, "day": day.isoformat()}
+        status, _, page = self.request("/?" + urlencode(filters))
+        self.assertEqual(status, 200)
+        self.assertIn("所选日期没有可见窗口", page)
+        self.assertNotIn("/actions/generate_day_proposals", page)
+        status, location, _ = self.request("/actions/generate_day_proposals", {**filters, "csrf": self.csrf_at("/")})
+        self.assertEqual(status, 303)
+        self.assertEqual(parse_qs(urlsplit(location).query)["msg_level"], ["error"])
+        with session(self.temp.settings.db_path) as db:
+            self.assertEqual(list_proposals(db, self.workspace, catalog["id"]), original)
+
+    def test_refuses_to_generate_with_a_target_revision_changed_in_the_same_second(self):
+        target_id = synthetic_target(2)["id"]
+        with session(self.temp.settings.db_path) as db:
+            catalog = latest_catalog(db, self.workspace)
+            target = get_target(db, target_id)
+            original = list_proposals(db, self.workspace, catalog["id"])
+            with patch("beamplanner.storage.utcnow_iso", return_value=catalog["generated_at"]):
+                upsert_target(db, {**target, "orbit_version": "next-orbit"})
+        fields = {"workspace": self.workspace, "catalog": catalog["id"], "target": target_id,
+                  "day": "2027-01-16", "csrf": self.csrf_at("/")}
+        status, location, _ = self.request("/actions/generate_day_proposals", fields)
+        self.assertEqual(status, 303)
+        self.assertIn("目标档案已变更", parse_qs(urlsplit(location).query)["msg"][0])
+        with session(self.temp.settings.db_path) as db:
+            self.assertEqual(list_proposals(db, self.workspace, catalog["id"]), original)
 
     def test_legacy_profile_can_be_repaired_by_entering_explicit_zero_altitude(self):
         with session(self.temp.settings.db_path) as db:
@@ -268,6 +375,11 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
             revised = latest_catalog(db, self.workspace)
             self.assertNotEqual(revised["profile_version"], original["profile_version"])
             self.assertEqual(revised["parent_id"], original["id"])
+        status, _, _ = self.request("/actions/generate_day_proposals", {
+            **fields, "catalog": revised["id"], "target": synthetic_target(2)["id"], "day": "2027-01-16",
+        })
+        self.assertEqual(status, 303)
+        with session(self.temp.settings.db_path) as db:
             durations = {p["duration_s"] for p in list_proposals(db, self.workspace, revised["id"])}
             self.assertEqual(durations, {300})
             self.assertEqual(baseline["id"], latest_schedule(db, self.workspace)["id"])

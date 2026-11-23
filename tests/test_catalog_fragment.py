@@ -63,7 +63,7 @@ class CatalogFragmentTests(unittest.TestCase):
     def test_fragment_uses_same_results_and_scoped_links_as_full_page(self):
         variants = (
             ({"view": "windows"}, "最近距离 / AU"),
-            ({"track": UTILITY}, "效用 U"),
+            ({"view": "proposals", "track": UTILITY}, "尚无当天候选方案"),
             ({"month": "2027-01", "q": "<nonexistent>"}, "没有符合条件的记录"),
         )
         fragments = []

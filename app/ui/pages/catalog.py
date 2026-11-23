@@ -7,7 +7,7 @@ from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Mapping, Sequence
 
-from beamplanner_status import FEASIBILITY_URGENCY, INFORMATION_NEEDED, UTILITY
+from beamplanner_status import FEASIBILITY_URGENCY, INFORMATION_NEEDED, KNOWN, UTILITY
 from ..components import button, csrf_field, empty_state, form, hidden_fields, page_head, table, td
 from ..format import MISSING, esc, fmt_num, fmt_text, fmt_utc, label_of, parse_iso_utc, target_label
 from ..nav import page_url
@@ -180,10 +180,18 @@ def _proposal_rows(items: Sequence[Mapping[str, Any]], names: Mapping[str, str],
         name = target_label(names.get(target_id), target_id)
         target = f'<td class="cat-target"><a href="{href}">{esc(name)}</a></td>'
         feasibility = label_of(ctx.get("labels"), "feasibility", item.get("feasibility_status"))
-        if params["track"] == UTILITY:
+        if params["track"] in {UTILITY, "all"}:
             comparison = td(fmt_num(item.get("g_nats"), 4), numeric=True) + td(fmt_num(item.get("u_value"), 4), numeric=True)
         else:
             comparison = td(fmt_utc(item.get("expires_at")), mono=True)
+        if params["day"]:
+            reference = item["reference_duration_s"]
+            basis = "几何排序" if reference is None else f"{reference} 秒 U/G"
+            if item["g_status"] != KNOWN:
+                basis += " · G 不可用"
+            elif item["u_value"] is None:
+                basis += " · U 不可用"
+            comparison += td(basis)
         rows.append(
             '<tr>' + target + f'<td>{_window_label(item)}</td>'
             + td(item.get("duration_s"), numeric=True) + comparison + td(feasibility)
@@ -253,14 +261,12 @@ def _results(ctx: Mapping[str, Any], proposals: list, windows: list, params: dic
         first_day = last_day = None
     full_windows = bool(ctx["catalog"].get("coverage", {}).get("full_windows"))
     tracks: dict[str, list] = {key: [] for key in _TRACKS}
-    filtered_count = 0
-    for item in proposals:
-        if (not target or item["target_id"] == target) and _matches(item, month, q, names):
-            if day and _time(item.get("start_utc")).date() != first_day:
-                continue
-            filtered_count += 1
-            if item.get("ranking_mode") in tracks:
-                tracks[item["ranking_mode"]].append(item)
+    filtered_proposals = [item for item in proposals
+                          if (not target or item["target_id"] == target) and _matches(item, month, q, names)]
+    for item in filtered_proposals:
+        if item.get("ranking_mode") in tracks:
+            tracks[item["ranking_mode"]].append(item)
+    filtered_count = len(filtered_proposals)
     filtered_windows = [w for w in windows
                         if (not target or w["target_id"] == target) and _matches(w, "" if full_windows else month, q, names)]
     if full_windows and first_day:
@@ -269,7 +275,7 @@ def _results(ctx: Mapping[str, Any], proposals: list, windows: list, params: dic
         filtered_windows = [w for w in filtered_windows
                             if parse_iso_utc(w["start_utc"]) <= end and start < parse_iso_utc(w["end_utc"])]
     requested = params["track"]
-    track = requested if requested in _TRACKS else next((k for k, v in tracks.items() if v), UTILITY)
+    track = requested if requested in _TRACKS else ("all" if day else next((k for k, v in tracks.items() if v), UTILITY))
     viewing_windows = params["view"] == "windows"
     params = {**params, "track": track}
     tabs = []
@@ -289,20 +295,30 @@ def _results(ctx: Mapping[str, Any], proposals: list, windows: list, params: dic
     filters = ""
     if not viewing_windows:
         choices = []
-        for key, label in _TRACKS.items():
+        choices_by_track = {"all": "全部", **_TRACKS} if day else _TRACKS
+        for key, label in choices_by_track.items():
             current = ' aria-current="true"' if track == key else ""
+            count = filtered_count if key == "all" else len(tracks[key])
             choices.append(f'<a data-focus-key="track-{key}" href="{_catalog_link(params, track=key)}#catalog-results"{current}>'
-                           f'{label} <span>{len(tracks[key])}</span></a>')
+                           f'{label} <span>{count}</span></a>')
         filters = f'<nav class="cat-tracks" aria-label="方案分轨">{"".join(choices)}</nav>'
     clear = ""
     if month or q or day or target:
         suffix = day or month
         clear = (f'<a class="cat-clear" href="{_catalog_link(params, q=None, month=None, day=None, target=None)}#catalog-results">'
                  f'清除筛选{(" · " + esc(suffix)) if suffix else ""}</a>')
+    selected = ctx.get("catalog_targets", {}).get(target)
+    can_generate = day and selected and ctx["day"] in selected["dates"] and not proposals
+    generate = ""
+    if can_generate:
+        generate = form("/actions/generate_day_proposals", csrf_field(ctx.get("csrf") or "")
+                        + hidden_fields({key: params[key] for key in ("workspace", "catalog", "target", "day")})
+                        + button("生成当天候选方案"))
     if viewing_windows:
         items = sorted(filtered_windows, key=lambda p: _chronological(p.get("start_utc")))
+    elif track == "all":
+        items = filtered_proposals
     else:
-        # Keep the same scientific ranking as the event notifications.
         items = tracks[track]
     n_pages = max(1, (len(items) + _PAGE_SIZE - 1) // _PAGE_SIZE)
     page = _page_number(ctx.get("page"), n_pages)
@@ -312,18 +328,26 @@ def _results(ctx: Mapping[str, Any], proposals: list, windows: list, params: dic
                    ("最大仰角 / °", "right"), ("粗筛步长 / s", "right"))
         rows = _window_rows(shown)
     else:
-        comparison = (("G / nats", "right"), ("效用 U", "right")) if track == UTILITY else (("窗口截止（UTC）", "left"),)
+        comparison = (("G / nats", "right"), ("效用 U", "right")) if track in {UTILITY, "all"} else (("窗口截止（UTC）", "left"),)
+        if day:
+            comparison += (("排序依据", "left"),)
         headers = (("目标", "left"), ("观测时段（UTC）", "left"), ("时长 / s", "right"),
                    *comparison, ("可行性", "left"), ("方案", "left"))
         rows = _proposal_rows(shown, names, ctx, params, page)
-    body = table(headers, rows, empty_title="没有符合条件的记录",
-                 empty_hint="可更换月份、目标名称或查看其他分类。")
+    empty_title, empty_hint = "没有符合条件的记录", "可更换月份、目标名称或查看其他分类。"
+    if full_windows and not viewing_windows and not proposals:
+        empty_title, empty_hint = "尚无当天候选方案", "请选择目标和 UTC 日期，再生成当天候选方案。"
+        if can_generate:
+            empty_hint = "可按所选日期的可见窗口生成候选方案。"
+        elif day:
+            empty_hint = "所选日期没有可见窗口。请选择其他日期。"
+    body = table(headers, rows, empty_title=empty_title, empty_hint=empty_hint)
     return (
         f'<section class="cat-results" id="catalog-results" tabindex="-1" aria-label="目录记录" '
         f'data-catalog="{esc(params["catalog"])}" data-month-link="{month_link}" data-month="{esc(month)}" '
         f'data-target="{esc(target)}" data-day="{esc(day)}">'
         '<div class="cat-result-head"><nav class="cat-views" aria-label="记录类别">'
-        + "".join(tabs) + f'</nav>{search}</div><div class="cat-filters">{filters}{clear}</div>'
+        + "".join(tabs) + f'</nav>{search}</div><div class="cat-filters">{filters}{generate}{clear}</div>'
         + body + _pager(params, page, n_pages, len(items)) + '</section>'
     )
 
@@ -369,9 +393,11 @@ def _records(ctx: Mapping[str, Any], current: Mapping[str, Any], workspace: str)
 def _filter_params(ctx: Mapping[str, Any], months: Sequence[date], workspace: str) -> dict[str, Any]:
     month = ctx.get("month")
     day = ctx.get("day")
+    default_view = "windows" if ctx["catalog"]["coverage"].get("full_windows") else "proposals"
+    view = ctx.get("view")
     return {"workspace": workspace, "catalog": ctx["catalog"]["id"], "track": ctx.get("track") or "",
             "month": month if not day and month in {m.strftime("%Y-%m") for m in months} else "",
-            "view": "windows" if ctx.get("view") == "windows" else "proposals", "q": str(ctx.get("q") or "").strip(),
+            "view": view if view in {"windows", "proposals"} else default_view, "q": str(ctx.get("q") or "").strip(),
             "target": ctx.get("target") or "", "day": day.isoformat() if day else ""}
 
 
