@@ -190,19 +190,45 @@ class SetupOverlapTests(unittest.TestCase):
                 "locked": False,
             },
         ]
-        validation = validate_items(items, self.profile)
-        self.assertFalse(validation["ok"])
-        self.assertIn("setup_overlap", self._codes(validation))
-        self.assertNotIn("resource_overlap", self._codes(validation))
+        for order in (items, items[::-1]):
+            validation = validate_items(order, self.profile)
+            self.assertFalse(validation["ok"])
+            self.assertEqual(self._codes(validation), {"setup_overlap"})
+
+    def test_two_preparation_intervals_conflict_even_when_integrations_do_not(self) -> None:
+        first = self._task(id="first", kind="proposal", setup_scope="window",
+                           start_utc="2030-01-01T02:04:00Z", end_utc="2030-01-01T02:09:00Z")
+        second = self._task(id="second", kind="proposal", setup_scope="pre", setup_seconds=1080,
+                            start_utc="2030-01-01T02:11:00Z", end_utc="2030-01-01T02:16:00Z")
+        for items in ([first, second], [second, first]):
+            result = validate_items(items, self.profile)
+            self.assertFalse(result["ok"])
+            self.assertEqual(self._codes(result), {"setup_overlap"})
+
+    def test_occupations_that_touch_at_boundary_do_not_conflict(self) -> None:
+        previous = self._task(id="previous", end_utc="2030-01-01T01:52:00Z", start_utc="2030-01-01T01:45:00Z",
+                              setup_seconds=0)
+        following = self._task(id="following", kind="proposal", setup_scope="window")
+        for items in ([previous, following], [following, previous]):
+            self.assertTrue(validate_items(items, self.profile)["ok"])
+
+    def test_unnamed_task_can_conflict_with_preparation(self) -> None:
+        previous = self._task(id="previous", start_utc="2030-01-01T01:45:00Z", end_utc="2030-01-01T01:55:00Z",
+                              setup_seconds=0)
+        del previous["label"]
+        candidate = self._task(id="next", kind="proposal", setup_scope="window")
+        violation, = validate_items([previous, candidate], self.profile)["violations"]
+        self.assertEqual(violation["code"], "setup_overlap")
+        self.assertIn("未命名任务", violation["message"])
 
     def test_free_setup_interval_passes(self) -> None:
         validation = validate_items([self._task()], self.profile)
         self.assertTrue(validation["ok"])
         self.assertEqual(validation["violations"], [])
 
-    def test_window_scope_does_not_trigger_setup_overlap(self) -> None:
+    def test_window_scope_counts_preparation_against_reservations(self) -> None:
         items = [
-            self._task(setup_scope="window"),
+            self._task(kind="proposal", setup_scope="window"),
             {
                 "id": "reservation-1",
                 "kind": "reservation",
@@ -213,7 +239,8 @@ class SetupOverlapTests(unittest.TestCase):
             },
         ]
         validation = validate_items(items, self.profile)
-        self.assertTrue(validation["ok"])
+        self.assertFalse(validation["ok"])
+        self.assertEqual(self._codes(validation), {"setup_overlap"})
 
     def test_legacy_item_without_scope_does_not_trigger_setup_overlap(self) -> None:
         item = self._task()

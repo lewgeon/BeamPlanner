@@ -30,7 +30,8 @@ from beamplanner.events import ingest_fixture_events, reference_station_matches
 from beamplanner.models import FEASIBILITY_LABELS, MODE_LABELS, RANKING_LABELS
 from beamplanner.proposals import rank_proposals
 from beamplanner.schedule import (
-    confirm_preview, has_scheduled_proposal, preview_proposal, preview_timing, proposal_timing, reject_proposal,
+    SCHEDULE_VALIDATOR, apply_schedule_diff, confirm_preview, has_scheduled_proposal, preview_proposal,
+    preview_timing, proposal_timing, reject_proposal, validate_items,
 )
 from beamplanner.storage import (
     CatalogSummaryError,
@@ -964,16 +965,23 @@ class BeamHandler(BaseHTTPRequestHandler):
             current = latest_schedule(connection, workspace_id) if schedule is None or preview is not None else None
             if schedule is None:
                 schedule = current
-            ctx.update(schedule=schedule, schedules=list_schedule_history(connection, workspace_id), preview=preview,
+            ctx.update(schedule=schedule, schedules=list_schedule_history(connection, workspace_id),
                        agenda_month=query.get("agenda_month", [""])[0])
             if preview is not None:
                 proposal = get_proposal(connection, workspace_id, preview["proposal_id"])
                 deadline, time_error = preview_timing(preview, proposal, now=utcnow())
+                if (preview["status"] == READY and preview["diff"] is not None
+                        and preview["validation"].get("validator") != SCHEDULE_VALIDATOR
+                        and current is not None and current["id"] == preview["base_version_id"]):
+                    profile = latest_profile(connection, workspace_id)
+                    items = apply_schedule_diff(current["items"], preview["diff"])
+                    preview = {**preview, "validation": validate_items(items, profile)}
                 ctx.update(preview_publish_deadline=deadline.isoformat() if deadline is not None else None,
                            preview_time_error=time_error,
                            preview_window_end=proposal["expires_at"] if proposal is not None else None,
                            preview_proposal_status=proposal["status"] if proposal is not None else None,
                            preview_proposal_scheduled=current is not None and has_scheduled_proposal(current, preview["proposal_id"]))
+            ctx["preview"] = preview
             if requested and (schedule is None or schedule["id"] != requested):
                 ctx.update(msg="指定的日程版本不可用。此页显示当前工作区的最新日程。", msg_level="warn")
         return ctx

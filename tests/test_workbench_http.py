@@ -20,7 +20,7 @@ from beamplanner.demo import synthetic_target
 from beamplanner.ephemeris import visibility
 from beamplanner.events import ingest_event, load_fixture_events
 from beamplanner.storage import (
-    get_preview, get_target, latest_catalog, latest_profile, latest_schedule, list_events, list_notifications,
+    get_preview, get_target, insert_preview, latest_catalog, latest_profile, latest_schedule, list_events, list_notifications,
     list_proposals, list_schedule_history, session, upsert_target,
 )
 from beamplanner.utils import parse_iso
@@ -715,6 +715,70 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
                     self.assertEqual(preview["status"], BLOCKED)
                     self.assertIn(code, {violation["code"] for violation in preview["validation"]["violations"]})
                     self.assertEqual(latest_schedule(db, self.workspace)["id"], published_id)
+
+    def test_preparation_only_conflict_blocks_preview_and_rechecks_on_confirm(self):
+        source = next(e for e in load_fixture_events(self.temp.settings.fixture_dir / "events.json")
+                      if e["key"] == "evt-2027-qb2-short-arc")
+        fields = {"workspace": self.workspace, "csrf": self.csrf_at("/")}
+        examples = (
+            ("reservation", "2027-01-15T12:55:00+00:00", "2027-01-15T13:03:00+00:00", "锁定预约"),
+            ("outage", "2027-02-01T09:55:00+00:00", "2027-02-01T10:03:00+00:00", "停机"),
+            ("boundary", "2027-01-15T13:00:00+00:00", "2027-01-15T13:08:00+00:00", None),
+        )
+        for key, starts, integration, conflict in examples:
+            with self.subTest(key=key):
+                with session(self.temp.settings.db_path) as db:
+                    profile = latest_profile(db, self.workspace)
+                    base_id = latest_schedule(db, self.workspace)["id"]
+                    event = {**source, "key": "s5-" + key,
+                             "target": {**source["target"], "id": "s5-" + key, "canonical_id": "s5-" + key, "name": key},
+                             "nominal_window": {**source["nominal_window"], "start_utc": starts,
+                                                "end_utc": (parse_iso(starts) + timedelta(hours=1)).isoformat()}}
+                    entry = ingest_event(db, workspace_id=self.workspace, profile=profile, event=event, backfill=True)
+                    proposal = next(p for p in list_proposals(db, self.workspace, event_id=entry["event_id"])
+                                    if p["duration_s"] == 300)
+                self.assertEqual(proposal["setup_scope"], "window")
+                self.assertEqual(proposal["start_utc"], integration)
+                status, location, _ = self.request("/actions/preview", {**fields, "proposal_id": proposal["id"]})
+                self.assertEqual(status, 303)
+                result = parse_qs(urlsplit(location).query)
+                preview_id = result["preview"][0]
+                page = _Doc(self.request(location)[2])
+                self.assertEqual("disabled" in page.by_class("op-confirm")[0].walk()[-1].attrs, bool(conflict))
+                if conflict:
+                    self.assertIn("准备时段与" + conflict, page.by_id("sec-preview")[0].deep_text())
+                with session(self.temp.settings.db_path) as db:
+                    preview = get_preview(db, self.workspace, preview_id)
+                    self.assertEqual(preview["status"], BLOCKED if conflict else READY)
+                    if conflict:
+                        self.assertIn("准备时段与" + conflict, result["msg"][0])
+                        self.assertEqual(preview["diff"]["added"], [])
+                        self.assertEqual(preview["diff"]["removed"], [])
+                        # A ready preview saved with the previous integration-only rule.
+                        item = {"id": "cand-" + proposal["id"], "kind": "proposal", "label": key, "locked": False,
+                                "proposal_id": proposal["id"], **{k: proposal[k] for k in
+                                    ("start_utc", "end_utc", "setup_scope", "setup_seconds")}}
+                        preview_id = "legacy-" + preview_id
+                        insert_preview(db, {**preview, "id": preview_id, "status": READY,
+                                            "validation": {"ok": True, "validator": "independent_schedule_validator_v0.3"},
+                                            "diff": {**preview["diff"], "added": [item], "unschedulable": []}})
+                if conflict:
+                    legacy_page = _Doc(self.request("/?tab=schedule&" + urlencode({"preview": preview_id}))[2])
+                    self.assertIn("准备时段与" + conflict, legacy_page.by_id("sec-preview")[0].deep_text())
+                    self.assertIn("disabled", legacy_page.by_class("op-confirm")[0].walk()[-1].attrs)
+                status, redirect, _ = self.request("/actions/confirm", {**fields, "preview_id": preview_id,
+                                                                      "idempotency_key": "confirm-" + preview_id})
+                self.assertEqual(status, 303)
+                result = parse_qs(urlsplit(redirect).query)
+                with session(self.temp.settings.db_path) as db:
+                    current = latest_schedule(db, self.workspace)
+                    if conflict:
+                        self.assertIn("最终计划未通过独立校验：准备时段与" + conflict, result["msg"][0])
+                        self.assertEqual(current["id"], base_id)
+                        self.assertEqual(db.execute("SELECT COUNT(*) FROM decisions").fetchone()[0], 0)
+                    else:
+                        self.assertEqual(result["version"], [current["id"]])
+                        self.assertNotEqual(current["id"], base_id)
 
     def test_edit_uses_form_units_invalidates_open_preview_and_builds_new_catalogue(self):
         ok, _, home = self.request("/")
