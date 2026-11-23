@@ -43,6 +43,29 @@ class CatalogTests(unittest.TestCase):
             self.assertTrue(any(item["ranking_mode"] == FEASIBILITY_URGENCY for item in proposals))
             self.assertIn("elapsed_ms", catalog["coverage"])
 
+    def test_annual_snapshot_keeps_all_coarse_windows_for_the_demo_target(self) -> None:
+        with session(self.temp.settings.db_path) as connection:
+            catalog = latest_catalog(connection, self.temp.workspace)
+            self.assertTrue(catalog["coverage"]["full_windows"])
+            windows = [window for window in catalog["opportunities"]
+                       if window["target_id"] == synthetic_target(2)["id"]]
+            self.assertEqual(len(windows), 366)
+            self.assertEqual(windows[-1]["end_utc"], "2028-01-01T00:00:00+00:00")
+
+    def test_catalog_keeps_the_exact_end_of_a_fractional_second_scan(self) -> None:
+        with session(self.temp.settings.db_path) as db:
+            profile = latest_profile(db, self.temp.workspace)
+        start = "2027-01-01T03:00:00.200000+00:00"
+        end = "2027-01-01T03:00:00.500000+00:00"
+        catalog, _ = build_catalog(
+            workspace_id=self.temp.workspace, profile=profile, targets=[synthetic_target(2)],
+            start=parse_iso(start), end=parse_iso(end), parent=None, change_reason="test",
+            coarse_step_s=3600, refine_step_s=60, max_proposals=220,
+        )
+        self.assertEqual(catalog["coverage"]["range_start"], start)
+        self.assertEqual(catalog["coverage"]["range_end"], end)
+        self.assertEqual(catalog["opportunities"][0]["end_utc"], end)
+
     def test_refresh_creates_immutable_child_version(self) -> None:
         with session(self.temp.settings.db_path) as connection:
             workspace = self.temp.workspace

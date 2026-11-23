@@ -14,7 +14,7 @@ def _origin(ctx: Mapping[str, Any], proposal: Mapping[str, Any], workspace: str)
     if proposal.get("event_id"):
         text, href = "返回巡天事件", page_url(workspace, "events", event=proposal["event_id"])
     else:
-        filters = {key: ctx[key] for key in ("month", "track", "q", "page") if ctx.get(key)}
+        filters = {key: ctx[key] for key in ("month", "track", "q", "page", "target", "day") if ctx.get(key)}
         text = "返回年度目录"
         href = page_url(workspace, "catalog", catalog=proposal.get("catalog_version_id"), **filters) + "#catalog-results"
     return f'<a class="op-back" href="{href}"><span aria-hidden="true">←</span> {text}</a>'

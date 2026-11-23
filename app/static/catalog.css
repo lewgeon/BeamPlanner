@@ -27,6 +27,11 @@
 .cat-stats > div { display: flex; align-items: baseline; gap: 9px; }
 .cat-stats strong { font-family: 'Segoe UI', Arial, sans-serif; font-size: 33px; font-weight: 440; line-height: 1.04; letter-spacing: -.05em; }
 .cat-stats span { color: var(--night-muted); font-size: 14px; }
+.cat-coverage-picker { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; margin-bottom: 15px; }
+.cat-coverage-picker label { display: grid; gap: 4px; min-width: 0; }
+.cat-coverage-picker .input { color: var(--ink); }
+.cat-coverage-picker select { max-width: min(100%, 27rem); }
+.cat-coverage-note { margin: 0 0 12px; }
 .cat-months {
     display: grid;
     grid-template-columns: repeat(var(--month-columns, 12), minmax(0, 1fr));

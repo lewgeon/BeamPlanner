@@ -6,6 +6,7 @@ import unittest
 from urllib.parse import parse_qs, urlsplit
 
 from tests.test_ui_workbench import _Doc
+from app.server import _catalog_filters
 from beamplanner_status import FEASIBILITY_URGENCY, INFORMATION_NEEDED, UTILITY
 from app.ui.pages.catalog import render
 from app.ui.pages.proposal import render as render_proposal
@@ -71,6 +72,40 @@ class CatalogViewTests(unittest.TestCase):
         empty = self.results(self.page(month="2028-02", q="Alpha"))
         self.assertIn("没有符合条件的记录", empty.deep_text())
         self.assertIn("清除筛选", empty.deep_text())
+
+    def test_full_catalog_counts_actual_days_and_waits_from_the_selected_day(self):
+        self.catalog["coverage"]["full_windows"] = True
+        self.windows.extend([
+            window("t-a", "Alpha", "2028-02-04T10:00:00Z", "2028-02-05T00:00:00Z"),
+            window("t-b", "Beta", "2028-02-01T09:00:00Z", "2028-02-01T10:00:00Z"),
+        ])
+        self.catalog["opportunity_count"] = len(self.windows)
+
+        def select(target, day):
+            return self.page(**_catalog_filters(self.catalog, {"target": [target], "day": [day], "view": ["windows"]}))
+
+        alpha = select("t-a", "2028-01-31")
+        self.assertIn("错过所选日，需等待 1 天", alpha.text())
+        self.assertIn("Alpha · 3/46 日", alpha.text())
+        self.assertEqual(sum("level-1" in cell.classes for cell in alpha.by_class("cat-day")), 3)
+        clear = next(n.attrs["href"] for n in alpha.by_class("cat-clear"))
+        self.assertNotIn("target", parse_qs(urlsplit(clear).query))
+
+        day_after_midnight = select("t-a", "2028-02-01")
+        self.assertIn("错过所选日，需等待 3 天", day_after_midnight.text())
+        self.assertIn("共 1 条", self.results(day_after_midnight).deep_text())
+        self.assertIn("2028-01-31", self.results(day_after_midnight).deep_text())
+        self.assertIn("错过所选日，需等待 28 天", select("t-b", "2028-02-01").text())
+
+        beta = select("t-b", "2028-02-29")
+        self.assertIn("等待时间未知。目录搜索截至 2028-02-29 UTC", beta.text())
+        self.assertNotIn("Alpha", self.results(beta).deep_text())
+
+        for window_row in self.windows:
+            window_row["target_name"] = None
+        choices = [n.deep_text() for n in select("t-a", "2028-01-31").tags("option")]
+        self.assertIn("未命名目标（t-a） · 3/46 日", choices)
+        self.assertIn("未命名目标（t-b） · 2/46 日", choices)
 
     def test_non_january_period_keeps_distinct_same_named_months(self):
         self.catalog["coverage"].update(range_start="2027-11-15T12:00:00Z", range_end="2028-11-15T12:00:00Z")

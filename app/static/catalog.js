@@ -19,7 +19,8 @@
       if (url.pathname === initial.pathname && url.search === initial.search) return true;
       const q = url.searchParams;
       return url.pathname === "/" && q.get("tab") === "catalog" &&
-        q.get("workspace") === workspace && q.get("catalog") === catalog;
+        q.get("workspace") === workspace && q.get("catalog") === catalog &&
+        (q.get("target") || "") === results.dataset.target && (q.get("day") || "") === results.dataset.day;
     },
     async load(url, signal) {
       const endpoint = new URL("/api/catalog/results", location.origin);

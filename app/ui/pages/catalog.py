@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import calendar
 from collections import Counter
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Mapping, Sequence
 
 from beamplanner_status import FEASIBILITY_URGENCY, INFORMATION_NEEDED, UTILITY
@@ -59,13 +59,13 @@ def _catalog_link(params: Mapping[str, Any], **changes: Any) -> str:
     return page_url(workspace, "catalog", **{k: v for k, v in query.items() if v not in (None, "")})
 
 
-def _calendar_month(month: date, span: tuple[date, date], counts: Counter[date],
-                    params: Mapping[str, Any]) -> str:
+def _calendar_month(month: date, span: tuple[date, date], counts: Counter[date] | None,
+                    params: Mapping[str, Any], *, full_windows: bool) -> str:
     key = month.strftime("%Y-%m")
     days = calendar.monthrange(month.year, month.month)[1]
     cells = []
     total = 0
-    for index in range(42):
+    for index in range(42) if counts is not None else ():
         number = index - month.weekday() + 1
         day = date(month.year, month.month, number) if 1 <= number <= days else None
         if not day or not span[0] <= day <= span[1]:
@@ -73,29 +73,71 @@ def _calendar_month(month: date, span: tuple[date, date], counts: Counter[date],
             continue
         n = counts[day]
         total += n
-        cells.append(f'<i class="cat-day level-{min(n, 2)}" title="{day.isoformat()} · {n} 个窗口"></i>')
+        label = ("有可见窗口" if n else "无可见窗口") if full_windows else f"{n} 个窗口"
+        cells.append(f'<i class="cat-day level-{min(n, 2)}" title="{day.isoformat()} · {label}"></i>')
     current = ' aria-current="true"' if params.get("month") == key else ""
     year = f'<small class="cat-month-year">{month.year}</small>' if span[0].year != span[1].year else ""
-    # 日期格只表达密度，点击整个月份。可访问名称同时给出年份和精确数量。
-    href = _catalog_link(params, month=key)
+    href = _catalog_link(params, month=key, day=None)
+    summary = ""
+    if counts is not None:
+        unit = "个可见日" if full_windows else "个窗口"
+        summary = f"，{total} {unit}"
+    grid = ('<span class="cat-days" aria-hidden="true">' + "".join(cells) + '</span>'
+            f'<span class="cat-month-total">{total}</span>') if counts is not None else ""
     return (f'<a class="cat-month" data-month="{key}" href="{href}#window-year" aria-label="{month.year} 年 '
-            f'{month.month} 月，{total} 个窗口，按月筛选"{current}>'
+            f'{month.month} 月{summary}，按月筛选"{current}>'
             f'<span class="cat-month-label">{year}{month.month:02d}<small>月</small></span>'
-            f'<span class="cat-days" aria-hidden="true">{"".join(cells)}</span>'
-            f'<span class="cat-month-total">{total}</span></a>')
+            f'{grid}</a>')
 
 
-def _year_panel(catalog: Mapping[str, Any], span: tuple[date, date] | None, months: Sequence[date],
+def _coverage_picker(ctx: Mapping[str, Any], params: Mapping[str, Any], span: tuple[date, date]) -> str:
+    targets = ctx["catalog_targets"]
+    target = params["target"]
+    day = ctx["day"]
+    length = (span[1] - span[0]).days + 1
+    options = ['<option value="">选择目标</option>']
+    names = {key: target_label(info["name"], key) for key, info in targets.items()}
+    name_count = Counter(names.values())
+    for key, info in targets.items():
+        count = len(info["dates"])
+        name = names[key] if name_count[names[key]] == 1 else f"{names[key]}（{key}）"
+        label = f"{name} · {count}/{length} 日" + (" · 全年可用" if count == length else "")
+        selected = " selected" if key == target else ""
+        options.append(f'<option value="{esc(key)}"{selected}>{esc(label)}</option>')
+    query = hidden_fields({"workspace": params["workspace"], "tab": "catalog",
+                           "catalog": params["catalog"], "view": "windows"})
+    note = ""
+    if target and day:
+        if day not in targets[target]["dates"]:
+            note = "所选日期没有可见窗口。"
+        elif ctx["catalog_wait_days"] is None:
+            note = f"等待时间未知。目录搜索截至 {span[1].isoformat()} UTC。"
+        else:
+            note = f"错过所选日，需等待 {ctx['catalog_wait_days']} 天。"
+    return (
+        f'<form class="cat-coverage-picker" action="/#window-year" method="get">{query}'
+        '<label>目标<select class="input" name="target" required>' + "".join(options) + '</select></label>'
+        f'<label>日期（UTC）<input class="input" type="date" name="day" min="{span[0]}" max="{span[1]}" '
+        f'value="{esc(params["day"])}"></label>{button("查看覆盖", type_="submit")}</form>'
+        + (f'<p class="cat-coverage-note">{esc(note)}</p>' if note else "")
+    )
+
+
+def _year_panel(ctx: Mapping[str, Any], span: tuple[date, date] | None, months: Sequence[date],
                 windows: Sequence[Mapping[str, Any]], proposals: Sequence[Mapping[str, Any]],
                 params: Mapping[str, Any]) -> str:
-    counts: Counter[date] = Counter()
-    for item in windows:
-        start = _time(item.get("start_utc"))
-        if start:
-            counts[start.date()] += 1
+    catalog = ctx["catalog"]
+    full_windows = bool(catalog.get("coverage", {}).get("full_windows"))
+    targets = ctx.get("catalog_targets", {})
+    selected = targets.get(params["target"])
+    counts: Counter[date] | None
+    if full_windows:
+        counts = Counter(selected["dates"]) if selected else None
+    else:
+        counts = Counter(start.date() for item in windows if (start := _time(item.get("start_utc"))))
     if span:
         date_label = f"{span[0]:%Y.%m.%d} — {span[1]:%Y.%m.%d}"
-        months_html = "".join(_calendar_month(month, span, counts, params) for month in months)
+        months_html = "".join(_calendar_month(month, span, counts, params, full_windows=full_windows) for month in months)
         calendar_html = f'<div class="cat-months" style="--month-columns:{min(13, len(months))}">{months_html}</div>'
     else:
         date_label = "时段未记录"
@@ -104,16 +146,23 @@ def _year_panel(catalog: Mapping[str, Any], span: tuple[date, date] | None, mont
               '<span><i class="cat-day level-0"></i>0</span>'
               '<span><i class="cat-day level-1"></i>1</span>'
               '<span><i class="cat-day level-2"></i>2+</span></div>')
+    picker = _coverage_picker(ctx, params, span) if full_windows and span and targets else ""
+    title = "站址可见日期" if full_windows else "观测窗口年历"
+    caption = "按月筛选窗口 · UTC" if full_windows else "每格一天，按窗口开始日计数 · 点选月份筛选"
+    if full_windows:
+        legend = '<span>每格一天，橙色表示有可见窗口</span>' if selected else ""
+    proposal_count = "" if full_windows else f"<div><strong>{len(proposals)}</strong><span>候选方案</span></div>"
+    window_label = "粗筛窗口" if full_windows else "机会窗口"
     return (
         '<section class="cat-year" id="window-year" aria-labelledby="cat-year-title">'
-        '<header class="cat-chart-head"><h2 id="cat-year-title">观测窗口年历</h2>'
+        f'<header class="cat-chart-head"><h2 id="cat-year-title">{title}</h2>'
         f'<span class="cat-date-range">{date_label} <b>UTC</b></span></header>'
         '<div class="cat-stats">'
-        f'<div><strong>{fmt_text(catalog.get("opportunity_count"))}</strong><span>机会窗口</span></div>'
+        f'<div><strong>{fmt_text(catalog.get("opportunity_count"))}</strong><span>{window_label}</span></div>'
         f'<div><strong>{fmt_text(catalog.get("n_visible"))}</strong><span>可见目标</span></div>'
-        f'<div><strong>{len(proposals)}</strong><span>候选方案</span></div></div>'
-        f'{calendar_html}<footer class="cat-chart-foot">'
-        '<span>每格一天，按窗口开始日计数 · 点选月份筛选</span>'
+        f'{proposal_count}</div>'
+        f'{picker}{calendar_html}<footer class="cat-chart-foot">'
+        f'<span>{caption}</span>'
         f'{legend}</footer></section>'
     )
 
@@ -121,7 +170,8 @@ def _year_panel(catalog: Mapping[str, Any], span: tuple[date, date] | None, mont
 def _proposal_rows(items: Sequence[Mapping[str, Any]], names: Mapping[str, str],
                    ctx: Mapping[str, Any], params: Mapping[str, Any], page: int) -> str:
     rows = []
-    return_query = {key: params[key] for key in ("catalog", "month", "q", "track") if params.get(key)}
+    return_query = {key: params[key] for key in ("catalog", "month", "q", "track", "target", "day")
+                    if params.get(key)}
     if page > 1:
         return_query["page"] = page
     for item in items:
@@ -187,18 +237,37 @@ def _chronological(value: Any) -> float:
 
 def _results(ctx: Mapping[str, Any], proposals: list, windows: list, params: dict[str, Any]) -> str:
     # Month links preserve the requested track, including automatic track choice.
-    month_link = _catalog_link(params, month=None)
+    month_link = _catalog_link(params, month=None, day=None)
     names = {item.get("target_id"): item.get("target_name") for item in windows}
     q = params["q"]
     month = params["month"]
+    target = params["target"]
+    day = params["day"]
+    if day:
+        first_day = date.fromisoformat(day)
+        last_day = first_day
+    elif month:
+        first_day = date.fromisoformat(month + "-01")
+        last_day = first_day.replace(day=calendar.monthrange(first_day.year, first_day.month)[1])
+    else:
+        first_day = last_day = None
+    full_windows = bool(ctx["catalog"].get("coverage", {}).get("full_windows"))
     tracks: dict[str, list] = {key: [] for key in _TRACKS}
     filtered_count = 0
     for item in proposals:
-        if _matches(item, month, q, names):
+        if (not target or item["target_id"] == target) and _matches(item, month, q, names):
+            if day and _time(item.get("start_utc")).date() != first_day:
+                continue
             filtered_count += 1
             if item.get("ranking_mode") in tracks:
                 tracks[item["ranking_mode"]].append(item)
-    filtered_windows = [w for w in windows if _matches(w, month, q, names)]
+    filtered_windows = [w for w in windows
+                        if (not target or w["target_id"] == target) and _matches(w, "" if full_windows else month, q, names)]
+    if full_windows and first_day:
+        start = datetime.combine(first_day, datetime.min.time(), timezone.utc)
+        end = datetime.combine(last_day, datetime.max.time(), timezone.utc)
+        filtered_windows = [w for w in filtered_windows
+                            if parse_iso_utc(w["start_utc"]) <= end and start < parse_iso_utc(w["end_utc"])]
     requested = params["track"]
     track = requested if requested in _TRACKS else next((k for k, v in tracks.items() if v), UTILITY)
     viewing_windows = params["view"] == "windows"
@@ -210,7 +279,7 @@ def _results(ctx: Mapping[str, Any], proposals: list, windows: list, params: dic
         tabs.append(f'<a data-focus-key="view-{key}" href="{_catalog_link(params, view=key)}#catalog-results"{current}>'
                     f'{label} <span>{count}</span></a>')
     search_fields = {"workspace": params["workspace"], "tab": "catalog", "catalog": params["catalog"],
-                     "month": month, "view": params["view"], "track": track}
+                     "month": month, "view": params["view"], "track": track, "target": target, "day": day}
     search = (f'<form class="cat-search" action="/#catalog-results" method="get">'
               f'{hidden_fields(search_fields)}<input type="search" name="q" value="{esc(q)}" '
               'placeholder="目标名称或编号" aria-label="目标名称或编号"><button data-focus-key="search" type="submit">'
@@ -226,9 +295,10 @@ def _results(ctx: Mapping[str, Any], proposals: list, windows: list, params: dic
                            f'{label} <span>{len(tracks[key])}</span></a>')
         filters = f'<nav class="cat-tracks" aria-label="方案分轨">{"".join(choices)}</nav>'
     clear = ""
-    if month or q:
-        clear = (f'<a class="cat-clear" href="{_catalog_link(params, q=None, month=None)}#catalog-results">'
-                 f'清除筛选{(" · " + esc(month)) if month else ""}</a>')
+    if month or q or day or target:
+        suffix = day or month
+        clear = (f'<a class="cat-clear" href="{_catalog_link(params, q=None, month=None, day=None, target=None)}#catalog-results">'
+                 f'清除筛选{(" · " + esc(suffix)) if suffix else ""}</a>')
     if viewing_windows:
         items = sorted(filtered_windows, key=lambda p: _chronological(p.get("start_utc")))
     else:
@@ -250,7 +320,8 @@ def _results(ctx: Mapping[str, Any], proposals: list, windows: list, params: dic
                  empty_hint="可更换月份、目标名称或查看其他分类。")
     return (
         f'<section class="cat-results" id="catalog-results" tabindex="-1" aria-label="目录记录" '
-        f'data-catalog="{esc(params["catalog"])}" data-month-link="{month_link}" data-month="{esc(month)}">'
+        f'data-catalog="{esc(params["catalog"])}" data-month-link="{month_link}" data-month="{esc(month)}" '
+        f'data-target="{esc(target)}" data-day="{esc(day)}">'
         '<div class="cat-result-head"><nav class="cat-views" aria-label="记录类别">'
         + "".join(tabs) + f'</nav>{search}</div><div class="cat-filters">{filters}{clear}</div>'
         + body + _pager(params, page, n_pages, len(items)) + '</section>'
@@ -287,8 +358,9 @@ def _records(ctx: Mapping[str, Any], current: Mapping[str, Any], workspace: str)
         '</summary><div class="cat-record-note">'
         f'<p>设备配置 {fmt_text(current.get("equipment_profile_id"))} / {fmt_text(current.get("profile_version"))}'
         f' · 策略 {fmt_text(current.get("policy_version"))}</p>'
-        f'<p>目录记录生成时已知目标的合成二体几何窗口，每个目标最多保留四个粗筛窗口。'
-        f'观测站确认方案后才发布日程。</p><p>粗筛步长 {fmt_text(coverage.get("coarse_step_s"))} s · '
+        + ('<p>数据为目录扫描所得的全量粗筛窗口。</p>' if coverage.get("full_windows")
+           else '<p>此目录的窗口范围为每个目标最多四段粗筛窗口。</p>')
+        + f'<p>粗筛步长 {fmt_text(coverage.get("coarse_step_s"))} s · '
         f'细化步长 {fmt_text(coverage.get("refine_step_s"))} s · 计算耗时 {fmt_text(coverage.get("elapsed_ms"))} ms'
         f' · 可见目标占比 {fmt_num(coverage.get("coverage_ratio"), 3)}</p></div>{fail_table}</details></div>'
     )
@@ -296,9 +368,11 @@ def _records(ctx: Mapping[str, Any], current: Mapping[str, Any], workspace: str)
 
 def _filter_params(ctx: Mapping[str, Any], months: Sequence[date], workspace: str) -> dict[str, Any]:
     month = ctx.get("month")
+    day = ctx.get("day")
     return {"workspace": workspace, "catalog": ctx["catalog"]["id"], "track": ctx.get("track") or "",
-            "month": month if month in {m.strftime("%Y-%m") for m in months} else "",
-            "view": "windows" if ctx.get("view") == "windows" else "proposals", "q": str(ctx.get("q") or "").strip()}
+            "month": month if not day and month in {m.strftime("%Y-%m") for m in months} else "",
+            "view": "windows" if ctx.get("view") == "windows" else "proposals", "q": str(ctx.get("q") or "").strip(),
+            "target": ctx.get("target") or "", "day": day.isoformat() if day else ""}
 
 
 def render_results(ctx: Mapping[str, Any]) -> str:
@@ -352,5 +426,5 @@ def render(ctx: Mapping[str, Any]) -> str:
     span = _calendar_span(catalog.get("coverage") or {})
     months = _months(span)
     params = _filter_params(ctx, months, workspace)
-    return (head + snapshot_note + _year_panel(catalog, span, months, windows, proposals, params)
+    return (head + snapshot_note + _year_panel(ctx, span, months, windows, proposals, params)
             + _results(ctx, proposals, windows, params) + _records(ctx, catalog, workspace))

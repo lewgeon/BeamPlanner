@@ -132,8 +132,9 @@
 
     if (forms) document.addEventListener("submit", event => {
       const form = event.target;
+      const target = form.getAttribute("target");
       if (event.defaultPrevented || !form.matches(forms) || form.method !== "get" ||
-          (form.target && form.target !== "_self")) return;
+          (target && target !== "_self")) return;
       const url = new URL(form.action);
       url.search = new URLSearchParams(new FormData(form, event.submitter)).toString();
       if (url.origin !== location.origin || !accepts(url)) return;

@@ -6,6 +6,7 @@ import secrets
 import sys
 import traceback
 import urllib.parse
+from datetime import date
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -20,7 +21,7 @@ from beamplanner.auth import (
     revoke_session,
     validate_login_username,
 )
-from beamplanner.catalog import CATALOG_WINDOW_EVIDENCE, build_catalog
+from beamplanner.catalog import CATALOG_WINDOW_EVIDENCE, build_catalog, catalog_target_coverage
 from beamplanner.config import EquipmentProfileError, Settings
 from beamplanner.events import ingest_fixture_events
 from beamplanner.models import FEASIBILITY_LABELS, MODE_LABELS, RANKING_LABELS
@@ -96,7 +97,7 @@ STATIC_TYPES = {
 }
 _CSRF_SECRET = secrets.token_bytes(32)
 MAX_BODY = 1_048_576
-CATALOG_FILTERS = ("month", "track", "page", "view", "q")
+CATALOG_FILTERS = ("month", "track", "page", "view", "q", "target", "day")
 WORKBENCH_VIEW_FIELDS = {
     "catalog": ("catalog", *CATALOG_FILTERS),
     "schedule": ("version", "preview", "agenda_month"),
@@ -167,6 +168,24 @@ def _account_back(connection: Any, user: dict[str, Any], origin: str) -> str:
 def _catalog_proposals(connection: Any, workspace_id: str, catalog_id: str) -> list[dict[str, Any]]:
     proposals = list_proposals(connection, workspace_id, catalog_id)
     return [item for group in rank_proposals(proposals).values() for item in group]
+
+
+def _catalog_filters(catalog: dict[str, Any] | None, query: dict[str, list[str]]) -> dict[str, Any]:
+    filters = {key: query.get(key, [""])[0] for key in CATALOG_FILTERS}
+    targets = catalog_target_coverage(catalog) if catalog and catalog["coverage"].get("full_windows") else {}
+    selected = targets.get(filters["target"])
+    day = None
+    if selected and filters["day"]:
+        try:
+            day = date.fromisoformat(filters["day"])
+        except ValueError:
+            pass
+    wait_days = None
+    if selected and day in selected["dates"]:
+        wait_days = min(((visible - day).days for visible in selected["dates"] if visible > day), default=None)
+    filters.update(target=filters["target"] if selected else "", day=day,
+                   catalog_targets=targets, catalog_wait_days=wait_days)
+    return filters
 
 
 def _proposal_with_catalog_windows(
@@ -858,7 +877,7 @@ class BeamHandler(BaseHTTPRequestHandler):
             if catalog is not None:
                 proposals = _catalog_proposals(connection, workspace_id, catalog["id"])
             ctx.update(profile=latest_profile(connection, workspace_id), catalogs=catalogs, catalog=catalog,
-                       proposals=proposals, **{key: query.get(key, [""])[0] for key in CATALOG_FILTERS})
+                       proposals=proposals, **_catalog_filters(catalog, query))
             if requested and (catalog is None or catalog["id"] != requested):
                 ctx.update(msg="指定的目录版本不可用。此页显示当前工作区的最新目录。", msg_level="warn")
         elif tab == "equipment":
@@ -913,7 +932,7 @@ class BeamHandler(BaseHTTPRequestHandler):
         self._send_html(render_results({
             "workspace": {"id": workspace_id}, "catalog": catalog, "proposals": proposals,
             "labels": {"feasibility": FEASIBILITY_LABELS},
-            **{key: query.get(key, [""])[0] for key in CATALOG_FILTERS},
+            **_catalog_filters(catalog, query),
         }))
 
     def _api_operations(self, tab: str, query: dict[str, list[str]]) -> None:

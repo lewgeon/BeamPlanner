@@ -17,17 +17,17 @@ Open the [local workspace](http://127.0.0.1:8000/). For a separate desktop windo
 
 ## Plan an observation
 
-The four workspace sections appear across the top by default. On desktop, use the navigation layout button at the upper right to move the same sections to the left. The browser remembers the preference and uses top navigation in narrow windows. Catalogue filters, event selection and schedule month changes update in place and support browser history.
+The four workspace sections appear across the top by default. On desktop, use the navigation layout button at the upper right to move the same sections to the left. The browser remembers the preference and uses top navigation in narrow windows. Catalogue search and pagination within a selected scope, event selection and schedule month changes update in place and support browser history.
 
 1. **Set equipment capability.** Open the equipment editor to enter synthetic station coordinates, radar parameters and operating constraints. Save and generate a catalogue for the new profile. Published schedules retain their versions. Administrators can set `BEAM_EQUIPMENT_CONFIG` to the initial TOML file. It defaults to `configs/equipment_demo.toml`.
-2. **Browse the annual catalogue.** The calendar counts stored windows by UTC start date. Select a month, search by target name or ID, and switch between candidate proposals and geometric windows. Inspect catalogue versions and survey records below the results. The survey interval comes from the equipment configuration. The bundled example covers 2027.
+2. **Browse the annual catalogue.** Choose a target to see its UTC visibility dates. Select a date to see the intersecting windows and how long you would wait if you missed that day. Use the month links to browse and switch between candidate proposals and geometric windows. The survey interval comes from the equipment configuration. The bundled example covers 2027.
 3. **Compare proposals.** Open a target row to review the observation interval, integration time, estimated quality, information gain and cost assumptions. Annual proposals show the catalogue's coarse window and the window used to calculate the proposal. Quantitative proposals are ranked by utility. Proposals with uncertain gain have a separate feasibility and urgency view.
 4. **Preview and publish.** Review additions, removals, locked reservations and conflicts before confirming a new schedule version. Use the monthly navigator to find tasks in the published agenda and inspect earlier versions.
 5. **Respond to a discovery.** The event inbox connects discoveries and orbit updates to their proposals. Load synthetic examples from the demo section. The foreground app polls the platform every 30 seconds. Notifications link to their events, and users can enable desktop notifications in a supported browser.
 
 ## Data and services
 
-The demo uses SQLite, synthetic two-body ephemerides and a synthetic schedule. The calendar shows the windows stored in the catalogue, limited to four coarse windows per target. Fixture event windows use the DEMO-1 site as their reference. Equipment edits trigger a new assessment of current events. Other sites need their own event ephemerides, and the inbox shows the reason when such data are missing. G represents local Gaussian range/range-rate information gain. Energy and monetary estimates rely on the demo equipment power assumptions.
+The demo uses SQLite, synthetic two-body ephemerides and a synthetic schedule. A catalogue snapshot saves all coarse windows found during its scan. Fixture event windows use the DEMO-1 site as their reference. Equipment edits trigger a new assessment of current events. Other sites need their own event ephemerides, and the inbox shows the reason when such data are missing. G represents local Gaussian range/range-rate information gain. Energy and monetary estimates rely on the demo equipment power assumptions.
 
 ## Development
 

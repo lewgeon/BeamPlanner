@@ -3,7 +3,7 @@ from __future__ import annotations
 import time
 import uuid
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from beamplanner_status import PUBLISHED
@@ -12,10 +12,10 @@ from .models import Window
 from .proposals import build_proposal
 from .quality import prepare_physical
 from .utility import prepare_policy
-from .utils import iso, json_dumps, sha256_text, stable_id, utcnow
+from .utils import iso, json_dumps, parse_iso, sha256_text, stable_id, utcnow
 
 
-# 按粗筛距离优先细化，并为排序靠前的窗口计算多档观测时长。
+# 预生成方案按粗筛距离优先细化，并为排序靠前的窗口计算多档观测时长。
 WINDOWS_PER_TARGET = 4
 REFINE_WINDOW_LIMIT = 40
 MULTI_DURATION_WINDOW_LIMIT = 20
@@ -33,6 +33,21 @@ def _opportunity(target: dict[str, Any], window: Window) -> dict[str, Any]:
     data["target_name"] = target["name"]
     data["is_synthetic"] = target.get("is_synthetic", True)
     return data
+
+
+def coverage_dates(start: datetime, end: datetime) -> set[date]:
+    """返回半开 UTC 区间所覆盖的日历日期。"""
+    first = start.astimezone(timezone.utc).date()
+    last = (end.astimezone(timezone.utc) - timedelta(microseconds=1)).date()
+    return {first + timedelta(days=offset) for offset in range((last - first).days + 1)}
+
+
+def catalog_target_coverage(catalog: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    targets: dict[str, dict[str, Any]] = {}
+    for window in catalog["opportunities"]:
+        target = targets.setdefault(window["target_id"], {"name": window["target_name"], "dates": set()})
+        target["dates"].update(coverage_dates(parse_iso(window["start_utc"]), parse_iso(window["end_utc"])))
+    return targets
 
 
 def _match_key(opportunity: dict[str, Any]) -> tuple[str, str, str]:
@@ -76,17 +91,22 @@ def build_catalog(
     policy = prepare_policy(profile.get("policy"))
     policy_version = policy.version
     candidates: list[tuple[dict[str, Any], Window, dict[str, Any]]] = []
+    opportunities: list[dict[str, Any]] = []
     failures: list[dict[str, Any]] = []
     visible_targets = 0
     generated_at = utcnow()
+    range_start = start.astimezone(timezone.utc).isoformat()
+    range_end = end.astimezone(timezone.utc).isoformat()
     all_windows = coarse_windows_for_targets(targets, profile, start, end, coarse_step_s)
     for target, windows in zip(targets, all_windows):
         if not windows:
             failures.append({"target_id": target["id"], "target_name": target["name"], "reason": "年度粗筛无可见窗口"})
             continue
         visible_targets += 1
-        candidates.extend((target, window, _opportunity(target, window)) for window in windows[:WINDOWS_PER_TARGET])
-    opportunities = [opportunity for _, _, opportunity in candidates]
+        indexed = [_opportunity(target, window) for window in windows]
+        opportunities.extend(indexed)
+        candidates.extend((target, window, entry)
+                          for window, entry in zip(windows[:WINDOWS_PER_TARGET], indexed))
     input_payload = {
         "identity": {"id": profile["identity"]["id"], "version": profile["identity"]["version"]},
         "targets": [
@@ -100,8 +120,8 @@ def build_catalog(
             }
             for target in targets
         ],
-        "start": iso(start),
-        "end": iso(end),
+        "start": range_start,
+        "end": range_end,
         "coarse_step_s": coarse_step_s,
         "refine_step_s": refine_step_s,
         "max_proposals": max_proposals,
@@ -125,8 +145,9 @@ def build_catalog(
         "opportunity_count": len(opportunities),
         "n_visible": visible_targets,
         "coverage": {
-            "range_start": iso(start),
-            "range_end": iso(end),
+            "full_windows": True,
+            "range_start": range_start,
+            "range_end": range_end,
             "coarse_step_s": coarse_step_s,
             "refine_step_s": refine_step_s,
             "evaluated_targets": len(targets),
