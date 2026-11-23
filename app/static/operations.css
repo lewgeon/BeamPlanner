@@ -16,7 +16,7 @@
 .ops a { text-underline-offset: 3px; }
 .ops .op-text-link, .op-back { color: var(--accent); font-size: 15px; font-weight: 600; }
 .ops .op-note { color: var(--muted); font-size: 14px; line-height: 1.65; }
-.op-section-head, .op-message-line, .op-inspector-title, .op-band, .op-version-line {
+.op-section-head, .op-message-line, .op-inspector-title, .op-version-line {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -101,14 +101,10 @@
 .op-analysis { min-width: 0; display: grid; gap: 0; }
 .op-window, .op-sheet, .op-preview, .op-history { border-top: 1px solid var(--line); padding: 20px 0; }
 .op-decision { padding: 18px 20px; background: var(--paper); }
-.op-window .op-section-head { margin: 0 0 20px; }
-.op-clocks { display: grid; grid-template-columns: minmax(0,auto) auto minmax(0,auto); justify-content: start; align-items: center; gap: clamp(14px, 2.3vw, 32px); }
-.op-clock { display: grid; gap: 2px; min-width: 0; }
-.op-clock small, .op-clock span { color: var(--muted); font-size: 13px; }
-.op-clock strong { font: 600 clamp(21px, 2.5vw, 32px)/1.3 var(--sans); letter-spacing: -.025em; }
-.op-window-arrow { color: var(--accent); font-size: 22px; }
-.op-band { flex-wrap: wrap; justify-content: flex-start; color: var(--muted); font-size: 14px; margin-top: 18px; }
-.op-band span + span { border-left: 1px solid var(--line); padding-left: 12px; }
+.op-window .op-section-head { margin-bottom: 8px; }
+.op-intervals .fields__row { display: grid; grid-template-columns: 11rem minmax(0, 1fr); gap: 12px; align-items: baseline; }
+.op-intervals .fields + .op-note { margin-top: 8px; }
+.op-interval-note { white-space: nowrap; }
 .op-sheet .fields, .op-details .fields { margin: 0; }
 .op-reading-pair { display: grid; grid-template-columns: repeat(2,minmax(0,14rem)); margin-top: 16px; gap: 16px; }
 .op-reading-pair > div { display: grid; gap: 4px; }
@@ -199,7 +195,7 @@
   .op-mailbox nav { max-height: 220px; }
   .op-message { padding-block: 10px; }
   .op-decision { grid-row: 1; }
-  .op-clocks { gap: 10px; }
+  .op-intervals .fields__row { grid-template-columns: minmax(0, 1fr); gap: 2px; }
   .op-agenda-day { grid-template-columns: 62px minmax(0, 1fr); }
   .op-agenda-row { grid-template-columns: minmax(0, 1fr) auto; padding: 12px; }
   .op-agenda-row .op-time { grid-column: 1/-1; }

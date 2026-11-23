@@ -18,7 +18,7 @@ from beamplanner_status import (
     REJECTED,
     SUPERSEDED,
 )
-from .models import target_label
+from .models import preparation_start, target_label
 from .storage import (
     audit,
     invalid_setup_field,
@@ -65,7 +65,7 @@ def validate_items(items: list[dict[str, Any]], profile: dict[str, Any]) -> dict
         else:
             invalid = None
         if invalid is None and item.get("setup_scope") == "pre" and item["setup_seconds"] > 0:
-            setup_start = start - timedelta(seconds=item["setup_seconds"])
+            setup_start = preparation_start(start, item["setup_seconds"])
         if duration <= 0:
             violations.append({"code": "non_positive_duration", "item_id": item["id"], "message": "计划项时长非正"})
         if duration > max_continuous_s:

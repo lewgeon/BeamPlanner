@@ -240,7 +240,9 @@ async function checkDayProposals(page, day, coarseStart, localNavigation = false
     assert.equal(await page.evaluate(() => window.dayNavigation), true);
   }
   await result.locator('.cat-open a').first().click();
-  assert.ok((await page.locator(".op-window").textContent()).includes(coarseStart));
+  const periods = page.locator(".op-window");
+  assert.ok((await periods.textContent()).includes(coarseStart));
+  assert.match(await periods.textContent(), /设备准备（UTC）.*积分观测（UTC）.*所需设备占用（UTC）/);
   await page.getByRole("button", {name: "生成日程变更预览"}).click();
   await page.waitForURL(url => url.searchParams.has("preview"));
 }
@@ -270,6 +272,16 @@ async function checkEventWindow(page, noJs) {
   assert.equal(fits, true);
   await noJs.goto(page.url());
   await checkSections(noJs);
+
+  await page.locator(".op-option").filter({hasText: "300 s"}).click();
+  const periods = page.locator(".op-window");
+  assert.match(await periods.textContent(), /设备准备（UTC）2027-03-12 17:52:00 – 2027-03-12 18:00:00/);
+  assert.match(await periods.textContent(), /所需设备占用（UTC）2027-03-12 17:52:00 – 2027-03-12 18:05:00/);
+  assert.match(await periods.textContent(), /事件来源名义窗口（UTC）2027-03-12 18:00:00 – 2027-03-12 22:00:00/);
+  const timeFits = await periods.evaluate(node => node.scrollWidth <= node.clientWidth);
+  assert.equal(timeFits, true);
+  await page.setViewportSize({width: 1440, height: 900});
+  assert.equal(await periods.evaluate(node => node.scrollWidth <= node.clientWidth), true);
 }
 
 async function main() {

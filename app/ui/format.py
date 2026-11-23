@@ -47,15 +47,15 @@ def parse_iso_utc(value: str | None) -> datetime:
     return parsed.astimezone(timezone.utc)
 
 
-def fmt_utc(value: str | None, pattern: str = "%Y-%m-%d %H:%M") -> str:
-    """显示 UTC 日期或时刻；格式由页面指定，异常值作为原文转义。"""
+def fmt_utc(value: str | None, pattern: str | None = "%Y-%m-%d %H:%M") -> str:
+    """显示 UTC 日期或时刻，pattern 为 None 时保留完整时间精度。"""
     if not value:
         return MISSING
     try:
         parsed = parse_iso_utc(value)
     except (ValueError, TypeError, AttributeError):
         return esc(value)
-    return parsed.strftime(pattern)
+    return parsed.isoformat(sep=" ").removesuffix("+00:00") if pattern is None else parsed.strftime(pattern)
 
 
 def fmt_num(value: Any, digits: int = 3) -> str:

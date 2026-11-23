@@ -23,62 +23,65 @@ def _origin(ctx: Mapping[str, Any], proposal: Mapping[str, Any], workspace: str)
     return f'<a class="op-back" href="{href}"><span aria-hidden="true">←</span> {text}</a>'
 
 
-def _clock(value: Any, caption: str) -> str:
-    return (
-        f'<div class="op-clock"><small>{caption}</small><strong>{fmt_utc(value, "%H:%M:%S")}</strong>'
-        f'<span>{fmt_utc(value, "%Y-%m-%d")}</span></div>'
-    )
-
-
-def _setup_label(proposal: Mapping[str, Any]) -> str:
-    scope = proposal.get("setup_scope") or "window"
-    seconds = proposal.get("setup_seconds")
-    duration = f"{fmt_text(seconds)} 秒" if seconds else ""
-    if scope == "pre":
-        if duration:
-            return f"准备：窗口前 {duration}（星历充分）"
-        return "准备：窗口前（星历充分）"
-    return f"准备：窗口内 {duration}" if duration else "准备：窗口内"
+def _interval(start: str | None, end: str | None) -> str:
+    return f'{fmt_utc(start, None)} – {fmt_utc(end, None)}'
 
 
 def _catalog_windows(trace: Mapping[str, Any] | None) -> str:
     if trace is None:
         return '<p class="op-note">该目录方案未保存计算窗口证据。</p>'
 
-    def interval(window: Mapping[str, Any]) -> str:
-        pattern = "%Y-%m-%d %H:%M:%S"
-        return f'{fmt_utc(window["start_utc"], pattern)} – {fmt_utc(window["end_utc"], pattern)}'
-
     coarse = trace["coarse"]
     calculation = trace["refined"]
+    if calculation:
+        calculated = _interval(calculation["start_utc"], calculation["end_utc"])
+    else:
+        calculated = "采用目录粗筛窗口" if coarse else "未找到计算窗口"
     return field_list((
-        ("目录粗筛窗口（UTC）", interval(coarse) if coarse else "未找到关联窗口"),
-        ("方案计算窗口（UTC）", interval(calculation) if calculation else "采用目录粗筛窗口"),
+        ("目录粗筛窗口（UTC）", _interval(coarse["start_utc"], coarse["end_utc"]) if coarse else "未找到关联窗口"),
+        ("方案计算窗口（UTC）", calculated),
     ), columns=1)
 
 
-def _window(proposal: Mapping[str, Any], target: Mapping[str, Any], method: str,
-            catalog_windows: Mapping[str, Any] | None) -> str:
+def _window(ctx: Mapping[str, Any], proposal: Mapping[str, Any], target: Mapping[str, Any]) -> str:
     canonical_id = target.get("canonical_id")
     if canonical_id == proposal.get("target_id"):
         canonical_id = None
+    start, end = proposal.get("start_utc"), proposal.get("end_utc")
+    setup_start = ctx.get("proposal_setup_start")
+    setup_seconds = proposal.get("setup_seconds")
+    if setup_seconds == 0:
+        setup = "无需设备准备"
+    else:
+        scope = "计算窗口前" if proposal.get("setup_scope") == "pre" else "计算窗口内"
+        setup = (f'{_interval(setup_start, start)}'
+                 f'<span class="op-interval-note"> · {fmt_text(setup_seconds)} s · {scope}</span>')
+    windows = ""
+    if proposal.get("catalog_version_id"):
+        windows = _catalog_windows(ctx.get("proposal_catalog_windows"))
+    elif proposal.get("event_id"):
+        event_window = ctx.get("proposal_event_window")
+        windows = field_list((
+            ("事件来源名义窗口（UTC）", _interval(event_window["start_utc"], event_window["end_utc"])
+             if event_window else "未找到关联窗口"),
+            ("方案计算窗口（UTC）", "采用事件来源名义窗口" if event_window else "未找到计算窗口"),
+        ), columns=1)
     return (
-        '<section class="op-window"><div class="op-section-head"><h2>观测时段</h2><small>UTC</small></div>'
-        '<div class="op-clocks">'
-        + _clock(proposal.get("start_utc"), "开始")
-        + '<span class="op-window-arrow" aria-hidden="true">→</span>'
-        + _clock(proposal.get("end_utc"), "结束")
-        + '</div><div class="op-band">'
-        f'<span>{esc(method)}</span><span>积分 {fmt_text(proposal.get("duration_s"))} s</span>'
-        f'<span>{_setup_label(proposal)}</span></div>'
-        + (_catalog_windows(catalog_windows) if proposal.get("catalog_version_id") else "")
-        + '<details class="op-details"><summary>方案记录与目标档案</summary>'
+        '<section class="op-window"><div class="op-section-head"><h2>方案时段</h2></div>'
+        '<div class="op-intervals">'
+        + field_list((
+            ("设备准备（UTC）", setup),
+            ("积分观测（UTC）", f'{_interval(start, end)}'
+             f'<span class="op-interval-note"> · {fmt_text(proposal.get("duration_s"))} s</span>'),
+            ("所需设备占用（UTC）", _interval(setup_start, end)),
+        ), columns=1)
+        + windows + '</div><details class="op-details"><summary>方案记录与目标档案</summary>'
         + field_list((
             ("方案标识", fmt_text(proposal.get("id"))),
             ("方案版本", fmt_text(proposal.get("version"))),
             ("天体编号", fmt_text(canonical_id)),
             ("档案轨道版本", fmt_text(target.get("orbit_version"))),
-            ("截止时间（UTC）", fmt_utc(proposal.get("expires_at"))),
+            ("窗口截止（UTC）", fmt_utc(proposal.get("expires_at"), None)),
         ))
         + '</details></section>'
     )
@@ -106,7 +109,7 @@ def _gain(proposal: Mapping[str, Any]) -> str:
     )
 
 
-def _quality(proposal: Mapping[str, Any], labels: Any) -> str:
+def _quality(proposal: Mapping[str, Any], labels: Any, distance_au: float | None) -> str:
     quality = mapping_value(proposal.get("quality"))
     cost = mapping_value(proposal.get("cost"))
     evidence = [str(item.get("note") or item.get("kind") or "") if isinstance(item, Mapping) else str(item)
@@ -118,11 +121,13 @@ def _quality(proposal: Mapping[str, Any], labels: Any) -> str:
         assumptions.append(cost_note)
     return (
         '<section class="op-sheet"><div class="op-section-head"><h2>质量与成本估算</h2></div>'
+        '<p class="op-note">预测信噪比按整个计算窗口的最近距离和方案积分时长估算。</p>'
         + field_list((
             ("质量状态", status_badge(str(quality.get("status") or UNKNOWN), labels=labels)),
-            ("整机功率假设", f'{fmt_num(cost.get("power_kw"), 1)} kW'),
+            ("计算窗口最近距离 / AU", fmt_num(distance_au, 6)),
             ("预测信噪比", f'{fmt_num(quality.get("snr_db"), 2)} dB'),
             ("信噪比门限", f'{fmt_num(quality.get("min_snr_db"), 1)} dB'),
+            ("整机功率假设", f'{fmt_num(cost.get("power_kw"), 1)} kW'),
             ("预计电费（合成）", fmt_num(cost.get("money"), 2)),
             ("G 维度", fmt_text(proposal.get("g_dim"))),
         ))
@@ -187,6 +192,6 @@ def render(ctx: Mapping[str, Any]) -> str:
         '<div class="ops op-proposal">' + _origin(ctx, proposal, workspace)
         + f'<div class="op-decision-head">{title}<div class="op-tags">{tags}</div></div>'
         + '<div class="op-decision-grid"><div class="op-analysis">'
-        + _window(proposal, target, method, ctx.get("proposal_catalog_windows")) + _gain(proposal) + _quality(proposal, labels)
+        + _window(ctx, proposal, target) + _gain(proposal) + _quality(proposal, labels, ctx.get("proposal_quality_distance_au"))
         + '</div>' + _decision(ctx, proposal, workspace) + '</div></div>'
     )

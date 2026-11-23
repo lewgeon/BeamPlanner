@@ -253,23 +253,5 @@ class SetupPersistenceTests(unittest.TestCase):
         self.assertEqual(stored["setup_seconds"], 480)
 
 
-class SetupLabelTests(unittest.TestCase):
-    def test_labels_cover_pre_window_and_legacy_rows(self) -> None:
-        from app.ui.pages.proposal import _setup_label
-
-        self.assertEqual(
-            _setup_label({"setup_scope": "pre", "setup_seconds": 480}),
-            "准备：窗口前 480 秒（星历充分）",
-        )
-        self.assertEqual(
-            _setup_label({"setup_scope": "window", "setup_seconds": 480}),
-            "准备：窗口内 480 秒",
-        )
-        self.assertEqual(
-            _setup_label({"setup_scope": "pre"}), "准备：窗口前（星历充分）"
-        )
-        self.assertEqual(_setup_label({}), "准备：窗口内")
-
-
 if __name__ == "__main__":
     unittest.main()

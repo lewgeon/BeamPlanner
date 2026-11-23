@@ -16,8 +16,10 @@ from app.server import BeamHandler
 from beamplanner_status import UTILITY
 from beamplanner.catalog import CATALOG_WINDOW_EVIDENCE, catalog_target_coverage, catalog_window_trace
 from beamplanner.demo import synthetic_target
+from beamplanner.ephemeris import visibility
 from beamplanner.events import ingest_event, load_fixture_events
 from beamplanner.storage import get_preview, get_target, latest_catalog, latest_profile, latest_schedule, list_events, list_proposals, session, upsert_target
+from beamplanner.utils import parse_iso
 
 
 class WorkbenchHTTPTests(FormClient, unittest.TestCase):
@@ -171,6 +173,9 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
         for label, window in (("目录粗筛窗口（UTC）", source), ("方案计算窗口（UTC）", refined)):
             expected = " – ".join(window[key][:19].replace("T", " ") for key in ("start_utc", "end_utc"))
             self.assertEqual(fields[label], expected)
+        self.assertEqual(fields["设备准备（UTC）"], "2027-01-01 01:08:00 – 2027-01-01 01:16:00 · 480 s · 计算窗口前")
+        self.assertEqual(fields["积分观测（UTC）"], "2027-01-01 01:16:00 – 2027-01-01 01:21:00 · 300 s")
+        self.assertEqual(fields["所需设备占用（UTC）"], "2027-01-01 01:08:00 – 2027-01-01 01:21:00")
 
         with session(self.temp.settings.db_path) as db:
             legacy_evidence = [item for item in proposal["evidence"] if item != trace]
@@ -179,6 +184,79 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("该目录方案未保存计算窗口证据", page)
         self.assertNotIn("方案计算窗口（UTC）", page)
+        self.assertIn('<dt class="fields__term">计算窗口最近距离 / AU</dt><dd class="fields__value">—</dd>', page)
+
+    def test_event_proposal_details_show_source_and_preparation_on_either_side_of_window_start(self):
+        with session(self.temp.settings.db_path) as db:
+            ids = {e["target_id"]: e["id"] for e in list_events(db, self.workspace)}
+        examples = (
+            ("tgt-2027-xa1", "2027-03-12", "18:00:00", "22:00:00", "17:52:00", "18:00:00", "18:05:00", "计算窗口前", "0.080000"),
+            ("tgt-2027-qb2", "2027-04-02", "20:00:00", "23:30:00", "20:00:00", "20:08:00", "20:13:00", "计算窗口内", "0.120000"),
+        )
+        for target, day, start, end, preparation, integration, finish, scope, distance in examples:
+            with self.subTest(target=target):
+                route = "/?" + urlencode({"tab": "events", "event": ids[target]})
+                source = _Doc(self.request(route)[2])
+                link = next(node.attrs["href"] for node in source.by_class("op-option") if node.deep_text().startswith("300 s"))
+                status, _, page = self.request(link)
+                self.assertEqual(status, 200)
+                fields = {row.children[0].deep_text(): row.children[1].deep_text() for row in _Doc(page).by_class("fields__row")}
+                self.assertEqual(fields["事件来源名义窗口（UTC）"], f"{day} {start} – {day} {end}")
+                self.assertEqual(fields["方案计算窗口（UTC）"], "采用事件来源名义窗口")
+                self.assertEqual(fields["设备准备（UTC）"], f"{day} {preparation} – {day} {integration} · 480 s · {scope}")
+                self.assertEqual(fields["积分观测（UTC）"], f"{day} {integration} – {day} {finish} · 300 s")
+                self.assertEqual(fields["所需设备占用（UTC）"], f"{day} {preparation} – {day} {finish}")
+                self.assertEqual(fields["计算窗口最近距离 / AU"], distance)
+
+    def test_proposal_quality_uses_window_distance_when_nearest_sample_is_after_integration(self):
+        target = synthetic_target(2)
+        with session(self.temp.settings.db_path) as db:
+            catalog = latest_catalog(db, self.workspace)
+            profile = latest_profile(db, self.workspace)
+        query = {"workspace": self.workspace, "catalog": catalog["id"], "target": target["id"], "day": "2027-08-15"}
+        status, _, _ = self.request("/actions/generate_day_proposals", {**query, "csrf": self.csrf_at("/")})
+        self.assertEqual(status, 303)
+        with session(self.temp.settings.db_path) as db:
+            candidate = next(p for p in list_proposals(db, self.workspace, catalog["id"], target_id=target["id"],
+                                                       observing_day=date(2027, 8, 15))
+                             if p["duration_s"] == 300 and p["start_utc"] == "2027-08-15T00:00:00+00:00")
+        window = catalog_window_trace(candidate)["refined_window"]
+        origin = parse_iso(window["start_utc"])
+        minutes = int((parse_iso(window["end_utc"]) - origin).total_seconds() / 60)
+        samples = [origin + timedelta(minutes=i) for i in range(minutes)]
+        nearest = min(samples, key=lambda instant: visibility(instant, target, profile)["range_au"])
+        self.assertEqual(nearest.isoformat(), "2027-08-15T03:47:00+00:00")
+        self.assertGreater(nearest, parse_iso(candidate["end_utc"]))
+        self.assertAlmostEqual(visibility(nearest, target, profile)["range_au"], window["min_range_au"], places=6)
+        status, _, page = self.request("/?" + urlencode({"tab": "proposal", "proposal": candidate["id"]}))
+        self.assertEqual(status, 200)
+        fields = {row.children[0].deep_text(): row.children[1].deep_text() for row in _Doc(page).by_class("fields__row")}
+        self.assertEqual(fields["积分观测（UTC）"], "2027-08-15 00:00:00 – 2027-08-15 00:05:00 · 300 s")
+        self.assertEqual(fields["所需设备占用（UTC）"], "2027-08-14 23:52:00 – 2027-08-15 00:05:00")
+        self.assertEqual(fields["计算窗口最近距离 / AU"], "0.504559")
+        self.assertIn("预测信噪比按整个计算窗口的最近距离和方案积分时长估算", page)
+
+    def test_event_proposal_preserves_fractional_times_when_setup_is_zero(self):
+        editor = next(form for form in _Doc(self.request("/?tab=equipment&edit=1")[2]).tags("form")
+                      if form.attrs.get("action") == "/actions/update_equipment")
+        values = {node.attrs["name"]: node.attrs.get("value", "") for node in editor.walk() if node.tag == "input"}
+        self.assertEqual(self.request("/actions/update_equipment", {**values, "setup_seconds": "0"})[0], 303)
+        template = load_fixture_events(self.temp.settings.fixture_dir / "events.json")[0]
+        event = {**template, "key": "fractional-window", "event_type": "orbit_update", "event_version": 2,
+                 "nominal_window": {**template["nominal_window"], "start_utc": "2027-03-13T02:00:00.200000+08:00"}}
+        with session(self.temp.settings.db_path) as db:
+            profile = latest_profile(db, self.workspace)
+            record = ingest_event(db, workspace_id=self.workspace, profile=profile, event=event, backfill=True)
+            candidate = next(p for p in list_proposals(db, self.workspace, event_id=record["event_id"])
+                             if p["duration_s"] == 300)
+        status, _, page = self.request("/?" + urlencode({"tab": "proposal", "proposal": candidate["id"]}))
+        self.assertEqual(status, 200)
+        fields = {row.children[0].deep_text(): row.children[1].deep_text() for row in _Doc(page).by_class("fields__row")}
+        period = "2027-03-12 18:00:00.200000 – 2027-03-12 18:05:00.200000"
+        self.assertEqual(fields["设备准备（UTC）"], "无需设备准备")
+        self.assertEqual(fields["积分观测（UTC）"], f"{period} · 300 s")
+        self.assertEqual(fields["所需设备占用（UTC）"], period)
+        self.assertEqual(fields["事件来源名义窗口（UTC）"], "2027-03-12 18:00:00.200000 – 2027-03-12 22:00:00")
 
     def test_generates_selected_day_outside_seeded_windows_and_previews_cross_midnight_source(self):
         target_id = synthetic_target(2)["id"]

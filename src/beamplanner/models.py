@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 from beamplanner_status import (
     FEASIBILITY_URGENCY,
@@ -54,6 +54,10 @@ class UtilityResult:
     components: dict[str, float]
     unknown: list[str] = field(default_factory=list)
     policy_version: str = ""
+
+
+def preparation_start(integration_start: datetime, setup_seconds: int) -> datetime:
+    return integration_start - timedelta(seconds=setup_seconds)
 
 
 def target_name(name: str | None, target_id: str | None) -> str | None:

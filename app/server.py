@@ -27,7 +27,7 @@ from beamplanner.catalog import (
 )
 from beamplanner.config import EquipmentProfileError, Settings
 from beamplanner.events import ingest_fixture_events, reference_station_matches
-from beamplanner.models import FEASIBILITY_LABELS, MODE_LABELS, RANKING_LABELS
+from beamplanner.models import FEASIBILITY_LABELS, MODE_LABELS, RANKING_LABELS, preparation_start
 from beamplanner.proposals import rank_proposals
 from beamplanner.schedule import confirm_preview, preview_proposal, reject_proposal
 from beamplanner.storage import (
@@ -936,13 +936,10 @@ class BeamHandler(BaseHTTPRequestHandler):
         elif tab == "proposal":
             proposal_id = query.get("proposal", [""])[0]
             proposal = get_proposal(connection, workspace_id, proposal_id) if proposal_id else None
-            target = get_target(connection, proposal["target_id"]) if proposal is not None else None
-            catalog_windows = None
-            if proposal is not None and proposal["catalog_version_id"] is not None:
-                proposal, catalog_windows = _proposal_with_catalog_windows(connection, workspace_id, proposal)
-            ctx.update(proposal=proposal, proposal_target=target, schedules=list_schedule_history(connection, workspace_id),
-                       proposal_catalog_windows=catalog_windows,
-                       **{key: query.get(key, [""])[0] for key in CATALOG_FILTERS})
+            ctx["proposal"] = proposal
+            if proposal is not None:
+                ctx.update(self._proposal_details(connection, workspace_id, proposal))
+                ctx.update({key: query.get(key, [""])[0] for key in CATALOG_FILTERS})
         elif tab == "schedule":
             requested = query.get("version", [""])[0]
             schedule = get_schedule(connection, workspace_id, requested) if requested else None
@@ -957,6 +954,29 @@ class BeamHandler(BaseHTTPRequestHandler):
             if requested and (schedule is None or schedule["id"] != requested):
                 ctx.update(msg="指定的日程版本不可用。此页显示当前工作区的最新日程。", msg_level="warn")
         return ctx
+
+    def _proposal_details(self, connection: Any, workspace_id: str, proposal: dict[str, Any]) -> dict[str, Any]:
+        setup_start = preparation_start(parse_iso(proposal["start_utc"]), proposal["setup_seconds"])
+        details = {
+            "proposal": proposal,
+            "proposal_target": get_target(connection, proposal["target_id"]),
+            "schedules": list_schedule_history(connection, workspace_id),
+            "proposal_setup_start": setup_start.isoformat(),
+        }
+        if proposal["catalog_version_id"] is not None:
+            details["proposal"], trace = _proposal_with_catalog_windows(connection, workspace_id, proposal)
+            details["proposal_catalog_windows"] = trace
+            if trace:
+                calculation = trace["refined"] or trace["coarse"]
+                if calculation:
+                    details["proposal_quality_distance_au"] = calculation["min_range_au"]
+        elif proposal["event_id"] is not None:
+            event = get_event(connection, workspace_id, proposal["event_id"])
+            source_window = event["payload"].get("nominal_window") if event else None
+            if source_window:
+                details["proposal_event_window"] = source_window
+                details["proposal_quality_distance_au"] = source_window["distance_au"]
+        return details
 
 
     def _api_catalog_results(self, query: dict[str, list[str]]) -> None:
