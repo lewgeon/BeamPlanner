@@ -23,7 +23,7 @@ The four workspace sections appear across the top by default. On desktop, use th
 2. **Browse the annual catalogue.** Choose a target to see its UTC visibility dates. Select a date to see the intersecting windows and how long you would wait if you missed that day. Generate proposals for the selected day to compare observation times. The survey interval comes from the equipment configuration. The bundled example covers 2027.
 3. **Compare proposals.** Open a target row to review the observation interval, integration time, estimated quality, information gain and cost assumptions. Annual proposals show the catalogue's coarse window and the window used to calculate the proposal. Quantitative proposals are ranked by utility. Proposals with uncertain gain have a separate feasibility and urgency view.
 4. **Preview and publish.** Review additions, removals, locked reservations and conflicts before confirming a new schedule version. Use the monthly navigator to find tasks in the published agenda and inspect earlier versions.
-5. **Respond to a discovery.** The event inbox connects discoveries and orbit updates to their proposals. Load synthetic examples from the demo section. The foreground app polls the platform every 30 seconds. Notifications link to their events, and users can enable desktop notifications in a supported browser.
+5. **Respond to a discovery.** Review the source's nominal window, its reference site, and the local assessment in the event inbox before choosing a proposal. Load synthetic examples from the demo section. The foreground app polls the platform every 30 seconds. Notifications link to their events, and users can enable desktop notifications in a supported browser.
 
 ## Data and services
 

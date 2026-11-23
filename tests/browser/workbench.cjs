@@ -245,6 +245,33 @@ async function checkDayProposals(page, day, coarseStart, localNavigation = false
   await page.waitForURL(url => url.searchParams.has("preview"));
 }
 
+async function checkEventWindow(page, noJs) {
+  await page.setViewportSize({width: 1440, height: 900});
+  await page.goto(new URL("/?tab=events", base).href);
+  const link = page.locator(".op-message").filter({hasText: "2027 XA1"});
+  await page.evaluate(() => { window.initialEventList = document.querySelector(".op-mailbox"); });
+  await link.click();
+  await page.getByRole("heading", {name: "2027 XA1"}).waitFor();
+  assert.equal(await page.evaluate(() => window.initialEventList === document.querySelector(".op-mailbox")), true);
+
+  async function checkSections(view) {
+    const source = view.getByRole("region", {name: "来源名义窗口"});
+    assert.match(await source.textContent(), /2027-03-12 18:00:00 – 2027-03-12 22:00:00/);
+    assert.match(await source.textContent(), /纬度 40.0 °，经度 116.0 °，海拔 100.0 m/);
+    const assessment = view.getByRole("region", {name: "本站评估"});
+    assert.match(await assessment.textContent(), /参考站址与当前站址一致/);
+    assert.match(await assessment.textContent(), /已生成候选方案/);
+  }
+
+  await checkSections(page);
+  await page.setViewportSize({width: 390, height: 780});
+  await checkSections(page);
+  const fits = await page.locator(".op-event-section").evaluateAll(nodes => nodes.every(node => node.scrollWidth <= node.clientWidth));
+  assert.equal(fits, true);
+  await noJs.goto(page.url());
+  await checkSections(noJs);
+}
+
 async function main() {
   const browser = await chromium.launch({executablePath: process.env.BEAM_CHROMIUM || undefined});
   try {
@@ -267,7 +294,8 @@ async function main() {
     await noJs.locator('[data-focus-key="view-windows"]').click();
     assert.match(await noJs.locator("#catalog-results th:nth-child(3)").textContent(), /距离/);
     await checkDayProposals(noJs, "2027-01-17", "2027-01-16 23:00:00");
-    console.log("Verified catalogue history, race handling, focus, layout, field geometry and day proposal previews with and without JS.");
+    await checkEventWindow(page, noJs);
+    console.log("Verified catalogue, day proposal previews and event window views with and without JS.");
   } finally {
     await browser.close();
   }

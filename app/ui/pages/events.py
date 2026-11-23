@@ -79,6 +79,54 @@ def _proposal_table(proposals: Sequence[Mapping[str, Any]], workspace: str, even
     return result
 
 
+def _source_window(window: Mapping[str, Any], reference: Mapping[str, Any]) -> str:
+    head = '<section class="op-event-section" aria-labelledby="event-source-window"><h3 id="event-source-window">来源名义窗口</h3>'
+    if not window:
+        return head + '<p class="op-note">来源未提供名义窗口。</p></section>'
+    start = fmt_utc(window.get("start_utc"), "%Y-%m-%d %H:%M:%S")
+    end = fmt_utc(window.get("end_utc"), "%Y-%m-%d %H:%M:%S")
+    elevation = fmt_num(window.get("max_elevation_deg"), 1)
+    distance = fmt_num(window.get("distance_au"), 3)
+    latitude = fmt_text(reference.get("latitude_deg"))
+    longitude = fmt_text(reference.get("longitude_deg"))
+    altitude = fmt_text(reference.get("altitude_m"))
+    site = f"纬度 {latitude} °，经度 {longitude} °，海拔 {altitude} m" if reference else "来源未提供参考站址"
+    return (
+        head + '<dl class="op-event-meta">'
+        f'<div class="op-event-wide"><dt>时段（UTC）</dt><dd>{start} – {end}</dd></div>'
+        f'<div class="op-event-wide"><dt>参考站址</dt><dd>{site}</dd></div>'
+        f'<div><dt>参考站最大仰角</dt><dd>{elevation}{"°" if elevation != MISSING else ""}</dd></div>'
+        f'<div><dt>参考站最近距离</dt><dd>{distance}{" AU" if distance != MISSING else ""}</dd></div>'
+        '</dl></section>'
+    )
+
+
+def _station_assessment(event: Mapping[str, Any], payload: Mapping[str, Any], has_candidates: bool,
+                        station_match: bool | None, labels: Any) -> str:
+    note = payload.get("assessment_note")
+    profile_version = payload.get("profile_version")
+    if event.get("status") == SUPERSEDED:
+        state = "历史评估" if profile_version else "未评估"
+    elif has_candidates:
+        state = "已生成候选方案"
+    elif note:
+        state = "未生成候选方案"
+    else:
+        state = "暂无评估记录"
+    feasibility = status_badge(event.get("feasibility_status") or "", labels=labels) if profile_version or has_candidates else ""
+    site_relation = {True: "参考站址与当前站址一致", False: "参考站址与当前站址不同", None: "站址关系未核对"}[station_match]
+    return (
+        '<section class="op-event-section" aria-labelledby="event-assessment"><h3 id="event-assessment">本站评估</h3>'
+        f'<div class="op-event-outcome"><strong>{state}</strong>'
+        + feasibility
+        + (f'<span class="op-note">设备配置 {fmt_text(profile_version)}</span>' if profile_version else "")
+        + '</div>'
+        + (f'<p class="op-note">{site_relation}</p>' if payload.get("nominal_window") else "")
+        + (f'<p class="op-note">{esc(note)}</p>' if note else "")
+        + '</section>'
+    )
+
+
 def render_inspector(ctx: Mapping[str, Any]) -> str:
     selected = mapping_value(ctx.get("selected_event"))
     workspace = ctx["workspace"]["id"]
@@ -106,18 +154,6 @@ def render_inspector(ctx: Mapping[str, Any]) -> str:
         ("排序依据", fmt_text(rank)),
     ]
     metadata = "".join(f"<div><dt>{name}</dt><dd>{value}</dd></div>" for name, value in meta)
-    window_html = ""
-    if window:
-        elevation = fmt_num(window.get("max_elevation_deg"), 1)
-        distance = fmt_num(window.get("distance_au"), 3)
-        window_html = (
-            '<dl class="op-event-meta">'
-            f'<div><dt>名义窗口（UTC）</dt><dd>{fmt_utc(window.get("start_utc"))} ~ {fmt_utc(window.get("end_utc"))}</dd></div>'
-            f'<div><dt>最大仰角</dt><dd>{elevation}{"°" if elevation != MISSING else ""}</dd></div>'
-            f'<div><dt>最近距离</dt><dd>{distance}{" AU" if distance != MISSING else ""}</dd></div>'
-            '</dl>'
-        )
-    assessment = payload.get("assessment_note")
     archive_html = ""
     if archived:
         archive_html = (
@@ -127,12 +163,11 @@ def render_inspector(ctx: Mapping[str, Any]) -> str:
     return (
         '<section class="op-inspector" id="sec-selected" aria-labelledby="selected-title">'
         f'<p class="op-type">{esc(_event_type(selected))}{" · 合成数据" if synthetic else ""}</p>'
-        f'<div class="op-inspector-title"><h2 id="selected-title">{esc(_target_name(selected))}</h2>'
-        + status_badge(selected.get("feasibility_status") or "", labels=labels)
-        + f'</div><dl class="op-event-meta">{metadata}</dl>'
-        + window_html
+        f'<div class="op-inspector-title"><h2 id="selected-title">{esc(_target_name(selected))}</h2></div>'
+        f'<dl class="op-event-meta">{metadata}</dl>'
+        + _source_window(window, mapping_value(payload.get("reference_station")))
+        + _station_assessment(selected, payload, bool(candidates), ctx.get("event_station_match"), labels)
         + f'<h3>候选观测方案 <small>{len(candidates)}</small></h3>'
-        + (f'<p class="op-note">{esc(assessment)}</p>' if assessment else "")
         + _proposal_table(candidates, workspace, event_rank, labels)
         + archive_html
         + '<details class="op-details"><summary>事件记录</summary><dl class="op-record">'

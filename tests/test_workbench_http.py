@@ -17,7 +17,7 @@ from beamplanner_status import UTILITY
 from beamplanner.catalog import CATALOG_WINDOW_EVIDENCE, catalog_target_coverage, catalog_window_trace
 from beamplanner.demo import synthetic_target
 from beamplanner.events import ingest_event, load_fixture_events
-from beamplanner.storage import get_preview, get_target, latest_catalog, latest_profile, latest_schedule, list_proposals, session, upsert_target
+from beamplanner.storage import get_preview, get_target, latest_catalog, latest_profile, latest_schedule, list_events, list_proposals, session, upsert_target
 
 
 class WorkbenchHTTPTests(FormClient, unittest.TestCase):
@@ -56,6 +56,82 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
         status, redirect, _ = self.request("/actions/account_name", fields)
         self.assertEqual(status, 303)
         self.assertEqual(parse_qs(urlsplit(redirect).query)["return_to"], [origin])
+
+    def test_event_details_keep_source_window_and_site_assessment_separate_after_site_edit(self):
+        with session(self.temp.settings.db_path) as db:
+            event_id = next(e["id"] for e in list_events(db, self.workspace) if e["target_id"] == "tgt-2027-xa1")
+        query = urlencode({"workspace": self.workspace, "tab": "events", "event": event_id})
+
+        def detail():
+            status, _, page = self.request("/?" + query)
+            self.assertEqual(status, 200)
+            status, _, fragment = self.request("/api/operations/events?region=inspector&" + query)
+            self.assertEqual(status, 200)
+            self.assertIn(fragment, page)
+            sections = {node.attrs["aria-labelledby"]: node.deep_text() for node in _Doc(fragment).tags("section")
+                        if node.attrs.get("aria-labelledby")}
+            return sections["event-source-window"], sections["event-assessment"], _Doc(fragment)
+
+        source, local, initial = detail()
+        self.assertIn("2027-03-12 18:00:00 – 2027-03-12 22:00:00", source)
+        self.assertIn("纬度 40.0 °，经度 116.0 °，海拔 100.0 m", source)
+        self.assertIn("参考站最大仰角42.0°", source)
+        self.assertIn("参考站址与当前站址一致", local)
+        self.assertIn("已生成候选方案", local)
+        self.assertEqual(len(initial.by_class("op-option")), 3)
+
+        page = _Doc(self.request("/?tab=equipment&edit=1")[2])
+        editor = next(form for form in page.tags("form") if form.attrs.get("action") == "/actions/update_equipment")
+        fields = {node.attrs["name"]: node.attrs.get("value", "") for node in editor.walk() if node.tag == "input"}
+        self.assertEqual(self.request("/actions/update_equipment", {**fields, "altitude_m": "101"})[0], 303)
+        same_source, local, revised = detail()
+        self.assertEqual(same_source, source)
+        self.assertIn("参考站址与当前站址不同", local)
+        self.assertIn("未生成候选方案", local)
+        self.assertIn("需要本站星历", local)
+        self.assertIn("暂无可执行方案", revised.by_id("sec-selected")[0].deep_text())
+        self.assertEqual(len(revised.by_class("op-option")), 3)  # retained under historical proposals
+        self.assertIn("历史方案 · 3", revised.by_id("sec-selected")[0].deep_text())
+
+    def test_event_details_report_missing_inputs_separately_from_site_match(self):
+        original = load_fixture_events(self.temp.settings.fixture_dir / "events.json")[0]
+        cases = (
+            ("missing-target", {"target": None}, "参考站址与当前站址一致", "缺少目标资料"),
+            ("missing-window", {"target": synthetic_target(0), "nominal_window": None},
+             "来源未提供名义窗口", "缺少名义观测窗口"),
+        )
+        expected = []
+        with session(self.temp.settings.db_path) as db:
+            profile = latest_profile(db, self.workspace)
+            for key, overrides, source, reason in cases:
+                event = ingest_event(db, workspace_id=self.workspace, profile=profile, backfill=True,
+                                     event={**original, "key": key, **overrides})
+                expected.append((event["event_id"], source, reason))
+        for event_id, source, reason in expected:
+            with self.subTest(event=event_id):
+                page = self.request("/?" + urlencode({"tab": "events", "event": event_id}))[2]
+                self.assertIn(source, page)
+                self.assertIn(reason, page)
+                self.assertIn("未生成候选方案", page)
+                self.assertNotIn("已生成候选方案", page)
+
+    def test_event_details_distinguish_historical_assessment_from_late_unassessed_event(self):
+        fixtures = {e["key"]: e for e in load_fixture_events(self.temp.settings.fixture_dir / "events.json")}
+        with session(self.temp.settings.db_path) as db:
+            profile = latest_profile(db, self.workspace)
+            historical = next(e["id"] for e in list_events(db, self.workspace) if e["target_id"] == "tgt-2027-qb2")
+            ingest_event(db, workspace_id=self.workspace, profile=profile, backfill=True,
+                         event=fixtures["evt-2027-qb2-update"])
+            late = ingest_event(db, workspace_id=self.workspace, profile=profile, backfill=True,
+                                event={**fixtures["evt-2027-qb2-short-arc"], "key": "qb2-late-discovery"})["event_id"]
+        for event_id, expected in ((historical, "历史评估"), (late, "未评估")):
+            status, _, page = self.request("/?" + urlencode({"tab": "events", "event": event_id}))
+            self.assertEqual(status, 200)
+            assessment = next(n for n in _Doc(page).tags("section") if n.attrs.get("aria-labelledby") == "event-assessment")
+            self.assertEqual(next(n.deep_text() for n in assessment.walk() if n.tag == "strong"), expected)
+            self.assertEqual(any(n.tag == "span" and "badge" in n.classes for n in assessment.walk()), event_id == historical)
+            if event_id == late:
+                self.assertIn("已有更新的目标轨道", assessment.deep_text())
 
     def test_catalog_proposal_displays_its_source_and_shifted_calculation_window(self):
         status, _, _ = self.request("/actions/survey", {

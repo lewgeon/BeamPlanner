@@ -26,7 +26,7 @@ from beamplanner.catalog import (
     rank_day_proposals,
 )
 from beamplanner.config import EquipmentProfileError, Settings
-from beamplanner.events import ingest_fixture_events
+from beamplanner.events import ingest_fixture_events, reference_station_matches
 from beamplanner.models import FEASIBILITY_LABELS, MODE_LABELS, RANKING_LABELS
 from beamplanner.proposals import rank_proposals
 from beamplanner.schedule import confirm_preview, preview_proposal, reject_proposal
@@ -218,12 +218,19 @@ def _proposal_with_catalog_windows(
     return display_proposal, {"coarse": coarse, "refined": trace["refined_window"], "day": trace.get("day")}
 
 
-def _event_proposals_context(connection: Any, workspace_id: str, event: dict[str, Any] | None) -> dict[str, list]:
+def _event_detail_context(connection: Any, workspace_id: str, event: dict[str, Any] | None) -> dict[str, Any]:
     if event is None:
-        return {}
+        return {"event_proposals": {}}
     event_id = event["id"]
     proposals = list_proposals(connection, workspace_id, event_id=event_id)
-    return {event_id: [item for group in rank_proposals(proposals).values() for item in group]}
+    payload = event["payload"]
+    reference = payload.get("reference_station")
+    station_match = None
+    if payload.get("nominal_window") and isinstance(reference, dict):
+        profile = latest_profile_for_edit(connection, workspace_id) or {}
+        station_match = reference_station_matches(reference, profile.get("station", {}))
+    return {"event_proposals": {event_id: [item for group in rank_proposals(proposals).values() for item in group]},
+            "event_station_match": station_match}
 
 
 class BeamHandler(BaseHTTPRequestHandler):
@@ -908,8 +915,8 @@ class BeamHandler(BaseHTTPRequestHandler):
             requested = query.get("event", [""])[0]
             selected = get_event(connection, workspace_id, requested) if requested else next(iter(events), None)
             ctx.update(events=events, selected_event=selected,
-                       event_proposals=_event_proposals_context(connection, workspace_id, selected),
-                       notifications=notifications, notification_cursor=notifications[-1]["id"] if notifications else 0)
+                       notifications=notifications, notification_cursor=notifications[-1]["id"] if notifications else 0,
+                       **_event_detail_context(connection, workspace_id, selected))
         else:
             ctx["notification_cursor"] = notification_cursor(connection, workspace_id)
 
@@ -1001,8 +1008,8 @@ class BeamHandler(BaseHTTPRequestHandler):
                     self._send_json({"error": "事件不可用"}, status=404)
                     return
                 ctx.update(events=events, selected_event=selected,
-                           event_proposals=_event_proposals_context(db, workspace, selected),
-                           labels={"feasibility": FEASIBILITY_LABELS, "ranking": RANKING_LABELS})
+                           labels={"feasibility": FEASIBILITY_LABELS, "ranking": RANKING_LABELS},
+                           **_event_detail_context(db, workspace, selected))
                 content = render_inspector(ctx) if inspector_only else render_inbox(ctx)
             else:
                 version = query.get("version", [""])[0]

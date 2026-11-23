@@ -117,13 +117,23 @@ def _finite(raw: Any) -> float:
     return value
 
 
+def reference_station_matches(reference: dict[str, Any], station: dict[str, Any]) -> bool | None:
+    """Compare the three coordinates that determine whether the source window can be used."""
+    if any(reference.get(key) is None or station.get(key) is None for key in _REFERENCE_COORDINATES):
+        return None
+    return all(reference[key] == station[key] for key in _REFERENCE_COORDINATES)
+
+
 def _event_window(event: dict[str, Any], profile: dict[str, Any]) -> tuple[Window | None, str]:
     nominal = event.get("nominal_window")
     if nominal is None:
         return None, "缺少名义观测窗口。"
     site = event["reference_station"]
     station = profile["station"]
-    if any(site[key] != station[key] for key in _REFERENCE_COORDINATES):
+    station_match = reference_station_matches(site, station)
+    if station_match is None:
+        return None, "站址坐标资料不足，无法核对。"
+    if station_match is False:
         return None, "当前站址与名义窗口的参考站址不同，需要本站星历。"
     try:
         distance = _finite(nominal["distance_au"])
