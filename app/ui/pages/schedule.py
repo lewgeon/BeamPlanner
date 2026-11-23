@@ -208,11 +208,14 @@ def _preview(preview: Mapping[str, Any], ctx: Mapping[str, Any], latest: Mapping
     stale = latest and preview.get("base_version_id") != latest.get("id")
     proposal_status = ctx.get("preview_proposal_status")
     outdated = proposal_status in {SUPERSEDED, PROFILE_CHANGED}
-    can_confirm = status == READY and validation.get("ok") is True and readable_diff and not (time_error or stale or outdated)
+    scheduled = ctx.get("preview_proposal_scheduled")
+    can_confirm = status == READY and validation.get("ok") is True and readable_diff and not (scheduled or time_error or stale or outdated)
     if status == CONFIRMED:
         reason = "该预览已发布。"
     elif status == REJECTED:
         reason = "该预览已暂缓。"
+    elif scheduled:
+        reason = "方案已在当前日程中。"
     elif proposal_status == SUPERSEDED:
         reason = "轨道更新已替代本次预览的观测方案。请回到新目标中心选择最新方案。"
     elif proposal_status == PROFILE_CHANGED:
@@ -237,7 +240,8 @@ def _preview(preview: Mapping[str, Any], ctx: Mapping[str, Any], latest: Mapping
         + button("确认并发布新版本", disabled=not can_confirm), cls="op-confirm",
     )
     reject = form(
-        "/actions/reject", fields + button("暂缓此次变更", variant="secondary", disabled=status not in {READY, BLOCKED}),
+        "/actions/reject", fields + button("暂缓此次变更", variant="secondary",
+                                           disabled=bool(scheduled) or status not in {READY, BLOCKED}),
     )
     proposal_link = ""
     if proposal_status == PROFILE_CHANGED:

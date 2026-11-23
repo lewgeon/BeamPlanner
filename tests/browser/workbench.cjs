@@ -243,6 +243,7 @@ async function checkDayProposals(page, day, coarseStart, localNavigation = false
   const periods = page.locator(".op-window");
   assert.ok((await periods.textContent()).includes(coarseStart));
   assert.match(await periods.textContent(), /设备准备（UTC）.*积分观测（UTC）.*所需设备占用（UTC）/);
+  const proposalURL = page.url();
   await page.getByRole("button", {name: "生成日程变更预览"}).click();
   await page.waitForURL(url => url.searchParams.has("preview"));
   const preview = page.locator("#sec-preview");
@@ -250,6 +251,18 @@ async function checkDayProposals(page, day, coarseStart, localNavigation = false
     assert.equal(await preview.getByText(label, {exact: true}).isVisible(), true);
   }
   assert.equal(await preview.getByRole("button", {name: "确认并发布新版本"}).isEnabled(), true);
+  if (localNavigation) {
+    await preview.getByRole("button", {name: "确认并发布新版本"}).click();
+    await page.waitForURL(url => url.searchParams.has("version"));
+    const version = new URL(page.url()).searchParams.get("version");
+    await page.goto(proposalURL);
+    const decision = page.locator(".op-decision");
+    assert.match(await decision.textContent(), /该方案已在当前日程中/);
+    assert.equal(await decision.getByRole("button", {name: "生成日程变更预览"}).isDisabled(), true);
+    await decision.getByRole("link", {name: "查看已排日程"}).click();
+    await page.waitForURL(url => url.searchParams.get("version") === version && url.hash === "#day-" + day);
+    assert.equal(await page.locator("#day-" + day).getByRole("link", {name: "Ryugu"}).count(), 1);
+  }
 }
 
 async function checkEventWindow(page, noJs) {

@@ -26,6 +26,7 @@ UNSUPPORTED = "unsupported"
 DUPLICATE = "duplicate"
 INSERTED = "inserted"
 IDEMPOTENT = "idempotent"
+ALREADY_SCHEDULED = "already_scheduled"
 
 # 日程项类型
 KIND_TASK = "task"

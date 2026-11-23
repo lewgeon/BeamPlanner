@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from beamplanner_status import ACTIVE, DISABLED, DUPLICATE, READY
+from beamplanner_status import ACTIVE, ALREADY_SCHEDULED, DISABLED, DUPLICATE, IDEMPOTENT, PUBLISHED, READY
 from beamplanner import __version__
 from beamplanner.auth import (
     SESSION_TTL_SECONDS,
@@ -29,7 +29,9 @@ from beamplanner.config import EquipmentProfileError, Settings
 from beamplanner.events import ingest_fixture_events, reference_station_matches
 from beamplanner.models import FEASIBILITY_LABELS, MODE_LABELS, RANKING_LABELS
 from beamplanner.proposals import rank_proposals
-from beamplanner.schedule import confirm_preview, preview_proposal, preview_timing, proposal_timing, reject_proposal
+from beamplanner.schedule import (
+    confirm_preview, has_scheduled_proposal, preview_proposal, preview_timing, proposal_timing, reject_proposal,
+)
 from beamplanner.storage import (
     CatalogSummaryError,
     EquipmentProfileReadError,
@@ -710,8 +712,9 @@ class BeamHandler(BaseHTTPRequestHandler):
             query.update(tab="proposal", proposal=form["proposal_id"])
         if preview_id and tab == "schedule":
             query["preview"] = preview_id
-        if action == "confirm" and level == "info":
-            query["version"] = self._confirmed_version_id
+        version_id = getattr(self, "_result_version_id", None)
+        if version_id and tab == "schedule":
+            query["version"] = version_id
         if tab == "events" and getattr(self, "_last_event_id", None):
             query["event"] = self._last_event_id
         if action == "generate_day_proposals":
@@ -833,12 +836,13 @@ class BeamHandler(BaseHTTPRequestHandler):
                 actor=actor,
                 now=now,
             )
+            if preview["status"] == ALREADY_SCHEDULED:
+                return self._schedule_result(preview)
             self._last_preview_id = preview["id"]
-            return (
-                "schedule",
-                f"预览 {preview['id']} 已生成：{'可确认' if preview['status'] == READY else '存在锁定冲突，保留待处理'}。",
-                "info" if preview["status"] == READY else "warn",
-            )
+            if preview["status"] == READY:
+                return "schedule", "预览已生成，可以确认发布。", "info"
+            reason = preview["validation"]["violations"][0]["message"]
+            return "schedule", f"预览暂不可确认：{reason}。", "warn"
 
         if action == "confirm":
             profile = latest_profile(connection, workspace_id)
@@ -852,12 +856,7 @@ class BeamHandler(BaseHTTPRequestHandler):
                 note=(form.get("note") or "").strip(),
                 now=now,
             )
-            self._confirmed_version_id = result["version"]["id"]
-            return (
-                "schedule",
-                f"日程 {result['status']}：版本 {self._confirmed_version_id}。",
-                "info",
-            )
+            return self._schedule_result(result)
 
         if action == "reject":
             result = reject_proposal(
@@ -867,9 +866,20 @@ class BeamHandler(BaseHTTPRequestHandler):
                 actor=actor,
                 note=(form.get("note") or "").strip(),
             )
+            if result["status"] == ALREADY_SCHEDULED:
+                return self._schedule_result(result)
             return "schedule", "已拒绝/暂缓；正式日程未改变。", "info"
 
         raise ValueError(f"未知操作：{action}")
+
+    def _schedule_result(self, result: dict[str, Any]) -> tuple[str, str, str]:
+        self._result_version_id = result["version"]["id"]
+        message = {
+            PUBLISHED: "日程已发布",
+            IDEMPOTENT: "该确认已发布，已打开原版本",
+            ALREADY_SCHEDULED: "方案已在当前日程中",
+        }[result["status"]]
+        return "schedule", f"{message}。版本 {self._result_version_id}。", "info"
 
     def _fallback(self, action: str) -> str:
         if action in {"survey", "generate_day_proposals"}:
@@ -949,10 +959,11 @@ class BeamHandler(BaseHTTPRequestHandler):
         elif tab == "schedule":
             requested = query.get("version", [""])[0]
             schedule = get_schedule(connection, workspace_id, requested) if requested else None
-            if schedule is None:
-                schedule = latest_schedule(connection, workspace_id)
             preview_id = query.get("preview", [""])[0]
             preview = get_preview(connection, workspace_id, preview_id) if preview_id else None
+            current = latest_schedule(connection, workspace_id) if schedule is None or preview is not None else None
+            if schedule is None:
+                schedule = current
             ctx.update(schedule=schedule, schedules=list_schedule_history(connection, workspace_id), preview=preview,
                        agenda_month=query.get("agenda_month", [""])[0])
             if preview is not None:
@@ -961,17 +972,20 @@ class BeamHandler(BaseHTTPRequestHandler):
                 ctx.update(preview_publish_deadline=deadline.isoformat() if deadline is not None else None,
                            preview_time_error=time_error,
                            preview_window_end=proposal["expires_at"] if proposal is not None else None,
-                           preview_proposal_status=proposal["status"] if proposal is not None else None)
+                           preview_proposal_status=proposal["status"] if proposal is not None else None,
+                           preview_proposal_scheduled=current is not None and has_scheduled_proposal(current, preview["proposal_id"]))
             if requested and (schedule is None or schedule["id"] != requested):
                 ctx.update(msg="指定的日程版本不可用。此页显示当前工作区的最新日程。", msg_level="warn")
         return ctx
 
     def _proposal_details(self, connection: Any, workspace_id: str, proposal: dict[str, Any]) -> dict[str, Any]:
         deadline, time_error = proposal_timing(proposal, now=utcnow())
+        current = latest_schedule(connection, workspace_id)
         details = {
             "proposal": proposal,
             "proposal_target": get_target(connection, proposal["target_id"]),
-            "schedules": list_schedule_history(connection, workspace_id),
+            "current_schedule_id": current["id"] if current is not None else None,
+            "proposal_scheduled": current is not None and has_scheduled_proposal(current, proposal["id"]),
             "proposal_setup_start": deadline.isoformat(),
             "proposal_time_error": time_error,
         }

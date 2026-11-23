@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
-from beamplanner_status import KNOWN, PROFILE_CHANGED, PUBLISHED, SUPERSEDED, UNKNOWN
+from beamplanner_status import KNOWN, PROFILE_CHANGED, SUPERSEDED, UNKNOWN
 from ..components import button, csrf_field, empty_state, field_list, form, hidden_fields, page_head, rules, status_badge, table
-from ..format import esc, fmt_num, fmt_text, fmt_utc, label_of, mapping_value, record_list, sequence_value, target_label
+from ..format import esc, fmt_num, fmt_text, fmt_utc, label_of, mapping_value, sequence_value, target_label
 from ..nav import page_url
 
 
@@ -139,27 +139,34 @@ def _quality(proposal: Mapping[str, Any], labels: Any, distance_au: float | None
 
 
 def _decision(ctx: Mapping[str, Any], proposal: Mapping[str, Any], workspace: str) -> str:
-    history = record_list(ctx.get("schedules"))
-    schedule = next((item for item in history if item.get("status") == PUBLISHED), None)
+    schedule_id = ctx.get("current_schedule_id")
+    scheduled = bool(ctx.get("proposal_scheduled"))
     status = proposal.get("status")
     outdated = status in {SUPERSEDED, PROFILE_CHANGED}
     time_error = ctx.get("proposal_time_error")
-    if status == SUPERSEDED:
+    if scheduled:
+        help_text = "该方案已在当前日程中。"
+    elif status == SUPERSEDED:
         help_text = "该方案已被轨道更新替代。请前往新目标中心选取最新方案。"
     elif status == PROFILE_CHANGED:
         help_text = "设备参数已更新，该方案保留作历史参考。请使用当前配置重新规划。"
     elif time_error:
         help_text = time_error
-    elif not schedule:
+    elif not schedule_id:
         help_text = "生成预览需要已发布的基准日程。"
     else:
         help_text = "先查看将新增、移除的任务及资源冲突，再决定是否发布。"
     preview_form = form(
         "/actions/preview", csrf_field(ctx.get("csrf") or "")
         + hidden_fields({"workspace": workspace, "proposal_id": proposal.get("id")})
-        + button("生成日程变更预览", disabled=outdated or bool(time_error) or not schedule),
+        + button("生成日程变更预览", disabled=scheduled or outdated or bool(time_error) or not schedule_id),
     )
     schedule_link = page_url(workspace, "schedule")
+    link_text = "查看设备日程"
+    if scheduled:
+        day = fmt_utc(proposal["start_utc"], "%Y-%m-%d")
+        schedule_link = page_url(workspace, "schedule", version=schedule_id, agenda_month=day[:7]) + "#day-" + day
+        link_text = "查看已排日程"
     cost = mapping_value(proposal.get("cost"))
     return (
         '<aside class="op-decision"><h2>加入设备日程</h2>'
@@ -167,7 +174,7 @@ def _decision(ctx: Mapping[str, Any], proposal: Mapping[str, Any], workspace: st
         f'<dd>{fmt_num(cost.get("energy_kwh"), 3)} <small>kWh</small></dd>'
         f'<dt class="op-publish-deadline">发布截止（UTC）</dt><dd>{fmt_utc(ctx.get("proposal_setup_start"), None)}</dd></dl>'
         f'<p>{esc(help_text)}</p>{preview_form}'
-        f'<a class="op-text-link" href="{schedule_link}">查看设备日程 <span aria-hidden="true">→</span></a>'
+        f'<a class="op-text-link" href="{schedule_link}">{link_text} <span aria-hidden="true">→</span></a>'
         '</aside>'
     )
 

@@ -116,8 +116,7 @@ class OperationsUITests(unittest.TestCase):
         self.assertIn("2026 年 12 月", schedule.render({**ctx, "agenda_month": "bad"}))
 
     def test_decision_preserves_catalog_search_and_blocks_superseded(self):
-        current = {"id": "sch-A", "status": PUBLISHED}
-        ctx = {"workspace": {"id": "org"}, "schedules": [current], "month": "2027-01", "q": "α & β", "page": "2",
+        ctx = {"workspace": {"id": "org"}, "current_schedule_id": "sch-A", "month": "2027-01", "q": "α & β", "page": "2",
                "proposal": {"id": "P", "status": ACTIVE, "catalog_version_id": "V"}}
         page = Markup(proposal.render(ctx))
         back = urlsplit(page.with_attr("a", "class", "op-back")[0]["href"])

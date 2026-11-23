@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from beamplanner_status import (
+    ALREADY_SCHEDULED,
     BLOCKED,
     CONFIRMED,
     IDEMPOTENT,
@@ -65,6 +66,15 @@ def _overlap(first: tuple[datetime, datetime], second: tuple[datetime, datetime]
     return a_start < b_end and a_end > b_start
 
 
+def has_scheduled_proposal(version: dict[str, Any], proposal_id: str) -> bool:
+    return any(item.get("proposal_id") == proposal_id for item in version["items"])
+
+
+def _reservation_conflict(item: dict[str, Any]) -> str:
+    kind = "停机" if item["kind"] == KIND_OUTAGE else "锁定预约"
+    return f"与{kind}“{item['label']}”冲突"
+
+
 def validate_items(items: list[dict[str, Any]], profile: dict[str, Any]) -> dict[str, Any]:
     violations: list[dict[str, Any]] = []
     max_continuous_s = profile["constraints"]["max_continuous_seconds"]
@@ -98,7 +108,7 @@ def validate_items(items: list[dict[str, Any]], profile: dict[str, Any]) -> dict
                     {
                         "code": "locked_conflict",
                         "item_id": item["id"],
-                        "message": f"与锁定/停机项“{reservation['label']}”冲突",
+                        "message": _reservation_conflict(reservation),
                     }
                 )
             if setup_start is not None and _overlap(reservation_interval, (setup_start, start)):
@@ -106,7 +116,7 @@ def validate_items(items: list[dict[str, Any]], profile: dict[str, Any]) -> dict
                     {
                         "code": "setup_overlap",
                         "item_id": item["id"],
-                        "message": f"准备时段与“{reservation['label']}”冲突",
+                        "message": f"准备时段{_reservation_conflict(reservation)}",
                     }
                 )
         for other, other_interval in active[index + 1 :]:
@@ -197,6 +207,8 @@ def preview_proposal(
     actor: str,
     now: datetime | None = None,
 ) -> dict[str, Any]:
+    if has_scheduled_proposal(base_version, proposal["id"]):
+        return {"status": ALREADY_SCHEDULED, "version": base_version}
     if proposal.get("status") == SUPERSEDED:
         raise ValueError("轨道已更新，请选择最新事件中的方案")
     if proposal.get("status") == PROFILE_CHANGED:
@@ -225,7 +237,7 @@ def preview_proposal(
     blocked = None
     for item in locked:
         if _overlap(_interval(candidate), _interval(item)):
-            blocked = f"与“{item['label']}”冲突；保留待处理方案并等待替代时段"
+            blocked = _reservation_conflict(item)
             break
     removed: list[dict[str, Any]] = []
     if blocked is None:
@@ -294,12 +306,18 @@ def confirm_preview(
     # Keep the proposal, preview and base-version checks in the publication transaction.
     if not connection.in_transaction:
         connection.execute("BEGIN IMMEDIATE")
+    version_id = stable_id("sch", workspace_id, preview_id, idempotency_key)
     existing = find_schedule_by_idempotency(connection, workspace_id, idempotency_key)
     if existing:
+        if existing["id"] != version_id:
+            raise ValueError("此确认标识已用于其他预览，请重新打开当前预览。")
         return {"status": IDEMPOTENT, "version": existing}
     preview = get_preview(connection, workspace_id, preview_id)
     if not preview:
         raise ValueError("预览不存在或不属于当前工作区")
+    latest = latest_schedule(connection, workspace_id)
+    if latest is not None and has_scheduled_proposal(latest, preview["proposal_id"]):
+        return {"status": ALREADY_SCHEDULED, "version": latest}
     if preview["status"] != READY or not preview["validation"].get("ok"):
         raise ValueError("预览未通过独立校验，不能发布")
     current_proposal = get_proposal(connection, workspace_id, preview["proposal_id"])
@@ -311,7 +329,6 @@ def confirm_preview(
     _, time_error = preview_timing(preview, current_proposal, now=now)
     if time_error:
         raise ValueError(time_error)
-    latest = latest_schedule(connection, workspace_id)
     if latest is None:
         raise ValueError("没有基准日程版本")
     if latest["id"] != preview["base_version_id"]:
@@ -326,7 +343,7 @@ def confirm_preview(
     if not validation["ok"]:
         raise ValueError("最终计划未通过独立校验：" + validation["violations"][0]["message"])
     version = {
-        "id": stable_id("sch", workspace_id, preview_id, idempotency_key),
+        "id": version_id,
         "workspace_id": workspace_id,
         "base_version_id": latest["id"],
         "status": PUBLISHED,
@@ -368,6 +385,9 @@ def reject_proposal(
         return {"status": REJECTED, "schedule_changed": False}
     if preview["status"] not in {READY, BLOCKED}:
         raise ValueError("预览已结束，请查看已发布的日程")
+    current = latest_schedule(connection, workspace_id)
+    if current is not None and has_scheduled_proposal(current, preview["proposal_id"]):
+        return {"status": ALREADY_SCHEDULED, "version": current, "schedule_changed": False}
     insert_decision(
         connection,
         workspace_id=workspace_id,
