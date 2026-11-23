@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import calendar
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta
 from itertools import groupby
 from typing import Any, Mapping, Sequence
 
@@ -20,7 +20,7 @@ from beamplanner_status import (
     REJECTED,
     SUPERSEDED,
 )
-from ..components import button, csrf_field, empty_state, form, hidden_fields, page_head
+from ..components import button, csrf_field, empty_state, field_list, form, hidden_fields, page_head
 from ..format import MISSING, esc, fmt_text, fmt_utc, mapping_value, parse_iso_utc, record_list
 from ..nav import page_url
 
@@ -204,12 +204,11 @@ def _preview(preview: Mapping[str, Any], ctx: Mapping[str, Any], latest: Mapping
     validation = mapping_value(preview.get("validation"))
     readable_diff = preview["diff"] is not None
     status = preview.get("status")
-    expires = _utc(preview.get("expires_at"))
-    expired = expires and expires < datetime.now(timezone.utc)
+    time_error = ctx.get("preview_time_error")
     stale = latest and preview.get("base_version_id") != latest.get("id")
     proposal_status = ctx.get("preview_proposal_status")
     outdated = proposal_status in {SUPERSEDED, PROFILE_CHANGED}
-    can_confirm = status == READY and validation.get("ok") is True and readable_diff and not (expired or stale or outdated)
+    can_confirm = status == READY and validation.get("ok") is True and readable_diff and not (time_error or stale or outdated)
     if status == CONFIRMED:
         reason = "该预览已发布。"
     elif status == REJECTED:
@@ -218,8 +217,10 @@ def _preview(preview: Mapping[str, Any], ctx: Mapping[str, Any], latest: Mapping
         reason = "轨道更新已替代本次预览的观测方案。请回到新目标中心选择最新方案。"
     elif proposal_status == PROFILE_CHANGED:
         reason = "设备参数已更新，本次预览使用的是历史配置。请使用当前参数重新规划。"
-    elif stale or expired:
-        reason = "基准日程已变化，请重新生成预览。" if stale else "预览已过期，请重新生成预览。"
+    elif time_error:
+        reason = time_error
+    elif stale:
+        reason = "基准日程已变化，请重新生成预览。"
     elif not readable_diff:
         detail = preview.get("diff_error")
         reason = "变更明细无法读取，请重新生成预览。"
@@ -249,11 +250,15 @@ def _preview(preview: Mapping[str, Any], ctx: Mapping[str, Any], latest: Mapping
     return (
         '<section class="op-preview" id="sec-preview"><div class="op-section-head">'
         f'<h2>日程变更预览</h2>{proposal_link}</div><p class="op-outcome">{esc(reason)}</p>'
+        + field_list((
+            ("发布截止（UTC）", fmt_utc(ctx.get("preview_publish_deadline"), None)),
+            ("观测窗口结束（UTC）", fmt_utc(ctx.get("preview_window_end"), None)),
+            ("预览有效至（UTC）", fmt_utc(preview.get("expires_at"), None)),
+        ))
         + _diff(preview) + f'<div class="op-review-actions">{confirm}{reject}</div>'
         + f'<details class="op-details"><summary>预览记录</summary><dl class="op-record">'
         + f'<div><dt>预览标识</dt><dd>{fmt_text(key)}</dd></div>'
         + f'<div><dt>基准版本</dt><dd>{fmt_text(preview.get("base_version_id"))}</dd></div>'
-        + f'<div><dt>到期时间（UTC）</dt><dd>{fmt_utc(preview.get("expires_at"), "%Y-%m-%d %H:%M:%S")}</dd></div>'
         + f'<div><dt>校验器</dt><dd>{fmt_text(validation.get("validator"))}</dd></div>'
         + '</dl></details></section>'
     )

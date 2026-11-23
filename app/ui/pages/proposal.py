@@ -143,10 +143,13 @@ def _decision(ctx: Mapping[str, Any], proposal: Mapping[str, Any], workspace: st
     schedule = next((item for item in history if item.get("status") == PUBLISHED), None)
     status = proposal.get("status")
     outdated = status in {SUPERSEDED, PROFILE_CHANGED}
+    time_error = ctx.get("proposal_time_error")
     if status == SUPERSEDED:
         help_text = "该方案已被轨道更新替代。请前往新目标中心选取最新方案。"
     elif status == PROFILE_CHANGED:
         help_text = "设备参数已更新，该方案保留作历史参考。请使用当前配置重新规划。"
+    elif time_error:
+        help_text = time_error
     elif not schedule:
         help_text = "生成预览需要已发布的基准日程。"
     else:
@@ -154,15 +157,16 @@ def _decision(ctx: Mapping[str, Any], proposal: Mapping[str, Any], workspace: st
     preview_form = form(
         "/actions/preview", csrf_field(ctx.get("csrf") or "")
         + hidden_fields({"workspace": workspace, "proposal_id": proposal.get("id")})
-        + button("生成日程变更预览", disabled=outdated or not schedule),
+        + button("生成日程变更预览", disabled=outdated or bool(time_error) or not schedule),
     )
     schedule_link = page_url(workspace, "schedule")
     cost = mapping_value(proposal.get("cost"))
     return (
         '<aside class="op-decision"><h2>加入设备日程</h2>'
         '<dl class="op-decision-cost"><dt>预计设备能耗</dt>'
-        f'<dd>{fmt_num(cost.get("energy_kwh"), 3)} <small>kWh</small></dd></dl>'
-        f'<p>{help_text}</p>{preview_form}'
+        f'<dd>{fmt_num(cost.get("energy_kwh"), 3)} <small>kWh</small></dd>'
+        f'<dt class="op-publish-deadline">发布截止（UTC）</dt><dd>{fmt_utc(ctx.get("proposal_setup_start"), None)}</dd></dl>'
+        f'<p>{esc(help_text)}</p>{preview_form}'
         f'<a class="op-text-link" href="{schedule_link}">查看设备日程 <span aria-hidden="true">→</span></a>'
         '</aside>'
     )

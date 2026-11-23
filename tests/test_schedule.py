@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import unittest
+from unittest.mock import patch
 
-from tests.support import TempV2
+from tests.support import PLANNING_FIXTURE_TIME, TempV2
 
 from beamplanner_status import READY, SUPERSEDED
 from beamplanner.schedule import (
@@ -23,6 +24,7 @@ from beamplanner.storage import (
 
 class ScheduleTests(unittest.TestCase):
     def setUp(self) -> None:
+        self.enterContext(patch("beamplanner.schedule.utcnow", return_value=PLANNING_FIXTURE_TIME))
         self.temp = TempV2(target_count=8)
 
     def tearDown(self) -> None:

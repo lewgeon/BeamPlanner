@@ -115,6 +115,8 @@
 .ops .op-decision-cost { margin-top: 14px; padding: 12px 0; border-block: 1px solid var(--line); }
 .op-decision-cost dt { font-size: 14px; color: var(--muted); }
 .op-decision-cost dd { font: 600 21px/1.5 var(--sans); }
+.op-decision-cost .op-publish-deadline { margin-top: 8px; }
+.op-decision-cost .op-publish-deadline + dd { font-size: 15px; }
 .op-decision-cost small { font-size: 12px; color: var(--muted); font-weight: 400; }
 .op-decision p { color: var(--muted); line-height: 1.65; font-size: 14px; margin: 12px 0 20px; }
 .op-decision .btn { width: 100%; }

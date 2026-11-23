@@ -245,6 +245,11 @@ async function checkDayProposals(page, day, coarseStart, localNavigation = false
   assert.match(await periods.textContent(), /设备准备（UTC）.*积分观测（UTC）.*所需设备占用（UTC）/);
   await page.getByRole("button", {name: "生成日程变更预览"}).click();
   await page.waitForURL(url => url.searchParams.has("preview"));
+  const preview = page.locator("#sec-preview");
+  for (const label of ["发布截止（UTC）", "观测窗口结束（UTC）", "预览有效至（UTC）"]) {
+    assert.equal(await preview.getByText(label, {exact: true}).isVisible(), true);
+  }
+  assert.equal(await preview.getByRole("button", {name: "确认并发布新版本"}).isEnabled(), true);
 }
 
 async function checkEventWindow(page, noJs) {

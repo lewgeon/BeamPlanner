@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from beamplanner_status import (
@@ -33,6 +33,26 @@ from .storage import (
     update_preview_status,
 )
 from .utils import iso, parse_iso, stable_id, utcnow
+
+
+def proposal_timing(proposal: dict[str, Any], *, now: datetime) -> tuple[datetime, str | None]:
+    """Return the publication deadline and the current time blocker, if any."""
+    deadline = preparation_start(parse_iso(proposal["start_utc"]), proposal["setup_seconds"])
+    window_end = proposal["expires_at"]
+    if window_end is not None and now >= parse_iso(window_end):
+        return deadline, "方案的观测窗口已结束，请选择其他方案。"
+    if now > deadline:
+        return deadline, "方案已超过发布截止（首次设备占用），请选择其他方案。"
+    return deadline, None
+
+
+def preview_timing(preview: dict[str, Any], proposal: dict[str, Any] | None, *, now: datetime) -> tuple[datetime | None, str | None]:
+    if proposal is None:
+        return None, "预览关联的方案不可用，请重新选择方案。"
+    deadline, reason = proposal_timing(proposal, now=now)
+    if reason is None and now > parse_iso(preview["expires_at"]):
+        reason = "预览已过期，请重新生成预览。"
+    return deadline, reason
 
 
 def _interval(item: dict[str, Any]) -> tuple[datetime, datetime]:
@@ -114,11 +134,12 @@ def validate_items(items: list[dict[str, Any]], profile: dict[str, Any]) -> dict
     }
 
 
-def seed_schedule(connection: Any, workspace_id: str, profile: dict[str, Any]) -> dict[str, Any]:
+def seed_schedule(connection: Any, workspace_id: str, profile: dict[str, Any], *,
+                  now: datetime | None = None) -> dict[str, Any]:
     latest = latest_schedule(connection, workspace_id)
     if latest:
         return latest
-    now = utcnow()
+    now = utcnow() if now is None else now
     items = [
         {
             "id": "base-reservation-1",
@@ -174,11 +195,16 @@ def preview_proposal(
     proposal: dict[str, Any],
     base_version: dict[str, Any],
     actor: str,
+    now: datetime | None = None,
 ) -> dict[str, Any]:
     if proposal.get("status") == SUPERSEDED:
         raise ValueError("轨道已更新，请选择最新事件中的方案")
     if proposal.get("status") == PROFILE_CHANGED:
         raise ValueError("设备参数已更新，请使用当前配置重新规划")
+    now = utcnow() if now is None else now.astimezone(timezone.utc)
+    _, time_error = proposal_timing(proposal, now=now)
+    if time_error:
+        raise ValueError(time_error)
     base_items = [dict(item) for item in base_version["items"]]
     target = get_target(connection, proposal["target_id"])
     name = target["name"] if target is not None else None
@@ -237,7 +263,7 @@ def preview_proposal(
             ["科学评分低或被标记未知，不影响用户最终科学决定"] if proposal.get("u_value") is None else []
         ),
     }
-    preview_id = stable_id("prev", workspace_id, proposal["id"], base_version["id"], iso(utcnow()), uuid.uuid4().hex[:8])
+    preview_id = stable_id("prev", workspace_id, proposal["id"], base_version["id"], iso(now), uuid.uuid4().hex[:8])
     preview = {
         "id": preview_id,
         "workspace_id": workspace_id,
@@ -246,8 +272,8 @@ def preview_proposal(
         "diff": diff,
         "validation": validation,
         "status": READY if (blocked is None and validation["ok"]) else BLOCKED,
-        "created_at": iso(utcnow()),
-        "expires_at": iso(utcnow() + timedelta(minutes=10)),
+        "created_at": now.isoformat(),
+        "expires_at": (now + timedelta(minutes=10)).isoformat(),
     }
     insert_preview(connection, preview)
     audit(connection, workspace_id, "preview", preview_id, "preview_created", actor, proposal["id"])
@@ -263,6 +289,7 @@ def confirm_preview(
     idempotency_key: str,
     actor: str,
     note: str = "",
+    now: datetime | None = None,
 ) -> dict[str, Any]:
     # Keep the proposal, preview and base-version checks in the publication transaction.
     if not connection.in_transaction:
@@ -275,13 +302,15 @@ def confirm_preview(
         raise ValueError("预览不存在或不属于当前工作区")
     if preview["status"] != READY or not preview["validation"].get("ok"):
         raise ValueError("预览未通过独立校验，不能发布")
-    if parse_iso(preview["expires_at"]) < utcnow():
-        raise ValueError("预览已过期，请重新预览")
     current_proposal = get_proposal(connection, workspace_id, preview["proposal_id"])
     if current_proposal and current_proposal.get("status") == SUPERSEDED:
         raise ValueError("预览中的方案已被轨道更新替代，请打开最新方案重新预览")
     if current_proposal and current_proposal.get("status") == PROFILE_CHANGED:
         raise ValueError("预览中的方案使用历史设备参数，请使用当前配置重新规划")
+    now = utcnow() if now is None else now.astimezone(timezone.utc)
+    _, time_error = preview_timing(preview, current_proposal, now=now)
+    if time_error:
+        raise ValueError(time_error)
     latest = latest_schedule(connection, workspace_id)
     if latest is None:
         raise ValueError("没有基准日程版本")
@@ -306,7 +335,7 @@ def confirm_preview(
         "items": items,
         "validation": validation,
         "diff": preview["diff"],
-        "created_at": iso(utcnow()),
+        "created_at": iso(now),
     }
     insert_schedule_version(connection, version)
     insert_decision(

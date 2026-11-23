@@ -9,7 +9,7 @@ from http.server import ThreadingHTTPServer
 from unittest.mock import patch
 from urllib.parse import urlsplit, parse_qs, urlencode
 
-from tests.support import TempV2
+from tests.support import PLANNING_FIXTURE_TIME, TempV2
 from tests.test_ui_workbench import _Doc
 from tests.http_forms import FormClient
 from app.server import BeamHandler
@@ -18,12 +18,16 @@ from beamplanner.catalog import CATALOG_WINDOW_EVIDENCE, catalog_target_coverage
 from beamplanner.demo import synthetic_target
 from beamplanner.ephemeris import visibility
 from beamplanner.events import ingest_event, load_fixture_events
-from beamplanner.storage import get_preview, get_target, latest_catalog, latest_profile, latest_schedule, list_events, list_proposals, session, upsert_target
+from beamplanner.storage import (
+    get_preview, get_target, latest_catalog, latest_profile, latest_schedule, list_events, list_notifications,
+    list_proposals, list_schedule_history, session, upsert_target,
+)
 from beamplanner.utils import parse_iso
 
 
 class WorkbenchHTTPTests(FormClient, unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch("app.server.utcnow", return_value=PLANNING_FIXTURE_TIME))
         self.temp = TempV2(target_count=8)
         self.addCleanup(self.temp.cleanup)
         class Handler(BeamHandler):
@@ -37,6 +41,11 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
         self.addCleanup(self.server.shutdown)
         self.workspace = self.temp.workspace
         self.assertEqual(self.sign_in(self.temp.user["username"], self.temp.password)[0], 303)
+
+    def _event_candidate(self, target_id):
+        with session(self.temp.settings.db_path) as db:
+            event = next(e for e in list_events(db, self.workspace) if e["target_id"] == target_id)
+            return next(p for p in list_proposals(db, self.workspace, event_id=event["id"]) if p["duration_s"] == 300)
 
     def test_account_return_links_are_local_and_scoped_to_current_membership(self):
         origin = "/?" + urlencode({"workspace": self.workspace, "tab": "equipment"})
@@ -477,6 +486,125 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
             newest = latest_catalog(db, self.workspace)
             self.assertEqual(newest["parent_id"], revision["id"])
             self.assertEqual(newest["coverage"]["diff_counts"], {"added": 0, "changed": 0, "removed": 0})
+
+    def test_past_first_equipment_use_blocks_preview_and_confirmation_before_window_end(self):
+        fields = {"workspace": self.workspace, "csrf": self.csrf_at("/")}
+        cases = (
+            ("tgt-2027-xa1", "2027-03-12T17:52:00Z", "2027-03-12 17:52:00"),
+            ("tgt-2027-qb2", "2027-04-02T20:00:00Z", "2027-04-02 20:00:00"),
+        )
+        for target_id, instant, expected_cutoff in cases:
+            with self.subTest(target=target_id):
+                candidate = self._event_candidate(target_id)
+                preview_fields = {**fields, "proposal_id": candidate["id"]}
+                cutoff = parse_iso(instant)
+                with patch("app.server.utcnow", return_value=cutoff - timedelta(minutes=1)):
+                    status, preview_url, _ = self.request("/actions/preview", preview_fields)
+                self.assertEqual(status, 303)
+                preview_id = parse_qs(urlsplit(preview_url).query)["preview"][0]
+                confirm_fields = {**fields, "preview_id": preview_id, "idempotency_key": "confirm-" + preview_id}
+                overdue = cutoff + timedelta(microseconds=1)
+                self.assertLess(overdue, parse_iso(candidate["start_utc"]))
+                with patch("app.server.utcnow", return_value=overdue):
+                    _, _, preview_page = self.request(preview_url)
+                    self.assertIn(expected_cutoff, preview_page)
+                    self.assertIn("超过发布截止（首次设备占用）", preview_page)
+                    self.assertIn("disabled", _Doc(preview_page).by_class("op-confirm")[0].walk()[-1].attrs)
+                    status, rejected, _ = self.request("/actions/confirm", confirm_fields)
+                    self.assertEqual(status, 303)
+                    self.assertIn("超过发布截止（首次设备占用）", parse_qs(urlsplit(rejected).query)["msg"][0])
+                    status, rejected, _ = self.request("/actions/preview", preview_fields)
+                    self.assertEqual(status, 303)
+                    self.assertIn("超过发布截止（首次设备占用）", parse_qs(urlsplit(rejected).query)["msg"][0])
+                    proposal_page = self.request(rejected)[2]
+                    button = next(n for n in _Doc(proposal_page).by_class("op-decision")[0].walk() if n.tag == "button")
+                    self.assertIn("disabled", button.attrs)
+                with patch("app.server.utcnow", return_value=parse_iso(candidate["expires_at"])):
+                    _, rejected, _ = self.request("/actions/confirm", confirm_fields)
+                    self.assertIn("观测窗口已结束", parse_qs(urlsplit(rejected).query)["msg"][0])
+                    _, rejected, _ = self.request("/actions/preview", preview_fields)
+                    self.assertIn("观测窗口已结束", parse_qs(urlsplit(rejected).query)["msg"][0])
+                with session(self.temp.settings.db_path) as db:
+                    self.assertEqual(len(list_schedule_history(db, self.workspace)), 1)
+                    self.assertEqual(get_preview(db, self.workspace, preview_id)["status"], "ready")
+        with session(self.temp.settings.db_path) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM previews").fetchone()[0], len(cases))
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM decisions").fetchone()[0], 0)
+
+    def test_confirmation_at_first_use_and_retry_after_the_window_return_one_version(self):
+        candidate = self._event_candidate("tgt-2027-xa1")
+        fields = {"workspace": self.workspace, "csrf": self.csrf_at("/")}
+        cutoff = parse_iso("2027-03-12T17:52:00Z")
+        with patch("app.server.utcnow", return_value=cutoff - timedelta(seconds=1)):
+            status, preview_url, _ = self.request("/actions/preview", {**fields, "proposal_id": candidate["id"]})
+        self.assertEqual(status, 303)
+        preview_id = parse_qs(urlsplit(preview_url).query)["preview"][0]
+        confirm_fields = {**fields, "preview_id": preview_id, "idempotency_key": "confirm-" + preview_id}
+        with patch("app.server.utcnow", return_value=cutoff):
+            self.assertNotIn("disabled", _Doc(self.request(preview_url)[2]).by_class("op-confirm")[0].walk()[-1].attrs)
+            status, published, _ = self.request("/actions/confirm", confirm_fields)
+        self.assertEqual(status, 303)
+        self.assertIn("published", parse_qs(urlsplit(published).query)["msg"][0])
+        with session(self.temp.settings.db_path) as db:
+            version = latest_schedule(db, self.workspace)
+        self.assertEqual(parse_qs(urlsplit(published).query)["version"], [version["id"]])
+
+        second = self._event_candidate("tgt-2027-qb2")
+        with patch("app.server.utcnow", return_value=parse_iso("2027-04-02T19:59:00Z")):
+            _, second_preview, _ = self.request("/actions/preview", {**fields, "proposal_id": second["id"]})
+            second_id = parse_qs(urlsplit(second_preview).query)["preview"][0]
+            _, second_publication, _ = self.request("/actions/confirm", {**fields, "preview_id": second_id,
+                                                                       "idempotency_key": "confirm-" + second_id})
+        second_version = parse_qs(urlsplit(second_publication).query)["version"][0]
+        self.assertNotEqual(second_version, version["id"])
+        with patch("app.server.utcnow", return_value=parse_iso("2027-04-03T00:00:00Z")):
+            status, repeated, _ = self.request("/actions/confirm", confirm_fields)
+        self.assertEqual(status, 303)
+        query = parse_qs(urlsplit(repeated).query)
+        self.assertIn(f"idempotent：版本 {version['id']}", query["msg"][0])
+        self.assertEqual(query["version"], [version["id"]])
+        self.assertIn(f'data-version="{version["id"]}"', self.request(repeated)[2])
+        with session(self.temp.settings.db_path) as db:
+            self.assertEqual(latest_schedule(db, self.workspace)["id"], second_version)
+            self.assertEqual(len(list_schedule_history(db, self.workspace)), 3)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM decisions").fetchone()[0], 2)
+
+    def test_preview_lifetime_is_independent_from_the_window_and_allows_a_fresh_preview(self):
+        fixture = load_fixture_events(self.temp.settings.fixture_dir / "events.json")[0]
+        with session(self.temp.settings.db_path) as db:
+            profile = latest_profile(db, self.workspace)
+            event = ingest_event(db, workspace_id=self.workspace, profile=profile,
+                                 event={**fixture, "key": "preview-time", "event_type": "orbit_update", "event_version": 2})
+            proposal = next(p for p in list_proposals(db, self.workspace, event_id=event["event_id"]) if p["duration_s"] == 300)
+            notification = next(n for n in list_notifications(db, self.workspace) if n["event_id"] == event["event_id"])
+        self.assertIn("窗口截止 2027-03-12T22:00:00+00:00", notification["body"])
+        fields = {"workspace": self.workspace, "csrf": self.csrf_at("/")}
+        preview_fields = {**fields, "proposal_id": proposal["id"]}
+        created_at = parse_iso("2027-03-12T17:30:00.234567Z")
+        with patch("app.server.utcnow", return_value=created_at):
+            status, preview_url, _ = self.request("/actions/preview", preview_fields)
+        self.assertEqual(status, 303)
+        preview_id = parse_qs(urlsplit(preview_url).query)["preview"][0]
+        expires = created_at + timedelta(minutes=10)
+        with patch("app.server.utcnow", return_value=expires):
+            self.assertNotIn("disabled", _Doc(self.request(preview_url)[2]).by_class("op-confirm")[0].walk()[-1].attrs)
+        now = expires + timedelta(microseconds=1)
+        with patch("app.server.utcnow", return_value=now):
+            page = self.request(preview_url)[2]
+            self.assertIn("17:40:00.234567", page)
+            self.assertIn("预览已过期，请重新生成预览", page)
+            self.assertIn("disabled", _Doc(page).by_class("op-confirm")[0].walk()[-1].attrs)
+            _, rejected, _ = self.request("/actions/confirm", {**fields, "preview_id": preview_id, "idempotency_key": "expired"})
+            self.assertIn("预览已过期", parse_qs(urlsplit(rejected).query)["msg"][0])
+            _, fresh_preview, _ = self.request("/actions/preview", preview_fields)
+            fresh_id = parse_qs(urlsplit(fresh_preview).query)["preview"][0]
+            self.assertNotIn("disabled", _Doc(self.request(fresh_preview)[2]).by_class("op-confirm")[0].walk()[-1].attrs)
+        self.assertNotEqual(fresh_id, preview_id)
+        with session(self.temp.settings.db_path) as db:
+            self.assertEqual(get_preview(db, self.workspace, preview_id)["expires_at"], expires.isoformat())
+            self.assertEqual(get_preview(db, self.workspace, fresh_id)["expires_at"], (now + timedelta(minutes=10)).isoformat())
+            self.assertEqual(len(list_schedule_history(db, self.workspace)), 1)
+            self.assertIn(notification, list_notifications(db, self.workspace))
 
     def test_edit_uses_form_units_invalidates_open_preview_and_builds_new_catalogue(self):
         ok, _, home = self.request("/")

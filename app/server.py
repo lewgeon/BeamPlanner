@@ -6,7 +6,7 @@ import secrets
 import sys
 import traceback
 import urllib.parse
-from datetime import date
+from datetime import date, datetime
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -27,9 +27,9 @@ from beamplanner.catalog import (
 )
 from beamplanner.config import EquipmentProfileError, Settings
 from beamplanner.events import ingest_fixture_events, reference_station_matches
-from beamplanner.models import FEASIBILITY_LABELS, MODE_LABELS, RANKING_LABELS, preparation_start
+from beamplanner.models import FEASIBILITY_LABELS, MODE_LABELS, RANKING_LABELS
 from beamplanner.proposals import rank_proposals
-from beamplanner.schedule import confirm_preview, preview_proposal, reject_proposal
+from beamplanner.schedule import confirm_preview, preview_proposal, preview_timing, proposal_timing, reject_proposal
 from beamplanner.storage import (
     CatalogSummaryError,
     EquipmentProfileReadError,
@@ -680,7 +680,7 @@ class BeamHandler(BaseHTTPRequestHandler):
                     self._begin_authorized_write(connection, user["id"], "member", workspace_id)
                 elif not _can_open_workspace(connection, user, workspace_id):
                     raise PermissionError("当前用户不属于该工作区")
-                tab, message, level = self._dispatch(action, form, connection, workspace_id, user["id"])
+                tab, message, level = self._dispatch(action, form, connection, workspace_id, user["id"], now=utcnow())
         except PermissionError as exc:
             self._send_html(f'<h1>操作未获授权</h1><p>{exc}</p><a href="/">返回平台</a>', status=403)
             return
@@ -710,6 +710,8 @@ class BeamHandler(BaseHTTPRequestHandler):
             query.update(tab="proposal", proposal=form["proposal_id"])
         if preview_id and tab == "schedule":
             query["preview"] = preview_id
+        if action == "confirm" and level == "info":
+            query["version"] = self._confirmed_version_id
         if tab == "events" and getattr(self, "_last_event_id", None):
             query["event"] = self._last_event_id
         if action == "generate_day_proposals":
@@ -721,7 +723,8 @@ class BeamHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
-    def _dispatch(self, action: str, form: dict[str, str], connection: Any, workspace_id: str, actor: str) -> tuple[str, str, str]:
+    def _dispatch(self, action: str, form: dict[str, str], connection: Any, workspace_id: str, actor: str,
+                  *, now: datetime) -> tuple[str, str, str]:
         if action == "update_equipment":
             base_version = form.get("base_version", "")
             profile = save_equipment_edit(connection, workspace_id, base_version, form, actor)
@@ -784,7 +787,7 @@ class BeamHandler(BaseHTTPRequestHandler):
             saved = _day_proposals(connection, catalog, target_id, day)
             if saved:
                 return "catalog", f"已载入当天的 {len(saved)} 个候选方案。", "info"
-            proposals = build_day_proposals(catalog, profile, target, day, now=utcnow())
+            proposals = build_day_proposals(catalog, profile, target, day, now=now)
             insert_proposals(connection, proposals)
             if proposals:
                 return "catalog", f"已生成当天的 {len(proposals)} 个候选方案。", "info"
@@ -828,6 +831,7 @@ class BeamHandler(BaseHTTPRequestHandler):
                 proposal=proposal,
                 base_version=base,
                 actor=actor,
+                now=now,
             )
             self._last_preview_id = preview["id"]
             return (
@@ -846,10 +850,12 @@ class BeamHandler(BaseHTTPRequestHandler):
                 idempotency_key=form.get("idempotency_key", ""),
                 actor=actor,
                 note=(form.get("note") or "").strip(),
+                now=now,
             )
+            self._confirmed_version_id = result["version"]["id"]
             return (
                 "schedule",
-                f"日程 {result['status']}：版本 {result['version']['id']}。",
+                f"日程 {result['status']}：版本 {self._confirmed_version_id}。",
                 "info",
             )
 
@@ -947,21 +953,27 @@ class BeamHandler(BaseHTTPRequestHandler):
                 schedule = latest_schedule(connection, workspace_id)
             preview_id = query.get("preview", [""])[0]
             preview = get_preview(connection, workspace_id, preview_id) if preview_id else None
-            proposal = get_proposal(connection, workspace_id, preview["proposal_id"]) if preview is not None else None
             ctx.update(schedule=schedule, schedules=list_schedule_history(connection, workspace_id), preview=preview,
-                       preview_proposal_status=proposal["status"] if proposal is not None else None,
                        agenda_month=query.get("agenda_month", [""])[0])
+            if preview is not None:
+                proposal = get_proposal(connection, workspace_id, preview["proposal_id"])
+                deadline, time_error = preview_timing(preview, proposal, now=utcnow())
+                ctx.update(preview_publish_deadline=deadline.isoformat() if deadline is not None else None,
+                           preview_time_error=time_error,
+                           preview_window_end=proposal["expires_at"] if proposal is not None else None,
+                           preview_proposal_status=proposal["status"] if proposal is not None else None)
             if requested and (schedule is None or schedule["id"] != requested):
                 ctx.update(msg="指定的日程版本不可用。此页显示当前工作区的最新日程。", msg_level="warn")
         return ctx
 
     def _proposal_details(self, connection: Any, workspace_id: str, proposal: dict[str, Any]) -> dict[str, Any]:
-        setup_start = preparation_start(parse_iso(proposal["start_utc"]), proposal["setup_seconds"])
+        deadline, time_error = proposal_timing(proposal, now=utcnow())
         details = {
             "proposal": proposal,
             "proposal_target": get_target(connection, proposal["target_id"]),
             "schedules": list_schedule_history(connection, workspace_id),
-            "proposal_setup_start": setup_start.isoformat(),
+            "proposal_setup_start": deadline.isoformat(),
+            "proposal_time_error": time_error,
         }
         if proposal["catalog_version_id"] is not None:
             details["proposal"], trace = _proposal_with_catalog_windows(connection, workspace_id, proposal)
