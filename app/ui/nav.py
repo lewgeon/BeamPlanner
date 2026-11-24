@@ -74,7 +74,7 @@ def logout_form(csrf: str) -> str:
 def layout_toggle() -> str:
     return (
         '<button type="button" class="layout-toggle" id="layout-toggle" aria-controls="primary-nav" '
-        f'aria-pressed="false" aria-label="切换为侧栏导航" title="切换为侧栏导航" hidden>{icon("toggle")}'
+        f'aria-pressed="false" aria-label="切换为侧栏导航" title="切换为侧栏导航">{icon("toggle")}'
         '<span>导航布局</span></button>'
     )
 

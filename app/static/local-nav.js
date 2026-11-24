@@ -8,7 +8,7 @@
     const hadFocus = current.contains(focused);
     current.replaceWith(next);
     if (!hadFocus) return;
-    const successor = Array.from(next.querySelectorAll("a, button, input, select, textarea")).find(el => {
+    const successor = Array.from(next.querySelectorAll("a, button, input, select, textarea, canvas[data-focus-key]")).find(el => {
       if (focused.dataset.focusKey) return el.dataset.focusKey === focused.dataset.focusKey;
       if (focused.name) return el.tagName === focused.tagName && el.name === focused.name && el.type === focused.type;
       return el.href && el.href === focused.href;
@@ -148,6 +148,7 @@
       else if (key(url) !== rendered) location.reload();
     });
     window.addEventListener("pagehide", () => pending?.abort());
+    return url => visit(url);
   }
 
   window.BeamLocalNav = {bind, replaceRegion};

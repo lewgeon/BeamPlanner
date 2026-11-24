@@ -8,7 +8,7 @@ from beamplanner_status import ACTIVE, PROFILE_CHANGED, SUPERSEDED
 from ..components import (
     button, csrf_field, empty_state, form, hidden_fields, page_head, status_badge, table,
 )
-from ..format import MISSING, esc, fmt_num, fmt_text, fmt_utc, label_of, mapping_value, record_list, target_label
+from ..format import MISSING, esc, fmt_num, fmt_text, fmt_utc, fmt_utc_interval, label_of, mapping_value, record_list, target_label
 from ..nav import page_url
 
 _INJECTIONS = (
@@ -85,8 +85,7 @@ def _source_window(window: Mapping[str, Any], reference: Mapping[str, Any]) -> s
     head = '<section class="op-event-section" aria-labelledby="event-source-window"><h3 id="event-source-window">来源名义窗口</h3>'
     if not window:
         return head + '<p class="op-note">来源未提供名义窗口。</p></section>'
-    start = fmt_utc(window.get("start_utc"), "%Y-%m-%d %H:%M:%S")
-    end = fmt_utc(window.get("end_utc"), "%Y-%m-%d %H:%M:%S")
+    interval = fmt_utc_interval(window.get("start_utc"), window.get("end_utc"), timespec="seconds")
     elevation = fmt_num(window.get("max_elevation_deg"), 1)
     distance = fmt_num(window.get("distance_au"), 3)
     latitude = fmt_text(reference.get("latitude_deg"))
@@ -95,7 +94,7 @@ def _source_window(window: Mapping[str, Any], reference: Mapping[str, Any]) -> s
     site = f"纬度 {latitude} °，经度 {longitude} °，海拔 {altitude} m" if reference else "来源未提供参考站址"
     return (
         head + '<dl class="op-event-meta">'
-        f'<div class="op-event-wide"><dt>时段（UTC）</dt><dd>{start} – {end}</dd></div>'
+        f'<div class="op-event-wide"><dt>时段（UTC）</dt><dd>{interval}</dd></div>'
         f'<div class="op-event-wide"><dt>参考站址</dt><dd>{site}</dd></div>'
         f'<div><dt>参考站最大仰角</dt><dd>{elevation}{"°" if elevation != MISSING else ""}</dd></div>'
         f'<div><dt>参考站最近距离</dt><dd>{distance}{" AU" if distance != MISSING else ""}</dd></div>'
@@ -203,7 +202,8 @@ def render_inbox(ctx: Mapping[str, Any]) -> str:
     selected = mapping_value(ctx.get("selected_event"))
     workspace = ctx["workspace"]["id"]
     return (
-        f'<div class="op-inbox" id="event-inbox" data-event="{esc(selected.get("id"))}">'
+        f'<div class="op-inbox" id="event-inbox" data-event="{esc(selected.get("id"))}" '
+        f'data-events-return="{page_url(workspace, "events", event=selected.get("id"))}">'
         + _message_list(events, selected.get("id") or "", workspace)
         + render_inspector(ctx) + '</div>'
     )

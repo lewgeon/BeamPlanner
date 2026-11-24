@@ -42,19 +42,14 @@ class CatalogViewTests(unittest.TestCase):
     def results(doc):
         return doc.by_id("catalog-results")[0]
 
-    def test_calendar_counts_utc_leap_day_and_half_open_span(self):
+    def test_month_navigation_selects_leap_month_and_preserves_snapshot(self):
         doc = self.page()
         months = doc.by_class("cat-month")
         self.assertEqual([n.attrs["aria-label"] for n in months], [
-            "2028 年 1 月，2 个窗口，按月筛选", "2028 年 2 月，1 个窗口，按月筛选"])
-        cells = {n.attrs["title"]: n for n in doc.by_class("cat-day") if n.attrs.get("title")}
-        self.assertEqual(len(cells), 17 + 29)
-        self.assertIn("level-2", cells["2028-01-31 · 2 个窗口"].classes)
-        self.assertIn("level-1", cells["2028-02-29 · 1 个窗口"].classes)
-        self.assertIn("level-0", cells["2028-01-15 · 0 个窗口"].classes)
+            "2028 年 1 月，按月查看窗口", "2028 年 2 月，按月查看窗口"])
         query = parse_qs(urlsplit(months[1].attrs["href"]).query)
-        self.assertEqual((query["month"], query["catalog"], query["workspace"]),
-                         (["2028-02"], ["c-a"], ["w-1"]))
+        self.assertEqual(query, {"tab": ["catalog"], "month": ["2028-02"], "catalog": ["c-a"],
+                                 "workspace": ["w-1"], "view": ["windows"]})
 
     def test_month_track_search_and_raw_window_records(self):
         feasibility = self.results(self.page(month="2028-02", q="beTa", track=FEASIBILITY_URGENCY))
@@ -87,7 +82,9 @@ class CatalogViewTests(unittest.TestCase):
         alpha = select("t-a", "2028-01-31")
         self.assertIn("错过所选日，需等待 1 天", alpha.text())
         self.assertIn("Alpha · 3/46 日", alpha.text())
-        self.assertEqual(sum("level-1" in cell.classes for cell in alpha.by_class("cat-day")), 3)
+        periods = alpha.by_class("cat-coverage-periods")[0]
+        self.assertEqual([n.deep_text() for n in periods.walk() if n.tag == "li"],
+                         ["2028-01-31 至 2028-02-01", "2028-02-04"])
         clear = next(n.attrs["href"] for n in alpha.by_class("cat-clear"))
         self.assertNotIn("target", parse_qs(urlsplit(clear).query))
 
@@ -106,6 +103,39 @@ class CatalogViewTests(unittest.TestCase):
         choices = [n.deep_text() for n in select("t-a", "2028-01-31").tags("option")]
         self.assertIn("未命名目标（t-a） · 3/46 日", choices)
         self.assertIn("未命名目标（t-b） · 2/46 日", choices)
+
+    def test_full_catalog_starts_with_target_chart_and_has_an_independent_date_query(self):
+        self.catalog["coverage"]["full_windows"] = True
+        self.ctx["proposals"] = []
+        initial = self.page(**_catalog_filters(self.catalog, {}))
+        self.assertIn("日内窗口（UTC）", initial.text())
+        self.assertEqual(len(initial.by_class("cat-target-link")), 2)
+        self.assertFalse(initial.by_class("cat-pager"))
+        periods = initial.by_class("cat-window-table")[0]
+        self.assertEqual([node.deep_text() for node in periods.walk() if node.attrs.get("class") == "table__mono"], [
+            "2028-01-31 20:00–2028-02-01 00:00",
+            "2028-01-31 23:30–2028-02-01 01:00",
+        ])
+        submitted = self.page(**_catalog_filters(self.catalog, {"mode": ["day"], "day": ["2028-01-31"]}))
+        result = submitted.by_id("cat-date-results")[0]
+        self.assertIn("1 个可见目标", result.deep_text())
+        self.assertEqual(len(submitted.by_class("cat-daily-axis")), 1)
+        self.assertEqual([tag.deep_text() for tag in submitted.by_class("cat-daily-time")],
+                         ["20:00", "24:00", "23:30", "24:00"])
+        invalid = self.page(**_catalog_filters(self.catalog, {"mode": ["day"], "day": ["2028-02-30"]}))
+        field = next(tag for tag in invalid.tags("input") if tag.attrs.get("name") == "day")
+        self.assertEqual(field.attrs["aria-invalid"], "true")
+        self.assertEqual(field.attrs["value"], "2028-02-30")
+        self.assertFalse(invalid.by_id("cat-date-results"))
+
+        self.catalog["coverage"].update(range_start="2028-02-29T00:00:00Z", range_end="2028-03-01T00:00:00Z")
+        self.catalog["opportunities"] = [self.windows[2]]
+        short_scan = self.page(**_catalog_filters(self.catalog, {"target": ["t-b"]}))
+        self.assertEqual(short_scan.by_class("cat-coverage-note")[0].deep_text(),
+                         "扫描期内每天都有可见窗口")
+        summary = short_scan.by_class("cat-coverage-periods")[0]
+        self.assertIn("1 个可见日", summary.deep_text())
+        self.assertEqual([node.deep_text() for node in summary.walk() if node.tag == "li"], ["2028-02-29"])
 
     def test_non_january_period_keeps_distinct_same_named_months(self):
         self.catalog["coverage"].update(range_start="2027-11-15T12:00:00Z", range_end="2028-11-15T12:00:00Z")

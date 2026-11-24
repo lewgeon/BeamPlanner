@@ -86,7 +86,7 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
             return sections["event-source-window"], sections["event-assessment"], _Doc(fragment)
 
         source, local, initial = detail()
-        self.assertIn("2027-03-12 18:00:00 – 2027-03-12 22:00:00", source)
+        self.assertIn("2027-03-12 18:00:00–22:00:00", source)
         self.assertIn("纬度 40.0 °，经度 116.0 °，海拔 100.0 m", source)
         self.assertIn("参考站最大仰角42.0°", source)
         self.assertIn("参考站址与当前站址一致", local)
@@ -217,11 +217,11 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
         fields = {row.children[0].deep_text(): row.children[1].deep_text()
                   for row in _Doc(page).by_class("fields__row")}
         for label, window in (("目录粗筛窗口（UTC）", source), ("方案计算窗口（UTC）", refined)):
-            expected = " – ".join(window[key][:19].replace("T", " ") for key in ("start_utc", "end_utc"))
+            expected = window["start_utc"][:19].replace("T", " ") + "–" + window["end_utc"][11:19]
             self.assertEqual(fields[label], expected)
-        self.assertEqual(fields["设备准备（UTC）"], "2027-01-01 01:08:00 – 2027-01-01 01:16:00 · 480 s · 计算窗口前")
-        self.assertEqual(fields["积分观测（UTC）"], "2027-01-01 01:16:00 – 2027-01-01 01:21:00 · 300 s")
-        self.assertEqual(fields["所需设备占用（UTC）"], "2027-01-01 01:08:00 – 2027-01-01 01:21:00")
+        self.assertEqual(fields["设备准备（UTC）"], "2027-01-01 01:08:00–01:16:00 · 480 s · 计算窗口前")
+        self.assertEqual(fields["积分观测（UTC）"], "2027-01-01 01:16:00–01:21:00 · 300 s")
+        self.assertEqual(fields["所需设备占用（UTC）"], "2027-01-01 01:08:00–01:21:00")
 
         with session(self.temp.settings.db_path) as db:
             legacy_evidence = [item for item in proposal["evidence"] if item != trace]
@@ -247,11 +247,11 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
                 status, _, page = self.request(link)
                 self.assertEqual(status, 200)
                 fields = {row.children[0].deep_text(): row.children[1].deep_text() for row in _Doc(page).by_class("fields__row")}
-                self.assertEqual(fields["事件来源名义窗口（UTC）"], f"{day} {start} – {day} {end}")
+                self.assertEqual(fields["事件来源名义窗口（UTC）"], f"{day} {start}–{end}")
                 self.assertEqual(fields["方案计算窗口（UTC）"], "采用事件来源名义窗口")
-                self.assertEqual(fields["设备准备（UTC）"], f"{day} {preparation} – {day} {integration} · 480 s · {scope}")
-                self.assertEqual(fields["积分观测（UTC）"], f"{day} {integration} – {day} {finish} · 300 s")
-                self.assertEqual(fields["所需设备占用（UTC）"], f"{day} {preparation} – {day} {finish}")
+                self.assertEqual(fields["设备准备（UTC）"], f"{day} {preparation}–{integration} · 480 s · {scope}")
+                self.assertEqual(fields["积分观测（UTC）"], f"{day} {integration}–{finish} · 300 s")
+                self.assertEqual(fields["所需设备占用（UTC）"], f"{day} {preparation}–{finish}")
                 self.assertEqual(fields["计算窗口最近距离 / AU"], distance)
 
     def test_proposal_quality_uses_window_distance_when_nearest_sample_is_after_integration(self):
@@ -277,8 +277,8 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
         status, _, page = self.request("/?" + urlencode({"tab": "proposal", "proposal": candidate["id"]}))
         self.assertEqual(status, 200)
         fields = {row.children[0].deep_text(): row.children[1].deep_text() for row in _Doc(page).by_class("fields__row")}
-        self.assertEqual(fields["积分观测（UTC）"], "2027-08-15 00:00:00 – 2027-08-15 00:05:00 · 300 s")
-        self.assertEqual(fields["所需设备占用（UTC）"], "2027-08-14 23:52:00 – 2027-08-15 00:05:00")
+        self.assertEqual(fields["积分观测（UTC）"], "2027-08-15 00:00:00–00:05:00 · 300 s")
+        self.assertEqual(fields["所需设备占用（UTC）"], "2027-08-14 23:52:00–2027-08-15 00:05:00")
         self.assertEqual(fields["计算窗口最近距离 / AU"], "0.504559")
         self.assertIn("预测信噪比按整个计算窗口的最近距离和方案积分时长估算", page)
 
@@ -298,11 +298,11 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
         status, _, page = self.request("/?" + urlencode({"tab": "proposal", "proposal": candidate["id"]}))
         self.assertEqual(status, 200)
         fields = {row.children[0].deep_text(): row.children[1].deep_text() for row in _Doc(page).by_class("fields__row")}
-        period = "2027-03-12 18:00:00.200000 – 2027-03-12 18:05:00.200000"
+        period = "2027-03-12 18:00:00.200000–18:05:00.200000"
         self.assertEqual(fields["设备准备（UTC）"], "无需设备准备")
         self.assertEqual(fields["积分观测（UTC）"], f"{period} · 300 s")
         self.assertEqual(fields["所需设备占用（UTC）"], period)
-        self.assertEqual(fields["事件来源名义窗口（UTC）"], "2027-03-12 18:00:00.200000 – 2027-03-12 22:00:00")
+        self.assertEqual(fields["事件来源名义窗口（UTC）"], "2027-03-12 18:00:00.200000–22:00:00")
 
     def test_generates_selected_day_outside_seeded_windows_and_previews_cross_midnight_source(self):
         target_id = synthetic_target(2)["id"]
@@ -317,10 +317,10 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
                           and w["start_utc"] == "2027-01-15T23:00:00+00:00")
         action = "/actions/generate_day_proposals"
         initial = self.request("/")[2]
-        self.assertIn('data-focus-key="view-windows"', initial)
+        self.assertIn('data-focus-key="mode-target"', initial)
         self.assertNotIn("tab=proposal", initial)
         filters = {"workspace": self.workspace, "tab": "catalog", "catalog": catalog["id"],
-                   "target": target_id, "day": day}
+                   "target": target_id, "day": day, "mode": "day", "view": "proposals"}
         _, _, selected = self.request("/?" + urlencode(filters))
         self.assertNotIn("tab=proposal", selected)
         generate = next(f for f in _Doc(selected).tags("form") if f.attrs.get("action") == action)
@@ -477,7 +477,7 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
                 self.assertIn("disabled", _Doc(invalid_page).by_class("op-confirm")[0].walk()[-1].attrs)
         with session(self.temp.settings.db_path) as db:
             db.execute("UPDATE previews SET diff=? WHERE id=?", (original_diff, preview_id))
-        status, _, _ = self.request("/actions/confirm", {**fields, "preview_id": preview_id,
+        status, opened_day, _ = self.request("/actions/confirm", {**fields, "preview_id": preview_id,
                                                         "idempotency_key": "unnamed-test"})
         self.assertEqual(status, 303)
         with session(self.temp.settings.db_path) as db:
@@ -485,11 +485,13 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
             item = next(item for item in version["items"] if item.get("proposal_id") == candidate["id"])
             self.assertEqual((item["label"], item["setup_seconds"], item["setup_scope"]),
                              ("未命名任务", candidate["setup_seconds"], candidate["setup_scope"]))
-        for path in ("/?tab=schedule", "/api/operations/schedule?workspace=" + self.workspace):
+        agenda_day = parse_qs(urlsplit(opened_day).query)["agenda_day"][0]
+        self.assertEqual(agenda_day, candidate["start_utc"][:10])
+        for path in (opened_day, f"/api/operations/schedule?workspace={self.workspace}&agenda_day={agenda_day}"):
             status, _, html = self.request(path)
             self.assertEqual(status, 200)
             self.assertIn("未命名任务", html)
-            self.assertIn("<small>已采纳方案</small>", html)
+            self.assertIn("<td class=\"op-agenda-kind\">观测</td>", html)
             self.assertNotIn(target_id, html)
 
         with session(self.temp.settings.db_path) as db:
@@ -598,7 +600,7 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
             status, repeated, _ = self.request("/actions/confirm", confirm_fields)
         self.assertEqual(status, 303)
         query = parse_qs(urlsplit(repeated).query)
-        self.assertIn(f"已打开原版本。版本 {version['id']}", query["msg"][0])
+        self.assertEqual("该确认已发布，已打开原版本。", query["msg"][0])
         self.assertEqual(query["version"], [version["id"]])
         self.assertIn(f'data-version="{version["id"]}"', self.request(repeated)[2])
         with session(self.temp.settings.db_path) as db:
@@ -863,8 +865,8 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
         removals = [content for label, content in (row.children for row in rows) if label.text() == "拟移除"]
         self.assertEqual([row.text() for row in removals], ["合作观测 <A>"] * 2)
         self.assertCountEqual([[detail.text() for detail in row.children] for row in removals], [
-            ["2027-04-03 23:59:00.250000 – 2027-04-04 00:04:00 UTC", "与候选方案冲突，确认后移除该可调整任务"],
-            ["2027-04-04 00:05:00 – 2027-04-04 00:06:00 UTC", "与候选方案冲突，确认后移除该可调整任务"],
+            ["2027-04-03 23:59:00.250000–2027-04-04 00:04:00 UTC", "与候选方案冲突，确认后移除该可调整任务"],
+            ["2027-04-04 00:05:00–00:06:00 UTC", "与候选方案冲突，确认后移除该可调整任务"],
         ])
         status, published, _ = self.request("/actions/confirm", {
             **fields, "preview_id": preview_id, "idempotency_key": "confirm-" + preview_id,

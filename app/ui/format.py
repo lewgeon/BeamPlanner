@@ -58,6 +58,23 @@ def fmt_utc(value: str | None, pattern: str | None = "%Y-%m-%d %H:%M") -> str:
     return parsed.isoformat(sep=" ").removesuffix("+00:00") if pattern is None else parsed.strftime(pattern)
 
 
+def utc_interval(start: datetime, end: datetime, *, timespec: str = "auto", display_day: str = "") -> str:
+    """Format UTC endpoints, sharing the date when both times fall on the same day."""
+    first, last = start.date().isoformat(), end.date().isoformat()
+    start_time = start.time().isoformat(timespec=timespec)
+    end_time = end.time().isoformat(timespec=timespec)
+    if first != last:
+        return f"{first} {start_time}–{last} {end_time}"
+    times = f"{start_time}–{end_time}"
+    return times if first == display_day else f"{first} {times}"
+
+
+def fmt_utc_interval(start: str | None, end: str | None, *, timespec: str = "auto") -> str:
+    if not start or not end:
+        return MISSING
+    return utc_interval(parse_iso_utc(start), parse_iso_utc(end), timespec=timespec)
+
+
 def fmt_num(value: Any, digits: int = 3) -> str:
     """数值显示：固定小数位；缺值显示占位符，非数值回退转义原文。"""
     if value is None:

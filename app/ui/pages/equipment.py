@@ -89,7 +89,7 @@ def _station_sheet(profile: Mapping[str, Any]) -> str:
     return f"""<section class="eq-station" id="sec-station">
         <div class="eq-station__record"><p class="eq-record-label">{profile_type}</p>
           <h2>{fmt_text(identity.get("name"), "设备档案")}</h2>
-          <p class="eq-ident">{fmt_text(identity.get("id"))} <span>/</span> {fmt_text(identity.get("version"))}</p>
+          <p class="eq-ident">配置版本 {fmt_text(identity.get("version"))}</p>
           {coords}
         </div>
         <figure class="eq-figure"><figcaption><span>站址仰角剖面</span>

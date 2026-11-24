@@ -6,7 +6,7 @@ import secrets
 import sys
 import traceback
 import urllib.parse
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -77,12 +77,12 @@ from .accounts import LoginThrottled, check_login, login_source, update_own_acco
 from .feedback import remember_feedback, take_feedback
 from .onboarding import WorkspaceAlreadyAssigned, create_profile, create_station
 from .render import render_page
-from .ui.format import esc
+from .ui.format import esc, parse_iso_utc
 from .ui.components import button, csrf_field, form, hidden_fields
 from .ui.nav import DEFAULT_TAB
 from .equipment_edit import save_equipment_edit
 from .equipment_fields import EquipmentFormError
-from .ui.pages.catalog import render_results
+from .ui.pages.catalog import render_browser_fragment, render_results
 from .ui.tokens import resolve_theme
 from .ui.pages.events import render_inbox, render_inspector
 from .ui.pages.admin import render_admin_page
@@ -95,7 +95,7 @@ STATIC = Path(__file__).resolve().parent / "static"
 STATIC_TYPES = {
     **{f"/static/{name}.css": "text/css; charset=utf-8" for name in ("theme", "style", "catalog", "operations", "equipment", "login", "account", "onboarding", "admin")},
     **{f"/static/{name}.js": "application/javascript; charset=utf-8"
-       for name in ("app", "admin", "entry", "layout", "local-nav", "catalog", "operations")},
+       for name in ("app", "admin", "entry", "layout", "local-nav", "catalog", "operations", "time-tooltip")},
     "/static/desktop.webmanifest": "application/manifest+json",
     "/static/mark.svg": "image/svg+xml",
     "/static/icon-192.png": "image/png",
@@ -103,15 +103,27 @@ STATIC_TYPES = {
 }
 _CSRF_SECRET = secrets.token_bytes(32)
 MAX_BODY = 1_048_576
-CATALOG_FILTERS = ("month", "track", "page", "view", "q", "target", "day")
+CATALOG_FILTERS = ("mode", "chart_month", "month", "track", "page", "view", "q", "target", "day")
 WORKBENCH_VIEW_FIELDS = {
     "catalog": ("catalog", *CATALOG_FILTERS),
-    "schedule": ("version", "preview", "agenda_month"),
+    "schedule": ("version", "preview", "agenda_year", "agenda_day", "agenda_layout", "agenda_month", *CATALOG_FILTERS),
     "events": ("event",),
-    "proposal": ("proposal",),
+    "proposal": ("proposal", *CATALOG_FILTERS),
     "equipment": ("edit",),
 }
 COOKIE_NAME = "beam_session"
+
+
+def _iso_day(raw: str) -> date | None:
+    try:
+        value = date.fromisoformat(raw)
+    except ValueError:
+        return None
+    return value if value.isoformat() == raw else None
+
+
+def _catalog_origin(fields: dict[str, str]) -> dict[str, str]:
+    return {key: fields[key] for key in CATALOG_FILTERS if fields.get(key)}
 
 
 def _form_token(browser_token: str) -> str:
@@ -175,16 +187,27 @@ def _catalog_filters(catalog: dict[str, Any] | None, query: dict[str, list[str]]
     filters = {key: query.get(key, [""])[0] for key in CATALOG_FILTERS}
     targets = catalog_target_coverage(catalog) if catalog and catalog["coverage"].get("full_windows") else {}
     selected = targets.get(filters["target"])
-    day = None
-    if selected and filters["day"]:
-        try:
-            day = date.fromisoformat(filters["day"])
-        except ValueError:
-            pass
+    picking = "coverage" in query
+    by_date = bool(catalog and catalog["coverage"].get("full_windows") and filters["mode"] == "day")
+    draft = filters["day"].strip() if by_date else filters["day"]
+    day = _iso_day(draft) if selected or picking or by_date else None
+    date_error = ""
+    if by_date:
+        coverage = catalog["coverage"]
+        first = parse_iso_utc(coverage["range_start"]).date()
+        last = (parse_iso_utc(coverage["range_end"]) - timedelta(microseconds=1)).date()
+        if day is not None and not first <= day <= last:
+            date_error = f"请选择 {first} 至 {last} 内的日期。"
+            day = None
+        elif day is None and (draft or "lookup" in query):
+            date_error = f"请输入有效的 UTC 日期，例如 {first}。" if draft else "请输入观测日期。"
     wait_days = None
     if selected and day in selected["dates"]:
         wait_days = min(((visible - day).days for visible in selected["dates"] if visible > day), default=None)
-    filters.update(target=filters["target"] if selected else "", day=day,
+    filters.update(target=filters["target"] if selected else "", day=day if selected or by_date else None,
+                   catalog_target_error=picking and selected is None,
+                   catalog_day_draft=day if picking and selected is None else None,
+                   catalog_date_error=date_error, catalog_date_draft=draft,
                    catalog_targets=targets, catalog_wait_days=wait_days)
     return filters
 
@@ -202,7 +225,7 @@ def _catalog_results_context(connection: Any, catalog: dict[str, Any] | None,
     if catalog and not catalog["coverage"].get("full_windows"):
         plans = list_proposals(connection, catalog["workspace_id"], catalog["id"])
         proposals = [item for group in rank_proposals(plans).values() for item in group]
-    elif filters["day"] and filters["day"] in filters["catalog_targets"][filters["target"]]["dates"]:
+    elif filters["target"] and filters["day"] in filters["catalog_targets"][filters["target"]]["dates"]:
         plans = _day_proposals(connection, catalog, filters["target"], filters["day"])
         proposals = rank_day_proposals(plans, catalog)
     return {**filters, "proposals": proposals}
@@ -244,14 +267,42 @@ class BeamHandler(BaseHTTPRequestHandler):
         sys.stderr.write("%s - %s\n" % (self.address_string(), format % args))
 
     def _session_token(self) -> str:
+        return self._cookie(COOKIE_NAME)
+
+    def _cookie(self, name: str) -> str:
         raw = getattr(self, "headers", {}).get("Cookie") or ""
         jar = SimpleCookie()
         try:
             jar.load(raw)
         except Exception:
             return ""
-        morsel = jar.get(COOKIE_NAME)
+        morsel = jar.get(name)
         return morsel.value if morsel else ""
+
+    def _schedule_preferences(self, user: str, workspace: str, query: dict[str, list[str]]) -> dict[str, Any]:
+        key = "beam_schedule_" + urllib.parse.quote(f"{user}.{workspace}", safe="")
+        saved_day, _, saved_layout = self._cookie(key).partition("~")
+        today = utcnow().date()
+        requested_day = _iso_day(query.get("agenda_day", [""])[0])
+        legacy_month = query.get("agenda_month", [""])[0]
+        legacy_day = _iso_day(legacy_month + "-01") if legacy_month else None
+        selected = requested_day or _iso_day(saved_day) or today
+        year_text = query.get("agenda_year", [""])[0]
+        year = int(year_text) if year_text.isascii() and year_text.isdecimal() and len(year_text) <= 4 else 0
+        year = year or (legacy_day.year if legacy_day else selected.year)
+        asked_layout = query.get("agenda_layout", [""])[0]
+        layout = asked_layout if asked_layout in {"numbered", "matrix"} else ("matrix" if saved_layout == "matrix" else "numbered")
+        remember = query.get("remember", [""])[0]
+        cookie = ""
+        if (remember == "day" and requested_day) or (remember == "layout" and asked_layout in {"numbered", "matrix"}):
+            day_value = requested_day.isoformat() if remember == "day" else saved_day
+            layout_value = layout if remember == "layout" else saved_layout
+            if (day_value, layout_value) != (saved_day, saved_layout):
+                stored_day = _iso_day(day_value)
+                cookie = f"{key}={stored_day or ''}~{'matrix' if layout_value == 'matrix' else 'numbered'}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax"
+                if self.settings.environment not in {"local", "dev"}:
+                    cookie += "; Secure"
+        return dict(today=today, agenda_day=selected, agenda_year=year, agenda_layout=layout, schedule_cookie=cookie)
 
     def _current_user(self, connection: Any) -> dict[str, Any] | None:
         override = getattr(self, "_user", None)
@@ -559,7 +610,7 @@ class BeamHandler(BaseHTTPRequestHandler):
                                                       display_name=user["display_name"],
                                                       awaiting_assignment=bool(user["awaiting_assignment"])))
                 else:
-                    self._send_html(render_page(context))
+                    self._send_html(render_page(context), preference_cookie=context.get("schedule_cookie", ""))
             except PermissionError as exc:
                 self._send_html(f"<h1>403</h1><p>{exc}</p>", status=403)
             except EquipmentProfileReadError as exc:
@@ -713,13 +764,18 @@ class BeamHandler(BaseHTTPRequestHandler):
             query.update(tab="proposal", proposal=form["proposal_id"])
         if preview_id and tab == "schedule":
             query["preview"] = preview_id
+            query.update(_catalog_origin(form))
+        if tab == "proposal" and action == "preview":
+            query.update(_catalog_origin(form))
         version_id = getattr(self, "_result_version_id", None)
         if version_id and tab == "schedule":
             query["version"] = version_id
+        if tab == "schedule" and getattr(self, "_result_schedule_day", None):
+            query["agenda_day"] = self._result_schedule_day
         if tab == "events" and getattr(self, "_last_event_id", None):
             query["event"] = self._last_event_id
         if action == "generate_day_proposals":
-            query.update({key: form.get(key, "") for key in ("catalog", "target", "day")})
+            query.update({key: form.get(key, "") for key in ("catalog", "target", "day", "mode", "chart_month")})
             query["view"] = "windows" if level == "error" else "proposals"
         self.send_response(303)
         anchor = "#catalog-results" if action == "generate_day_proposals" else ""
@@ -836,8 +892,9 @@ class BeamHandler(BaseHTTPRequestHandler):
                 now=now,
             )
             if preview["status"] == ALREADY_SCHEDULED:
-                return self._schedule_result(preview)
+                return self._schedule_result(preview, proposal)
             self._last_preview_id = preview["id"]
+            self._result_schedule_day = parse_iso_utc(proposal["start_utc"]).date().isoformat()
             if preview["status"] == READY:
                 return "schedule", "预览已生成，可以确认发布。", "info"
             reason = preview["validation"]["violations"][0]["message"]
@@ -855,7 +912,9 @@ class BeamHandler(BaseHTTPRequestHandler):
                 note=(form.get("note") or "").strip(),
                 now=now,
             )
-            return self._schedule_result(result)
+            preview = get_preview(connection, workspace_id, form.get("preview_id", ""))
+            proposal = get_proposal(connection, workspace_id, preview["proposal_id"])
+            return self._schedule_result(result, proposal)
 
         if action == "reject":
             preview_id = form.get("preview_id", "")
@@ -866,21 +925,27 @@ class BeamHandler(BaseHTTPRequestHandler):
                 actor=actor,
                 note=(form.get("note") or "").strip(),
             )
+            preview = get_preview(connection, workspace_id, preview_id)
+            proposal = get_proposal(connection, workspace_id, preview["proposal_id"])
             if result["status"] == ALREADY_SCHEDULED:
-                return self._schedule_result(result)
+                return self._schedule_result(result, proposal)
             self._last_preview_id = preview_id
+            if proposal is not None:
+                self._result_schedule_day = parse_iso_utc(proposal["start_utc"]).date().isoformat()
             return "schedule", "", "info"
 
         raise ValueError(f"未知操作：{action}")
 
-    def _schedule_result(self, result: dict[str, Any]) -> tuple[str, str, str]:
+    def _schedule_result(self, result: dict[str, Any], proposal: dict[str, Any] | None) -> tuple[str, str, str]:
         self._result_version_id = result["version"]["id"]
+        if proposal is not None:
+            self._result_schedule_day = parse_iso_utc(proposal["start_utc"]).date().isoformat()
         message = {
             PUBLISHED: "日程已发布",
             IDEMPOTENT: "该确认已发布，已打开原版本",
             ALREADY_SCHEDULED: "方案已在当前日程中",
         }[result["status"]]
-        return "schedule", f"{message}。版本 {self._result_version_id}。", "info"
+        return "schedule", f"{message}。", "info"
 
     def _fallback(self, action: str) -> str:
         if action in {"survey", "generate_day_proposals"}:
@@ -966,8 +1031,9 @@ class BeamHandler(BaseHTTPRequestHandler):
             if schedule is None:
                 schedule = current
             ctx.update(schedule=schedule, schedules=list_schedule_history(connection, workspace_id),
-                       agenda_month=query.get("agenda_month", [""])[0])
+                       **self._schedule_preferences(user["id"], workspace_id, query))
             if preview is not None:
+                ctx["proposal_return"] = _catalog_origin({key: query[key][0] for key in CATALOG_FILTERS if key in query})
                 if preview["status"] == REJECTED:
                     ctx["msg"] = ""
                 proposal = get_proposal(connection, workspace_id, preview["proposal_id"])
@@ -1035,7 +1101,8 @@ class BeamHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": "目录版本不可用"}, status=404)
                 return
             ctx = _catalog_results_context(connection, catalog, query)
-        self._send_html(render_results({
+        view = render_browser_fragment if query.get("region", [""])[0] == "browser" else render_results
+        self._send_html(view({
             "workspace": {"id": workspace_id}, "catalog": catalog, "csrf": _form_token(self._session_token()),
             "labels": {"feasibility": FEASIBILITY_LABELS},
             **ctx,
@@ -1046,6 +1113,7 @@ class BeamHandler(BaseHTTPRequestHandler):
         if not workspace:
             self._send_json({"error": "需要指定工作区"}, status=400)
             return
+        preference_cookie = ""
         with session(self.settings.db_path, read_snapshot=True) as db:
             user = self._current_user(db)
             if user is None:
@@ -1075,13 +1143,16 @@ class BeamHandler(BaseHTTPRequestHandler):
                 if (version and not schedule) or (preview_id and not preview):
                     self._send_json({"error": "日程或预览不可用"}, status=404)
                     return
-                ctx.update(schedule=schedule, preview=preview, agenda_month=query.get("agenda_month", [""])[0])
+                ctx.update(schedule=schedule, preview=preview, **self._schedule_preferences(user["id"], workspace, query))
+                if preview is not None:
+                    ctx["proposal_return"] = _catalog_origin({key: query[key][0] for key in CATALOG_FILTERS if key in query})
+                preference_cookie = ctx["schedule_cookie"]
                 if query.get("region", [""])[0] == "calendar":
                     content = render_calendar(ctx)
                 else:
                     ctx["schedules"] = list_schedule_history(db, workspace)
                     content = render_schedule_view(ctx)
-        self._send_html(content)
+        self._send_html(content, preference_cookie=preference_cookie)
 
     def _api_notifications(self, query: dict[str, list[str]]) -> None:
         """前端每 30 秒来取一次新通知。
@@ -1118,8 +1189,9 @@ class BeamHandler(BaseHTTPRequestHandler):
         cursor = max((item["id"] for item in items), default=since)
         self._send_json({"items": items, "cursor": cursor, "unread": unread})
 
-    def _send_html(self, body: str, status: int = 200, *, session_cookie: str = "") -> None:
-        self._send_bytes(body.encode("utf-8"), "text/html; charset=utf-8", status, session_cookie=session_cookie)
+    def _send_html(self, body: str, status: int = 200, *, session_cookie: str = "", preference_cookie: str = "") -> None:
+        self._send_bytes(body.encode("utf-8"), "text/html; charset=utf-8", status,
+                         session_cookie=session_cookie, preference_cookie=preference_cookie)
 
     def _send_json(self, payload: dict[str, Any], status: int = 200) -> None:
         self._send_bytes(
@@ -1128,10 +1200,13 @@ class BeamHandler(BaseHTTPRequestHandler):
             status,
         )
 
-    def _send_bytes(self, payload: bytes, content_type: str, status: int = 200, *, session_cookie: str = "") -> None:
+    def _send_bytes(self, payload: bytes, content_type: str, status: int = 200, *, session_cookie: str = "",
+                    preference_cookie: str = "") -> None:
         self.send_response(status)
         if session_cookie:
             self._set_session_cookie(session_cookie)
+        if preference_cookie:
+            self.send_header("Set-Cookie", preference_cookie)
         if content_type.startswith(("text/html", "application/json")):
             self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Type", content_type)

@@ -37,7 +37,8 @@ def document(ctx: Mapping[str, Any], body: str) -> str:
     page_script = {"catalog": "catalog", "events": "operations", "schedule": "operations"}.get(tab)
     local_scripts = (
         '<script src="/static/local-nav.js"></script>'
-        f'<script src="/static/{page_script}.js"></script>' if page_script else ""
+        + ('<script src="/static/time-tooltip.js"></script>' if tab in {"catalog", "schedule"} else "")
+        + f'<script src="/static/{page_script}.js"></script>' if page_script else ""
     )
     if needs_creation_form or (tab == "equipment" and ctx.get("edit_equipment")):
         local_scripts = '<script src="/static/entry.js"></script>'
@@ -56,7 +57,7 @@ def document(ctx: Mapping[str, Any], body: str) -> str:
 <link rel="stylesheet" href="/static/{page_css}.css">
 {creation_css}
 </head>
-<body class="app" data-workspace="{esc(ctx["workspace"]["id"])}" data-notification-cursor="{esc(ctx["notification_cursor"])}" data-themes="{' '.join(THEMES)}" data-theme-default="{DEFAULT_THEME}" data-page="{esc(tab)}" data-account-view-fields="{esc(' '.join(ctx['account_view_fields']))}">
+<body class="app" data-workspace="{esc(ctx["workspace"]["id"])}" data-view-scope="{esc(ctx["user"]["id"])}" data-notification-cursor="{esc(ctx["notification_cursor"])}" data-themes="{' '.join(THEMES)}" data-theme-default="{DEFAULT_THEME}" data-page="{esc(tab)}" data-account-view-fields="{esc(' '.join(ctx['account_view_fields']))}">
 <a class="skip-link" href="#content">跳到主要内容</a>
 {render_topbar(ctx)}
 <div class="app__main">

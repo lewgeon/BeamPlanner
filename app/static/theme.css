@@ -14,12 +14,45 @@
   --night: #25333f;
   --ok: #316957;
   --bad: #9a3433;
+  --chart-rule: #ddd8cf;
+  --chart-band: #fcfaf7;
+  --chart-band-alt: #f1ede7;
+  --chart-band-divider: #e4dfd6;
+  --chart-label: #64584f;
+  --chart-window: #d9a08b;
+  --timeline-track: #f6f3ee;
+  --timeline-mark: #ded7ce;
+  --catalog-track-active-fill: #f5eae2;
+  --catalog-pager-disabled-text: #8d928f;
+  --calendar-level-0: #f6f6f3;
+  --calendar-level-1: #efddcf;
+  --calendar-level-2: #dba889;
+  --calendar-level-3: #a44b33;
+  --calendar-level-3-text: #fff;
+  --calendar-selection: #2f5873;
+  --calendar-matrix-level-0: #e9edec;
+  --calendar-matrix-level-1: #dba68a;
+  --calendar-matrix-level-2: #c47852;
+  --calendar-matrix-selection: #19384b;
+  --calendar-constraint: #647986;
+  --calendar-hover-tint: #688ba1;
+  --calendar-today-fill: #fff;
+  --calendar-today-star: #184764;
+  --calendar-past-fill: #e9edf0;
+  --calendar-past-text: #465967;
+  --calendar-present-fill: #e4ede8;
+  --calendar-present-text: #2c5b48;
+  --calendar-future-text: #84391f;
+  --time-step-disabled: #8a999d;
+  --workbench-tip-shadow: #202a361a;
   --sans: "Noto Sans SC", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", sans-serif;
   --mono: "Cascadia Mono", Consolas, "SFMono-Regular", "Microsoft YaHei UI", monospace;
   --row-pad: 12px;
+  --catalog-row-pad: 9px;
+  --readout-row-pad: 7px;
   --page-gap: clamp(22px, 2.4vw, 40px);
   --outer-gap: 12px;
   --bar-height: 60px;
   --rail-width: 174px;
 }
-html[data-density="compact"] { --row-pad: 8px; --page-gap: 24px; }
+html[data-density="compact"] { --row-pad: 8px; --catalog-row-pad: var(--row-pad); --readout-row-pad: 6px; --page-gap: 24px; }

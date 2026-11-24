@@ -58,14 +58,15 @@ class OperationsFragmentTests(unittest.TestCase):
         self.assertIn('id="sec-selected"', inspector)
         self.assertNotIn('id="sec-events"', inspector)
 
-    def test_month_only_and_version_return_separate_regions(self):
-        for month, heading in (("2027-01", "2027 年 1 月"), ("2027-02", "2027 年 2 月")):
+    def test_year_only_and_version_return_separate_regions(self):
+        for year, heading in ((2027, "2027 年"), (2028, "2028 年")):
             status, calendar = self.request("schedule", workspace=self.workspace, version=self.version,
-                                            agenda_month=month, region="calendar")
+                                            agenda_year=year, agenda_day="2027-01-29", region="calendar")
             self.assertEqual(status, 200)
             self.assertIn(heading, calendar)
             self.assertNotIn('id="sec-items"', calendar)
             self.assertNotIn('id="confirm-note"', calendar)
+            self.assertEqual('aria-current="date"' in calendar, year == 2027)
         status, version_view = self.request("schedule", workspace=self.workspace, version=self.version)
         self.assertEqual(status, 200)
         for section in ("sec-items", "sec-calendar", "sec-history"):

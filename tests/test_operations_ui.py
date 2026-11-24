@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import unittest
 import json
+from datetime import date
 from html.parser import HTMLParser
 from urllib.parse import parse_qs, urlsplit
 
@@ -87,33 +88,44 @@ class OperationsUITests(unittest.TestCase):
                 primary = Markup(source).with_attr("button", "class", "btn btn--primary")[0]
                 self.assertEqual("disabled" in primary, state == SUPERSEDED)
 
-    def test_month_navigation_preserves_version_preview_and_cross_year(self):
+    def test_year_navigation_preserves_selection_version_preview_and_utc_coverage(self):
         entries = [
-            {"label": "跨年任务", "start_utc": "2027-01-01T07:00:00+08:00", "end_utc": "2027-01-02T00:00:00Z"},
-            {"label": "日期未解析", "start_utc": "日期缺失", "end_utc": None},
+            {"label": "跨年任务", "kind": "task", "start_utc": "2027-01-01T07:00:00+08:00", "end_utc": "2027-01-02T00:00:00Z"},
+            {"label": "年初任务", "kind": "task", "start_utc": "2027-01-01T12:00:00Z", "end_utc": "2027-01-01T13:00:00Z"},
+            {"label": "年初预约", "kind": "reservation", "start_utc": "2027-01-01T14:00:00Z", "end_utc": "2027-01-01T15:00:00Z"},
         ]
         old = {"id": "historical", "status": PUBLISHED, "items": entries}
         ctx = {
             "csrf": "test-token", "workspace": {"id": "station A"}, "schedule": old, "schedules": [{"id": "current", "status": PUBLISHED}, old],
-            "preview": {"id": "pending", "status": BLOCKED, "diff": None}, "agenda_month": "2027-01",
+            "preview": {"id": "pending", "status": BLOCKED, "diff": None},
+            "today": date(2026, 11, 24), "agenda_year": 2027, "agenda_day": date(2027, 1, 1), "agenda_layout": "matrix",
         }
         source = schedule.render(ctx)
         self.assertIn("历史日程", source)
         doc = Markup(source)
+        self.assertEqual(len(doc.with_attr("th", "scope", "col")), 4)
+        for label in ("任务", "起止（UTC）"):
+            self.assertIn(f'<th scope="col">{label}</th>', source)
+        self.assertIn('<th scope="col" class="table__num">类型</th>', source)
+        self.assertIn('<th scope="col" class="table__num">锁定状态</th>', source)
+        self.assertIn("<strong>当前版本</strong>", source)
+        self.assertIn("<strong>历史版本 1</strong>", source)
         # UTC start is December 31. The interval ends at midnight; Jan 2 is free.
-        occupied = doc.with_attr("a", "class", "op-booked")
-        self.assertEqual([(link["aria-label"], link["href"]) for link in occupied],
-                         [("2027-01-01，1 项日程", "#day-2026-12-31")])
-        self.assertTrue(doc.with_attr("div", "id", "day-2026-12-31"))
-        self.assertIn("日期未知", source)
-        for label, expected in [("上个月", "2026-12"), ("下个月", "2027-02")]:
+        self.assertEqual(doc.with_attr("a", "aria-current", "date")[0]["data-day"], "2027-01-01")
+        self.assertEqual(doc.with_attr("a", "data-day", "2027-01-01")[0]["aria-label"], "2027-01-01 UTC，2 项观测，含预约或停机")
+        self.assertEqual(doc.with_attr("a", "data-day", "2027-01-02")[0]["aria-label"], "2027-01-02 UTC，0 项观测")
+        self.assertIn("2026-12-31 23:00:00", source)
+        self.assertIn("2 项观测 · 3 项日程", source)
+        for label, expected in [("上一年", "2026"), ("下一年", "2028")]:
             url = urlsplit(doc.with_attr("a", "aria-label", label)[0]["href"])
             self.assertEqual(parse_qs(url.query), {
                 "workspace": ["station A"], "tab": ["schedule"], "version": ["historical"],
-                "preview": ["pending"], "agenda_month": [expected],
+                "preview": ["pending"], "agenda_year": [expected], "agenda_day": ["2027-01-01"], "agenda_layout": ["matrix"],
             })
-        self.assertEqual(Markup(schedule.render({**ctx, "agenda_month": "2027-02"})).with_attr("a", "class", "op-booked"), [])
-        self.assertIn("2026 年 12 月", schedule.render({**ctx, "agenda_month": "bad"}))
+        browsed = schedule.render({**ctx, "agenda_year": 2028})
+        self.assertFalse(Markup(browsed).with_attr("a", "aria-current", "date"))
+        self.assertIn("2027-01-01 UTC</h2>", browsed)
+        self.assertEqual(len([attrs for tag, attrs in Markup(browsed).nodes if tag == "a" and "data-day" in attrs]), 366)
 
     def test_decision_preserves_catalog_search_and_blocks_superseded(self):
         ctx = {"workspace": {"id": "org"}, "current_schedule_id": "sch-A", "month": "2027-01", "q": "α & β", "page": "2",

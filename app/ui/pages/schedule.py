@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import calendar
-from datetime import date, datetime, timedelta
-from itertools import groupby
+from collections import Counter
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Mapping, Sequence
 
 from beamplanner_status import (
@@ -20,38 +20,26 @@ from beamplanner_status import (
     REJECTED,
     SUPERSEDED,
 )
-from ..components import button, csrf_field, empty_state, field_list, form, hidden_fields, page_head
-from ..format import MISSING, esc, fmt_text, fmt_utc, mapping_value, parse_iso_utc, record_list
+from ..components import button, csrf_field, field_list, form, hidden_fields, page_head, table, td
+from ..format import MISSING, esc, fmt_text, fmt_utc, fmt_utc_interval, mapping_value, parse_iso_utc, record_list, utc_interval
 from ..nav import page_url
 
 _KINDS = {
     KIND_RESERVATION: "预约",
     KIND_OUTAGE: "停机",
-    KIND_TASK: "任务",
-    KIND_PROPOSAL: "已采纳方案",
+    KIND_TASK: "观测",
+    KIND_PROPOSAL: "观测",
 }
-
-
-def _utc(value: Any) -> datetime | None:
-    try:
-        return parse_iso_utc(value)
-    except (ValueError, AttributeError, TypeError):
-        return None
-
-
-def _window_text(item: Mapping[str, Any]) -> str:
-    start = _utc(item.get("start_utc"))
-    end = _utc(item.get("end_utc"))
-    same_day = start and end and start.date() == end.date()
-    end_format = "%H:%M:%S" if same_day else "%Y-%m-%d %H:%M:%S"
-    return f'{fmt_utc(item.get("start_utc"), "%H:%M:%S")} – {fmt_utc(item.get("end_utc"), end_format)}'
+_OBSERVATION_KINDS = {KIND_TASK, KIND_PROPOSAL}
+_SCHEDULE_LAYOUTS = {"numbered": "带日期年历", "matrix": "按月矩阵"}
+_STAR = '<span class="op-today-star" aria-hidden="true"></span>'
 
 
 def _task_name(item: Mapping[str, Any]) -> str:
     return fmt_text(item.get("label"), "未命名任务")
 
 
-def _agenda_item(item: Mapping[str, Any], workspace: str) -> str:
+def _agenda_item(item: Mapping[str, Any], workspace: str, start: datetime, end: datetime) -> str:
     kind = item.get("kind")
     title = _task_name(item)
     if item.get("proposal_id"):
@@ -64,109 +52,164 @@ def _agenda_item(item: Mapping[str, Any], workspace: str) -> str:
         state = "已锁定" if locked else "未锁定"
     style = " op-locked" if locked else ""
     return (
-        f'<li class="op-agenda-row{style}"><span class="op-time">{_window_text(item)}</span>'
-        f'<div class="op-task"><strong>{title}</strong><small>{esc(_KINDS.get(kind, MISSING))}</small></div>'
-        f'<span class="op-lock-state">{state}</span></li>'
+        f'<tr class="op-agenda-row{style}"><td class="op-task"><strong>{title}</strong></td>'
+        + td(utc_interval(start, end, display_day=start.date().isoformat()), mono=True)
+        + f'<td class="op-agenda-kind">{esc(_KINDS.get(kind, MISSING))}</td>'
+        f'<td class="op-agenda-lock"><span class="op-lock-state">{state}</span></td></tr>'
     )
 
 
-def _agenda(items: Sequence[Mapping[str, Any]], workspace: str) -> str:
-    if not items:
-        return empty_state("当前版本没有日程项", "确认候选观测方案后，可在此查看已安排的时段。")
-    dated = [(_utc(item.get("start_utc")), item) for item in items]
-    dated.sort(key=lambda pair: (pair[0] is None, pair[0]))
-    groups = []
-    for day, entries in groupby(dated, lambda pair: pair[0].date() if pair[0] else None):
-        day_label = (
-            f'<time datetime="{day.isoformat()}" aria-label="{day.isoformat()}"><small>{day:%Y.%m}</small>'
-            f'<strong>{day:%d}</strong></time>'
-            if day else '<span>日期未知</span>'
-        )
-        anchor = f' id="day-{day.isoformat()}" tabindex="-1"' if day else ""
-        groups.append(
-            f'<div class="op-agenda-day"{anchor}>{day_label}<ul>'
-            + "".join(_agenda_item(item, workspace) for _, item in entries) + "</ul></div>"
-        )
-    return "".join(groups)
+def _selection(ctx: Mapping[str, Any]) -> tuple[date, date, int, str]:
+    today = ctx.get("today") or datetime.now(timezone.utc).date()
+    selected = ctx.get("agenda_day") or today
+    return today, selected, ctx.get("agenda_year") or selected.year, ctx.get("agenda_layout") or "numbered"
 
 
-def _month(requested: Any, starts: Sequence[date]) -> date | None:
-    if requested:
-        try:
-            return datetime.strptime(str(requested), "%Y-%m").date()
-        except ValueError:
-            pass
-    return min(starts).replace(day=1) if starts else None
+def _schedule_link(ctx: Mapping[str, Any], **changes: Any) -> str:
+    _, selected, year, layout = _selection(ctx)
+    params = {"version": mapping_value(ctx.get("schedule")).get("id"),
+              "preview": mapping_value(ctx.get("preview")).get("id"),
+              "agenda_year": year, "agenda_day": selected, "agenda_layout": layout}
+    if params["preview"] and changes.get("preview", params["preview"]):
+        params.update(ctx.get("proposal_return", {}))
+    return page_url(ctx["workspace"]["id"], "schedule", **{**params, **changes})
 
 
-def render_calendar(ctx: Mapping[str, Any]) -> str:
-    schedule = mapping_value(ctx.get("schedule"))
+def _intervals(items: Sequence[Mapping[str, Any]]) -> list:
+    intervals = [(parse_iso_utc(item["start_utc"]), parse_iso_utc(item["end_utc"]), item) for item in items]
+    return sorted(intervals, key=lambda entry: entry[0])
+
+
+def _agenda(ctx: Mapping[str, Any], intervals: Sequence, historical: bool) -> str:
+    today, selected, _, _ = _selection(ctx)
     workspace = ctx["workspace"]["id"]
-    intervals = []
-    for item in record_list(schedule.get("items")):
-        start = _utc(item.get("start_utc"))
-        if not start:
-            continue
-        end = _utc(item.get("end_utc"))
-        last = (end - timedelta(microseconds=1)).date() if end and end > start else start.date()
-        intervals.append((start.date(), last))
-    month = _month(ctx.get("agenda_month"), [start for start, _ in intervals])
-    if not month:
-        return ""
-    year, number = month.year, month.month
-    _, length = calendar.monthrange(year, number)
-    navigation = []
-    for previous, label, arrow in ((True, "上个月", "‹"), (False, "下个月", "›")):
-        try:
-            adjacent = month + timedelta(days=-1 if previous else length)
-        except OverflowError:
-            navigation.append('<span class="op-month-disabled" aria-hidden="true">' + arrow + '</span>')
-            continue
-        href = page_url(
-            workspace, "schedule", version=schedule.get("id"), preview=mapping_value(ctx.get("preview")).get("id"),
-            agenda_month=f"{adjacent.year:04d}-{adjacent.month:02d}",
-        )
-        navigation.append(f'<a class="op-month-step" data-focus-key="month-{"prev" if previous else "next"}" '
-                          f'href="{href}#sec-calendar" aria-label="{label}">{arrow}</a>')
-    cells = [f'<span class="op-weekday">{day}</span>' for day in "一二三四五六日"]
-    cells.extend('<span></span>' for _ in range(month.weekday()))
-    has_tasks = False
-    for index in range(1, length + 1):
-        day = date(year, number, index)
-        matching = [start for start, last in intervals if start <= day <= last]
-        if matching:
-            has_tasks = True
-            anchor = max(matching).isoformat()
-            cells.append(
-                f'<a class="op-booked" href="#day-{anchor}" '
-                f'aria-label="{day.isoformat()}，{len(matching)} 项日程">{index}</a>'
-            )
+    entries = [(start, end, item) for start, end, item in intervals
+               if start.date() <= selected <= (end - timedelta(microseconds=1)).date()]
+    current_link = (f'<a class="op-text-link" href="{_schedule_link(ctx, version=None)}">返回当前版本</a>'
+                    if historical else "")
+    heading = f'{selected} UTC' + (' · 今天' if selected == today else '')
+    content = f'<h2 id="day-{selected}">{heading}</h2>'
+    if historical:
+        content += f'<p class="op-note">历史日程 · {current_link}</p>'
+    if entries:
+        count = sum(item["kind"] in _OBSERVATION_KINDS for _, _, item in entries)
+        rows = "".join(_agenda_item(item, workspace, start, end) for start, end, item in entries)
+        content += f'<p class="op-note">{count} 项观测 · {len(entries)} 项日程</p>'
+        content += table((("任务", "left"), ("起止（UTC）", "left"), ("类型", "right"), ("锁定状态", "right")), rows)
+    elif ctx.get("schedule"):
+        content += '<p class="op-note">这一天没有已发布日程。</p>'
+    else:
+        href = page_url(workspace, "catalog")
+        content += f'<p class="op-note">尚无已发布日程。<a href="{href}">浏览年度目录</a></p>'
+    return f'<section class="op-runbook workbench-readout" id="sec-items" tabindex="-1">{content}</section>'
+
+
+def _calendar_month(ctx: Mapping[str, Any], month: int, observations: Counter, constraints: set[date]) -> str:
+    today, selected, year, layout = _selection(ctx)
+    matrix = layout == "matrix"
+    actual = date(year, month, 1)
+    offset, length = calendar.monthrange(year, month)
+    focus_day = selected if selected.year == year else date(year, 1, 1)
+    cells = [] if matrix else [f'<span class="op-weekday" aria-hidden="true">{value}</span>' for value in "一二三四五六日"]
+    cells.extend('<span></span>' for _ in range(offset))
+    for number in range(1, length + 1):
+        day = actual.replace(day=number)
+        count = observations[day]
+        constraint = day in constraints
+        details = f'{day} UTC，{count} 项观测' + ('，含预约或停机' if constraint else '') + ('，今天' if day == today else '')
+        name = "" if matrix else (f'<span class="op-today-number">{number}</span>' if day == today else str(number))
+        if day == today:
+            name += _STAR
+        modifier = ' op-constraint' if constraint else ''
+        current = ' aria-current="date"' if day == selected else ''
+        today_id = ' id="calendar-today"' if day == today else ''
+        href = _schedule_link(ctx, agenda_day=day, remember="day")
+        cells.append(f'<a class="op-day op-level-{min(count, 3)}{modifier}" href="{href}#sec-items" '
+                     f'data-day="{day}" data-focus-key="day-{day}" tabindex="{0 if day == focus_day else -1}" '
+                     f'aria-label="{details}"{current}{today_id}>{name}</a>')
+    if matrix:
+        cells.extend('<span></span>' for _ in range(42 - length - offset))
+    return f'<section class="op-mini-month"><h3>{month} 月</h3><div class="op-days">{"".join(cells)}</div></section>'
+
+
+def render_calendar(ctx: Mapping[str, Any], intervals: Sequence | None = None) -> str:
+    today, _, year, layout = _selection(ctx)
+    intervals = _intervals(record_list(mapping_value(ctx.get("schedule")).get("items"))) if intervals is None else intervals
+    observations: Counter = Counter()
+    constraints: set[date] = set()
+    first, last = date(year, 1, 1).toordinal(), date(year, 12, 31).toordinal()
+    for start, end, item in intervals:
+        low = max(first, start.date().toordinal())
+        high = min(last, (end - timedelta(microseconds=1)).date().toordinal())
+        days = (date.fromordinal(value) for value in range(low, high + 1))
+        if item["kind"] in _OBSERVATION_KINDS:
+            observations.update(days)
         else:
-            cells.append(f'<span class="op-free">{index}</span>')
-    legend = '<i aria-hidden="true"></i>有日程的日期' if has_tasks else "本月没有已安排的任务"
+            constraints.update(days)
+    steps = []
+    for step, label, key in ((-1, "上一年", "prev"), (1, "下一年", "next")):
+        modifier = ' time-step--prev' if step < 0 else ''
+        if 1 <= year + step <= 9999:
+            href = _schedule_link(ctx, agenda_year=year + step)
+            steps.append(f'<a class="time-step{modifier}" href="{href}#sec-calendar" '
+                         f'aria-label="{label}" data-focus-key="year-{key}"></a>')
+        else:
+            steps.append(f'<span class="time-step{modifier}" aria-hidden="true"></span>')
+    position, label = ("current", "今年") if year == today.year else (("future", "未来") if year > today.year else ("past", "往年"))
+    today_url = _schedule_link(ctx, agenda_year=today.year, agenda_day=today, remember="day")
+    layouts = []
+    for key, text in _SCHEDULE_LAYOUTS.items():
+        current = ' aria-current="true"' if key == layout else ''
+        href = _schedule_link(ctx, agenda_layout=key, remember="layout")
+        layouts.append(f'<a href="{href}#sec-calendar" data-focus-key="layout-{key}"{current}>{text}</a>')
+    variant = " op-matrix" if layout == "matrix" else ""
+    months = "".join(_calendar_month(ctx, month, observations, constraints) for month in range(1, 13))
     return (
-        '<section class="op-calendar" id="sec-calendar" aria-label="按月定位日程">'
-        f'<div class="op-month-head"><h2>{year} 年 {number} 月</h2><nav aria-label="选择月份">{"".join(navigation)}</nav></div>'
-        f'<div class="op-month-days">{"".join(cells)}</div>'
-        f'<p class="op-calendar-key">{legend}</p></section>'
+        f'<section id="sec-calendar" class="op-calendar{variant}" aria-labelledby="op-year-title">'
+        '<div class="op-calendar-toolbar"><div class="op-year-tools"><nav aria-label="浏览年份" class="op-year-controls">'
+        f'{steps[0]}<span>{year} 年</span>{steps[1]}</nav><span class="op-year-position is-{position}">{label}</span>'
+        f'<a class="op-text-link" href="{today_url}#calendar-today" data-focus-key="today">回到今天</a></div>'
+        f'<nav class="view-tabs" aria-label="全年布局">{"".join(layouts)}</nav></div>'
+        f'<div class="op-year-panel"><h2 id="op-year-title">全年观测密度</h2><div class="op-year-grid">{months}</div>'
+        f'{_legend(layout, year == today.year)}</div></section>'
     )
 
 
-def _history(versions: Sequence[Mapping[str, Any]], chosen_id: str, workspace: str) -> str:
+def _legend(layout: str, current: bool) -> str:
+    matrix = layout == "matrix"
+    counts = "".join(
+        f'<span class="op-legend-item">{label}<i class="op-swatch op-level-{level}" aria-hidden="true"></i></span>'
+        if matrix else f'<span class="op-swatch op-level-{level}">{label}</span>'
+        for level, label in enumerate(("0", "1", "2", "3+"))
+    )
+    star = f'<span class="op-legend-item">今天<i class="op-swatch" aria-hidden="true">{_STAR}</i></span>' if current else ''
+    return ('<div class="op-legend"><span>每日观测任务数</span>' + counts
+            + '<span class="op-legend-item">含预约或停机<i class="op-swatch op-constraint" aria-hidden="true"></i></span>'
+            + star + '</div>')
+
+
+def _history(versions: Sequence[Mapping[str, Any]], chosen_id: str, latest_id: str, ctx: Mapping[str, Any]) -> str:
     entries = []
+    historical_index = 0
     for version in versions:
         key = version.get("id")
         if not key:
             continue
         current = ' aria-current="true"' if key == chosen_id else ""
-        href = page_url(workspace, "schedule", version=key)
+        href = _schedule_link(ctx, version=key)
+        if key == latest_id:
+            label = "当前版本"
+        else:
+            historical_index += 1
+            label = f"历史版本 {historical_index}"
         entries.append(
-            f'<li><a href="{href}"{current}><span>{fmt_utc(version.get("created_at"))} UTC</span>'
-            f'<strong>{esc(key)}</strong><small>{fmt_text(version.get("actor"))}</small></a></li>'
+            f'<li><a href="{href}"{current}><span class="op-version-summary"><strong>{label}</strong>'
+            f'<time>{fmt_utc(version.get("created_at"), "%Y-%m-%d %H:%M:%S")}</time></span></a></li>'
         )
     return (
-        '<aside class="op-history" id="sec-history"><h2>版本记录</h2>'
-        + ('<ol>' + "".join(entries) + '</ol>' if entries else '<p class="op-note">尚无已发布版本。</p>')
+        '<aside class="op-history" id="sec-history">'
+        + ('<h2>日程版本（UTC）</h2><ol>' + "".join(entries) + '</ol>' if entries
+           else '<h2>日程版本</h2><p class="op-note">尚无已发布版本。</p>')
         + '</aside>'
     )
 
@@ -175,15 +218,16 @@ def _diff(preview: Mapping[str, Any]) -> str:
     diff = mapping_value(preview.get("diff"))
     rows = []
     for item in record_list(diff.get("added")):
+        window = fmt_utc_interval(item.get("start_utc"), item.get("end_utc"))
         rows.append(
             f'<li><b>新增</b><div>{_task_name(item)}<small>'
-            f'{fmt_utc(item.get("start_utc"), "%Y-%m-%d")} · {_window_text(item)} UTC</small></div></li>'
+            f'{window} UTC</small></div></li>'
         )
     for entry in record_list(diff.get("removed")):
         item = entry["item"]
         rows.append(
             f'<li><b>拟移除</b><div>{_task_name(item)}'
-            f'<small>{fmt_utc(item["start_utc"], None)} – {fmt_utc(item["end_utc"], None)} UTC</small>'
+            f'<small>{fmt_utc_interval(item["start_utc"], item["end_utc"])} UTC</small>'
             f'<small>{fmt_text(entry.get("reason"))}</small></div></li>'
         )
     blocked = set()
@@ -204,7 +248,8 @@ def _preview(preview: Mapping[str, Any], ctx: Mapping[str, Any], latest: Mapping
     workspace = ctx["workspace"]["id"]
     csrf = ctx["csrf"]
     key = preview.get("id")
-    fields = csrf_field(csrf) + hidden_fields({"workspace": workspace, "preview_id": key})
+    origin = ctx.get("proposal_return", {})
+    fields = csrf_field(csrf) + hidden_fields({"workspace": workspace, "preview_id": key, **origin})
     validation = mapping_value(preview.get("validation"))
     readable_diff = preview["diff"] is not None
     status = preview.get("status")
@@ -256,7 +301,7 @@ def _preview(preview: Mapping[str, Any], ctx: Mapping[str, Any], latest: Mapping
     elif proposal_status == SUPERSEDED:
         proposal_link = f'<a class="op-text-link" href="{page_url(workspace, "events")}">查看最新事件</a>'
     elif preview.get("proposal_id"):
-        href = page_url(workspace, "proposal", proposal=preview["proposal_id"])
+        href = page_url(workspace, "proposal", proposal=preview["proposal_id"], **origin)
         proposal_link = f'<a class="op-text-link" href="{href}">返回方案</a>'
     return (
         '<section class="op-preview" id="sec-preview"><div class="op-section-head">'
@@ -277,36 +322,22 @@ def _preview(preview: Mapping[str, Any], ctx: Mapping[str, Any], latest: Mapping
 
 
 def render_schedule_view(ctx: Mapping[str, Any]) -> str:
-    workspace = ctx["workspace"]["id"]
     schedule = mapping_value(ctx.get("schedule"))
     versions = record_list(ctx.get("schedules"))
     latest = next((item for item in versions if item.get("status") == PUBLISHED), {})
     chosen_id = schedule.get("id") or ""
     historical = bool(latest and chosen_id and chosen_id != latest.get("id"))
-    items = record_list(schedule.get("items"))
-    if schedule:
-        title = "历史日程" if historical else "已发布日程"
-        current_link = (
-            f'<a class="op-text-link" href="{page_url(workspace, "schedule")}">返回当前版本</a>'
-            if historical else ""
-        )
-        agenda = (
-            '<section class="op-runbook" id="sec-items">'
-            f'<div class="op-section-head"><h2>{title} <small>{len(items)} 项</small></h2>{current_link}</div>'
-            f'<div class="op-version-line"><span>{esc(chosen_id)}</span><span>UTC</span></div>'
-            + _agenda(items, workspace) + '</section>'
-        )
-    else:
-        action = f'<a class="btn btn--secondary" href="{page_url(workspace, "catalog")}">浏览年度目录</a>'
-        agenda = empty_state("尚无已发布日程", "选择候选方案并确认预览后，即可发布首版日程。", action=action)
+    intervals = _intervals(record_list(schedule.get("items")))
+    return_link = _schedule_link(ctx, version=chosen_id if historical else None, preview=None)
     return (
-        f'<div class="op-runbook-grid" id="schedule-view" data-version="{esc(chosen_id)}">'
-        + agenda + render_calendar(ctx) + _history(versions, chosen_id, workspace) + '</div>'
+        f'<div class="op-runbook-grid" id="schedule-view" data-version="{esc(chosen_id)}" data-schedule-return="{return_link}">'
+        + render_calendar(ctx, intervals) + '<div class="op-schedule-details">'
+        + _agenda(ctx, intervals, historical) + _history(versions, chosen_id, latest.get("id", ""), ctx) + '</div></div>'
     )
 
 
 def render(ctx: Mapping[str, Any]) -> str:
-    head = page_head(kicker="", title="设备日程", lede="按观测开始时间查看任务、锁定预约和维护时段。")
+    head = page_head(kicker="", title="设备日程")
     preview = mapping_value(ctx.get("preview"))
     latest = next((item for item in record_list(ctx.get("schedules")) if item.get("status") == PUBLISHED), {})
     return (

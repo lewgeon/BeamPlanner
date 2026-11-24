@@ -6,7 +6,7 @@ from typing import Any, Mapping
 
 from beamplanner_status import KNOWN, PROFILE_CHANGED, SUPERSEDED, UNKNOWN
 from ..components import button, csrf_field, empty_state, field_list, form, hidden_fields, page_head, rules, status_badge, table
-from ..format import esc, fmt_num, fmt_text, fmt_utc, label_of, mapping_value, sequence_value, target_label
+from ..format import esc, fmt_num, fmt_text, fmt_utc, fmt_utc_interval, label_of, mapping_value, sequence_value, target_label
 from ..nav import page_url
 
 
@@ -14,17 +14,13 @@ def _origin(ctx: Mapping[str, Any], proposal: Mapping[str, Any], workspace: str)
     if proposal.get("event_id"):
         text, href = "返回巡天事件", page_url(workspace, "events", event=proposal["event_id"])
     else:
-        filters = {key: ctx[key] for key in ("month", "track", "q", "page", "target", "day") if ctx.get(key)}
+        filters = {key: ctx[key] for key in ("mode", "chart_month", "month", "track", "q", "page", "target", "day") if ctx.get(key)}
         day = mapping_value(ctx.get("proposal_catalog_windows")).get("day")
         if day:
             filters.update(view="proposals", target=proposal["target_id"], day=day)
         text = "返回年度目录"
         href = page_url(workspace, "catalog", catalog=proposal.get("catalog_version_id"), **filters) + "#catalog-results"
     return f'<a class="op-back" href="{href}"><span aria-hidden="true">←</span> {text}</a>'
-
-
-def _interval(start: str | None, end: str | None) -> str:
-    return f'{fmt_utc(start, None)} – {fmt_utc(end, None)}'
 
 
 def _catalog_windows(trace: Mapping[str, Any] | None) -> str:
@@ -34,11 +30,11 @@ def _catalog_windows(trace: Mapping[str, Any] | None) -> str:
     coarse = trace["coarse"]
     calculation = trace["refined"]
     if calculation:
-        calculated = _interval(calculation["start_utc"], calculation["end_utc"])
+        calculated = fmt_utc_interval(calculation["start_utc"], calculation["end_utc"])
     else:
         calculated = "采用目录粗筛窗口" if coarse else "未找到计算窗口"
     return field_list((
-        ("目录粗筛窗口（UTC）", _interval(coarse["start_utc"], coarse["end_utc"]) if coarse else "未找到关联窗口"),
+        ("目录粗筛窗口（UTC）", fmt_utc_interval(coarse["start_utc"], coarse["end_utc"]) if coarse else "未找到关联窗口"),
         ("方案计算窗口（UTC）", calculated),
     ), columns=1)
 
@@ -54,7 +50,7 @@ def _window(ctx: Mapping[str, Any], proposal: Mapping[str, Any], target: Mapping
         setup = "无需设备准备"
     else:
         scope = "计算窗口前" if proposal.get("setup_scope") == "pre" else "计算窗口内"
-        setup = (f'{_interval(setup_start, start)}'
+        setup = (f'{fmt_utc_interval(setup_start, start)}'
                  f'<span class="op-interval-note"> · {fmt_text(setup_seconds)} s · {scope}</span>')
     windows = ""
     if proposal.get("catalog_version_id"):
@@ -62,7 +58,7 @@ def _window(ctx: Mapping[str, Any], proposal: Mapping[str, Any], target: Mapping
     elif proposal.get("event_id"):
         event_window = ctx.get("proposal_event_window")
         windows = field_list((
-            ("事件来源名义窗口（UTC）", _interval(event_window["start_utc"], event_window["end_utc"])
+            ("事件来源名义窗口（UTC）", fmt_utc_interval(event_window["start_utc"], event_window["end_utc"])
              if event_window else "未找到关联窗口"),
             ("方案计算窗口（UTC）", "采用事件来源名义窗口" if event_window else "未找到计算窗口"),
         ), columns=1)
@@ -71,9 +67,9 @@ def _window(ctx: Mapping[str, Any], proposal: Mapping[str, Any], target: Mapping
         '<div class="op-intervals">'
         + field_list((
             ("设备准备（UTC）", setup),
-            ("积分观测（UTC）", f'{_interval(start, end)}'
+            ("积分观测（UTC）", f'{fmt_utc_interval(start, end)}'
              f'<span class="op-interval-note"> · {fmt_text(proposal.get("duration_s"))} s</span>'),
-            ("所需设备占用（UTC）", _interval(setup_start, end)),
+            ("所需设备占用（UTC）", fmt_utc_interval(setup_start, end)),
         ), columns=1)
         + windows + '</div><details class="op-details"><summary>方案记录与目标档案</summary>'
         + field_list((
@@ -158,14 +154,16 @@ def _decision(ctx: Mapping[str, Any], proposal: Mapping[str, Any], workspace: st
         help_text = "先查看将新增、移除的任务及资源冲突，再决定是否发布。"
     preview_form = form(
         "/actions/preview", csrf_field(ctx.get("csrf") or "")
-        + hidden_fields({"workspace": workspace, "proposal_id": proposal.get("id")})
+        + hidden_fields({"workspace": workspace, "proposal_id": proposal.get("id"),
+                         **{key: ctx[key] for key in ("mode", "chart_month", "month", "track", "page", "view", "q", "target", "day")
+                            if ctx.get(key)}})
         + button("生成日程变更预览", disabled=scheduled or outdated or bool(time_error)),
     )
     schedule_link = page_url(workspace, "schedule")
     link_text = "查看设备日程"
     if scheduled:
         day = fmt_utc(proposal["start_utc"], "%Y-%m-%d")
-        schedule_link = page_url(workspace, "schedule", version=schedule_id, agenda_month=day[:7]) + "#day-" + day
+        schedule_link = page_url(workspace, "schedule", version=schedule_id, agenda_day=day) + "#day-" + day
         link_text = "查看已排日程"
     cost = mapping_value(proposal.get("cost"))
     return (
