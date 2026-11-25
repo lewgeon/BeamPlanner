@@ -4,6 +4,7 @@ import shutil
 import sys
 import tempfile
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -14,6 +15,9 @@ from beamplanner.auth import create_user  # noqa: E402
 from beamplanner.config import Settings, load_settings  # noqa: E402
 from beamplanner.demo import seed_workspace  # noqa: E402
 from beamplanner.storage import init_db, session  # noqa: E402
+
+
+PLANNING_FIXTURE_TIME = datetime(2026, 12, 1, tzinfo=timezone.utc)
 
 
 class TempV2:
@@ -40,6 +44,7 @@ class TempV2:
                 workspace_id=self.workspace,
                 user_id=self.user_id,
                 target_count=target_count,
+                schedule_at=PLANNING_FIXTURE_TIME,
             )
             self.user = create_user(
                 connection,

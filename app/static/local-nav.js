@@ -8,7 +8,7 @@
     const hadFocus = current.contains(focused);
     current.replaceWith(next);
     if (!hadFocus) return;
-    const successor = Array.from(next.querySelectorAll("a, button, input, select, textarea")).find(el => {
+    const successor = Array.from(next.querySelectorAll("a, button, input, select, textarea, canvas[data-focus-key]")).find(el => {
       if (focused.dataset.focusKey) return el.dataset.focusKey === focused.dataset.focusKey;
       if (focused.name) return el.tagName === focused.tagName && el.name === focused.name && el.type === focused.type;
       return el.href && el.href === focused.href;
@@ -132,8 +132,9 @@
 
     if (forms) document.addEventListener("submit", event => {
       const form = event.target;
+      const target = form.getAttribute("target");
       if (event.defaultPrevented || !form.matches(forms) || form.method !== "get" ||
-          (form.target && form.target !== "_self")) return;
+          (target && target !== "_self")) return;
       const url = new URL(form.action);
       url.search = new URLSearchParams(new FormData(form, event.submitter)).toString();
       if (url.origin !== location.origin || !accepts(url)) return;
@@ -146,7 +147,12 @@
       if (accepts(url)) visit(url, true, positions.get(event.state?.beamEntry) || event.state?.beamScroll);
       else if (key(url) !== rendered) location.reload();
     });
+    document.addEventListener("beam:planning-open", event => {
+      if (key(new URL(event.detail)) !== rendered) event.preventDefault();
+      else pending?.abort();
+    });
     window.addEventListener("pagehide", () => pending?.abort());
+    return url => visit(url);
   }
 
   window.BeamLocalNav = {bind, replaceRegion};

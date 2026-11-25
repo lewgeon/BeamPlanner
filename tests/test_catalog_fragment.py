@@ -62,8 +62,9 @@ class CatalogFragmentTests(unittest.TestCase):
 
     def test_fragment_uses_same_results_and_scoped_links_as_full_page(self):
         variants = (
-            ({"view": "windows"}, "最近距离 / AU"),
-            ({"track": UTILITY}, "效用 U"),
+            ({"view": "windows"}, "按月或按日查看窗口"),
+            ({"view": "windows", "month": "2027-01"}, "最近距离 / AU"),
+            ({"view": "proposals", "track": UTILITY}, "尚无当天候选方案"),
             ({"month": "2027-01", "q": "<nonexistent>"}, "没有符合条件的记录"),
         )
         fragments = []
@@ -76,7 +77,7 @@ class CatalogFragmentTests(unittest.TestCase):
                 self.assertIn(f'data-catalog="{self.catalog}"', fragment)
                 self.assertNotIn("window-year", fragment)
                 self.assertNotIn("<nonexistent>", fragment)
-                if filters.get("view") == "windows":
+                if filters.get("view") == "windows" and filters.get("month"):
                     self.assertIn("未命名目标", fragment)
                     self.assertNotIn(self.unnamed_id, fragment)
                 status, full = self.get("/", **query)

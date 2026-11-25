@@ -8,10 +8,10 @@ class FormClient:
     cookie = ""
     last_cookie_header = ""
 
-    def request(self, path: str, fields: dict[str, str] | None = None):
+    def request(self, path: str, fields: dict[str, str] | None = None, *, headers: dict[str, str] | None = None):
         connection = HTTPConnection(*self.server.server_address, timeout=20)
         try:
-            headers = {}
+            headers = dict(headers or {})
             if self.cookie:
                 headers["Cookie"] = self.cookie
             body = None

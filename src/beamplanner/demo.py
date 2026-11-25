@@ -118,6 +118,7 @@ def seed_workspace(
     user_id: str,
     with_catalog: bool = True,
     target_count: int = 100,
+    schedule_at: datetime | None = None,
 ) -> dict[str, Any]:
     profile = load_equipment(settings.equipment_path)
     create_workspace(
@@ -136,7 +137,7 @@ def seed_workspace(
     save_profile(connection, workspace_id, profile)
     save_profile(connection, "ws-other", profile)
     seed_targets(connection, target_count)
-    baseline = seed_schedule(connection, workspace_id, profile)
+    baseline = seed_schedule(connection, workspace_id, profile, now=schedule_at)
     event_fixture = settings.fixture_dir / "events.json"
     event_fixture_status = "loaded"
     if event_fixture.is_file():

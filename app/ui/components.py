@@ -65,6 +65,11 @@ _RANKING_TONE: dict[str, str] = {
     INFORMATION_NEEDED: "info",
 }
 
+def quality_label(value: str | None, *, short: bool = False) -> str:
+    label = {QUALIFIED: "达标", INSUFFICIENT: "未达标"}.get(value, "待确认")
+    return label if short else "预测质量" + label
+
+
 def badge(label: str, tone: Tone = "plain") -> str:
     """状态徽章：颜色 + 文本双通道，文本永不为空。"""
     tone = tone if tone in _BADGE_ALIAS else "plain"
@@ -81,7 +86,7 @@ def status_badge(
 ) -> str:
     """把业务状态枚举渲染为徽章；标签来自 ``ctx["labels"]``。"""
     group = "ranking" if kind == "ranking" else "feasibility"
-    text = label_of(labels, group, value)
+    text = quality_label(value) if kind == "quality" else label_of(labels, group, value)
     table = _RANKING_TONE if kind == "ranking" else _STATUS_TONE
     tone = table.get(value, "plain")
     return badge(text, tone)  # type: ignore[arg-type]

@@ -74,7 +74,7 @@ def logout_form(csrf: str) -> str:
 def layout_toggle() -> str:
     return (
         '<button type="button" class="layout-toggle" id="layout-toggle" aria-controls="primary-nav" '
-        f'aria-pressed="false" aria-label="切换为侧栏导航" title="切换为侧栏导航" hidden>{icon("toggle")}'
+        f'aria-pressed="false" aria-label="切换为侧栏导航" title="切换为侧栏导航">{icon("toggle")}'
         '<span>导航布局</span></button>'
     )
 
@@ -96,7 +96,8 @@ def render_topbar(ctx: Mapping[str, Any]) -> str:
     current = tab
     if tab == "proposal":
         proposal = ctx["proposal"]
-        current = "events" if proposal is not None and proposal["event_id"] is not None else DEFAULT_TAB
+        source = (ctx.get("proposal_return") or {}).get("from_tab")
+        current = source or ("events" if proposal is not None and proposal["event_id"] is not None else DEFAULT_TAB)
     user_block = account_controls(ctx["user"], ctx["csrf"], origin=ctx["account_origin"])
     switcher = ""
     if len(workspaces) > 1:

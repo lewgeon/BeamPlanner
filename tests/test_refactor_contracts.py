@@ -186,7 +186,8 @@ class RefactorContractTests(unittest.TestCase):
         for run in (
             lambda: validate_items([], self.profile),
             lambda: preview_proposal(self.db, workspace_id="station", profile=self.profile,
-                                     proposal=proposal, base_version={"items": []}, actor="tester"),
+                                     proposal=proposal, base_version=None, actor="tester",
+                                     now=self.start - timedelta(hours=1)),
         ):
             with self.assertRaises(KeyError) as error:
                 run()

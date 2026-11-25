@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from contextlib import contextmanager
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -454,6 +455,27 @@ def list_workspaces(connection: sqlite3.Connection, user_id: str) -> list[dict[s
 
 
 def get_workspace(connection: sqlite3.Connection, workspace_id: str) -> dict[str, Any] | None:
+    """输入工作区ID，返回当前数据库中该工作区记录的字典
+
+    Args:
+        connection: 数据库
+        workspace_id: 工作区ID
+    Returns:
+        workspaces 是数据库中的一个表，workspaces 表的每行都是一个工作区，第一列是工作区 ID，结构如下:
+        -------------------------------------------------------------------------
+        |id         | name             | simulation | created at                |
+        |ws-station | 演示观测站（合成） | 1          | 2026-11-20T02:58:28+00:00 |
+        |...        | ...              | ...        | ...                       |
+        -------------------------------------------------------------------------
+        返回的字典为
+        {
+            "id": "ws-station",
+            "name": "演示观测站（合成）",
+            "simulation": 1,
+            "created_at": "2026-11-20T02:58:28+00:00",
+        }
+        如果输入的 workspace_id 在 id 列中不存在，则返回 None
+    """
     row = connection.execute("SELECT * FROM workspaces WHERE id = ?", (workspace_id,)).fetchone()
     return dict(row) if row else None
 
@@ -516,7 +538,10 @@ def _decode_profile(payload: str) -> dict[str, Any]:
 
 
 def latest_profile_for_edit(connection: sqlite3.Connection, workspace_id: str) -> dict[str, Any] | None:
-    """读取设备表单的当前值，允许用户补全已有档案。"""
+    """
+    从 connection 数据库的 equipment_profiles 表中读取 ID 为 workspace_id 的工作区的最新设备配置
+    由于不做校验，因此允许缺少字段
+    """
     row = connection.execute(
         "SELECT * FROM equipment_profiles WHERE workspace_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
         (workspace_id,),
@@ -531,6 +556,7 @@ def latest_profile_for_edit(connection: sqlite3.Connection, workspace_id: str) -
 
 
 def latest_profile(connection: sqlite3.Connection, workspace_id: str) -> dict[str, Any] | None:
+    """比 latest_profile_for_edit() 多一步校验"""
     profile = latest_profile_for_edit(connection, workspace_id)
     if profile is not None:
         validate_equipment(profile)
@@ -655,6 +681,11 @@ def insert_event(connection: sqlite3.Connection, event: dict[str, Any]) -> None:
 
 
 def require_canonical_event_keys(connection: sqlite3.Connection, workspace_id: str) -> None:
+    """确认工作区内所有事件的去重键都符合规范，否则抛出 ValueError。
+
+    规范为 JSON 数组 [来源, 编号, 事件版本]，三个元素类型依次为文本、文本、整数，且第三个元素等于 event_version
+    无返回值，发现问题直接报错
+    """
     row = connection.execute(
         "SELECT id, dedupe_key, event_version FROM events WHERE workspace_id = ? "
         "AND CASE WHEN json_valid(dedupe_key) AND typeof(event_version) = 'integer' THEN "
@@ -896,6 +927,9 @@ def list_proposals(
     catalog_version_id: str | None = None,
     event_id: str | None = None,
     limit: int | None = None,
+    *,
+    target_id: str | None = None,
+    observing_day: date | None = None,
 ) -> list[dict[str, Any]]:
     sql = "SELECT * FROM proposals WHERE workspace_id = ?"
     params: list[Any] = [workspace_id]
@@ -905,6 +939,12 @@ def list_proposals(
     if event_id:
         sql += " AND event_id = ?"
         params.append(event_id)
+    if target_id:
+        sql += " AND target_id = ?"
+        params.append(target_id)
+    if observing_day is not None:
+        sql += " AND start_utc >= ? AND start_utc < ?"
+        params.extend((observing_day.isoformat(), (observing_day + timedelta(days=1)).isoformat()))
     sql += " ORDER BY COALESCE(u_value, -1) DESC, target_id, duration_s"
     if limit:
         sql += " LIMIT ?"
@@ -996,7 +1036,8 @@ def insert_preview(connection: sqlite3.Connection, preview: dict[str, Any]) -> N
         (
             preview["id"],
             preview["workspace_id"],
-            preview["base_version_id"],
+            # An empty base has no version ID. The preview column is NOT NULL.
+            "" if preview["base_version_id"] is None else preview["base_version_id"],
             preview["proposal_id"],
             json_dumps(preview.get("diff", {})),
             json_dumps(preview.get("validation", {})),
@@ -1014,6 +1055,8 @@ def get_preview(connection: sqlite3.Connection, workspace_id: str, preview_id: s
     if not row:
         return None
     data = dict(row)
+    if data["base_version_id"] == "":
+        data["base_version_id"] = None
     try:
         data["diff"] = _read_schedule_diff(data, "预览")
     except ScheduleItemsError as exc:

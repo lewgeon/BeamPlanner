@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 from beamplanner_status import (
     FEASIBILITY_URGENCY,
@@ -56,6 +56,10 @@ class UtilityResult:
     policy_version: str = ""
 
 
+def preparation_start(integration_start: datetime, setup_seconds: int) -> datetime:
+    return integration_start - timedelta(seconds=setup_seconds)
+
+
 def target_name(name: str | None, target_id: str | None) -> str | None:
     return name if isinstance(name, str) and name.strip() and name != target_id else None
 
@@ -80,7 +84,7 @@ RANKING_LABELS = {
 
 FEASIBILITY_LABELS = {
     QUALIFIED: "有依据满足能力条件",
-    NOMINAL: "仅名义/假设下可能适配",
+    NOMINAL: "需按假设条件观测",
     UNKNOWN: "几何或关键参数不足",
     UNSUPPORTED: "不支持",
 }

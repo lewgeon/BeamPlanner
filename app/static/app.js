@@ -15,6 +15,25 @@
   const body = document.body;
   const root = document.documentElement;
 
+  function syncWorkbenchReturn() {
+    try {
+      for (const [tab, view] of [["catalog", "#catalog-browser, #catalog-results"], ["schedule", "#schedule-view"], ["events", "#event-inbox"]]) {
+        const link = document.querySelector("#primary-nav [data-tab='" + tab + "']");
+        if (!link) continue;
+        const key = "beamplanner." + tab + ":" + body.dataset.viewScope + ":" + body.dataset.workspace;
+        const current = document.querySelector(view)?.dataset[tab + "Return"];
+        if (current) sessionStorage.setItem(key, current);
+        const saved = current || sessionStorage.getItem(key);
+        if (saved) link.href = saved;
+      }
+    } catch (error) {
+      // The server navigation remains available.
+    }
+  }
+  syncWorkbenchReturn();
+  window.addEventListener("pageshow", syncWorkbenchReturn);
+  document.addEventListener("beam:workbench-view", syncWorkbenchReturn);
+
   // ---------------------------------------------------------------------------
   // localStorage 安全访问：隐私模式或存储被禁用时静默降级，不影响页面其它功能。
   // ---------------------------------------------------------------------------

@@ -4,60 +4,85 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
-from beamplanner_status import KNOWN, PROFILE_CHANGED, PUBLISHED, SUPERSEDED, UNKNOWN
+from beamplanner_status import KNOWN, PROFILE_CHANGED, SUPERSEDED, UNKNOWN
+from ...planning_request import proposal_return_fields
 from ..components import button, csrf_field, empty_state, field_list, form, hidden_fields, page_head, rules, status_badge, table
-from ..format import esc, fmt_num, fmt_text, fmt_utc, label_of, mapping_value, record_list, sequence_value, target_label
+from ..format import esc, fmt_num, fmt_text, fmt_utc, fmt_utc_interval, label_of, mapping_value, parse_iso_utc, sequence_value, target_label
 from ..nav import page_url
+from ..planning import proposal_source
+from .schedule import proposal_agenda
 
 
 def _origin(ctx: Mapping[str, Any], proposal: Mapping[str, Any], workspace: str) -> str:
-    if proposal.get("event_id"):
-        text, href = "返回巡天事件", page_url(workspace, "events", event=proposal["event_id"])
+    origin = proposal_return_fields(ctx)
+    if source := proposal_source(workspace, origin, proposal.get("event_id")):
+        text, href = source
     else:
-        filters = {key: ctx[key] for key in ("month", "track", "q", "page") if ctx.get(key)}
-        text = "返回年度目录"
+        filters = origin
+        day = mapping_value(ctx.get("proposal_catalog_windows")).get("day")
+        if day:
+            filters.update(view="proposals", target=proposal["target_id"], day=day)
+        text = "返回当天候选方案" if day else "返回年度目录"
         href = page_url(workspace, "catalog", catalog=proposal.get("catalog_version_id"), **filters) + "#catalog-results"
     return f'<a class="op-back" href="{href}"><span aria-hidden="true">←</span> {text}</a>'
 
 
-def _clock(value: Any, caption: str) -> str:
-    return (
-        f'<div class="op-clock"><small>{caption}</small><strong>{fmt_utc(value, "%H:%M:%S")}</strong>'
-        f'<span>{fmt_utc(value, "%Y-%m-%d")}</span></div>'
-    )
+def _catalog_windows(trace: Mapping[str, Any] | None) -> str:
+    if trace is None:
+        return '<p class="op-note">该目录方案未保存计算窗口证据。</p>'
+
+    coarse = trace["coarse"]
+    calculation = trace["refined"]
+    if calculation:
+        calculated = fmt_utc_interval(calculation["start_utc"], calculation["end_utc"])
+    else:
+        calculated = "采用目录粗筛窗口" if coarse else "未找到计算窗口"
+    return field_list((
+        ("目录粗筛窗口（UTC）", fmt_utc_interval(coarse["start_utc"], coarse["end_utc"]) if coarse else "未找到关联窗口"),
+        ("方案计算窗口（UTC）", calculated),
+    ), columns=1)
 
 
-def _setup_label(proposal: Mapping[str, Any]) -> str:
-    scope = proposal.get("setup_scope") or "window"
-    seconds = proposal.get("setup_seconds")
-    duration = f"{fmt_text(seconds)} 秒" if seconds else ""
-    if scope == "pre":
-        if duration:
-            return f"准备：窗口前 {duration}（星历充分）"
-        return "准备：窗口前（星历充分）"
-    return f"准备：窗口内 {duration}" if duration else "准备：窗口内"
-
-
-def _window(proposal: Mapping[str, Any], target: Mapping[str, Any], method: str) -> str:
+def _window(ctx: Mapping[str, Any], proposal: Mapping[str, Any], target: Mapping[str, Any]) -> str:
     canonical_id = target.get("canonical_id")
     if canonical_id == proposal.get("target_id"):
         canonical_id = None
+    start, end = proposal.get("start_utc"), proposal.get("end_utc")
+    setup_start = ctx.get("proposal_setup_start")
+    setup_seconds = proposal.get("setup_seconds")
+    if setup_seconds == 0:
+        setup = "无需设备准备"
+    else:
+        scope = "计算窗口前" if proposal.get("setup_scope") == "pre" else "计算窗口内"
+        setup = (f'{fmt_utc_interval(setup_start, start)}'
+                 f'<span class="op-interval-note"> · {fmt_text(setup_seconds)} s · {scope}</span>')
+    windows = ""
+    if proposal.get("catalog_version_id"):
+        windows = _catalog_windows(ctx.get("proposal_catalog_windows"))
+    elif proposal.get("event_id"):
+        event_window = ctx.get("proposal_event_window")
+        windows = field_list((
+            ("事件来源名义窗口（UTC）", fmt_utc_interval(event_window["start_utc"], event_window["end_utc"])
+             if event_window else "未找到关联窗口"),
+            ("方案计算窗口（UTC）", "采用事件来源名义窗口" if event_window else "未找到计算窗口"),
+        ), columns=1)
     return (
-        '<section class="op-window"><div class="op-section-head"><h2>观测时段</h2><small>UTC</small></div>'
-        '<div class="op-clocks">'
-        + _clock(proposal.get("start_utc"), "开始")
-        + '<span class="op-window-arrow" aria-hidden="true">→</span>'
-        + _clock(proposal.get("end_utc"), "结束")
-        + '</div><div class="op-band">'
-        f'<span>{esc(method)}</span><span>积分 {fmt_text(proposal.get("duration_s"))} s</span>'
-        f'<span>{_setup_label(proposal)}</span></div>'
-        + '<details class="op-details"><summary>方案记录与目标档案</summary>'
+        '<section class="op-window"><div class="op-section-head"><h2>方案时段</h2></div>'
+        '<div class="op-intervals">'
+        + field_list((
+            ("设备准备（UTC）", setup),
+            ("积分观测（UTC）", f'{fmt_utc_interval(start, end)}'
+             f'<span class="op-interval-note"> · {fmt_text(proposal.get("duration_s"))} s</span>'),
+            ("所需设备占用（UTC）", fmt_utc_interval(setup_start, end)),
+        ), columns=1)
+        + '</div><details class="op-details"><summary>计算窗口、方案记录与目标档案</summary>'
+        + windows
         + field_list((
             ("方案标识", fmt_text(proposal.get("id"))),
             ("方案版本", fmt_text(proposal.get("version"))),
             ("天体编号", fmt_text(canonical_id)),
             ("档案轨道版本", fmt_text(target.get("orbit_version"))),
-            ("截止时间（UTC）", fmt_utc(proposal.get("expires_at"))),
+            ("窗口截止（UTC）", fmt_utc(proposal.get("expires_at"), None)),
         ))
         + '</details></section>'
     )
@@ -70,11 +95,13 @@ def _gain(proposal: Mapping[str, Any]) -> str:
         for key, value in components.items() if isinstance(value, (int, float))
     )
     reason = components.get("g_reason") if proposal.get("g_status") != KNOWN else ""
+    g_value = f'{fmt_num(proposal["g_nats"], 4)} <small>nats</small>' if proposal.get("g_status") == KNOWN else "G 不可用"
+    u_value = fmt_num(proposal["u_value"], 4) if proposal.get("u_value") is not None else "U 不可用"
     return (
         '<section class="op-sheet"><div class="op-section-head"><h2>信息增益与效用分解</h2></div>'
         '<p class="op-note">G 表示二维距离—距离率局部高斯信息增益。U 按本站策略综合收益、紧迫性与资源成本。</p>'
-        f'<div class="op-reading-pair"><div><span>信息增益 G</span><strong>{fmt_num(proposal.get("g_nats"), 4)}'
-        f' <small>nats</small></strong></div><div><span>效用 U</span><strong>{fmt_num(proposal.get("u_value"), 4)}</strong></div></div>'
+        f'<div class="op-reading-pair"><div><span>信息增益 G</span><strong>{g_value}</strong></div>'
+        f'<div><span>效用 U</span><strong>{u_value}</strong></div></div>'
         + (f'<p class="op-note">{fmt_text(reason)}</p>' if reason else "")
         + '<details class="op-details"><summary>查看计算分量</summary>'
         + table((("分量", "left"), ("数值", "right")), parts, caption="信息增益与效用分量",
@@ -83,7 +110,7 @@ def _gain(proposal: Mapping[str, Any]) -> str:
     )
 
 
-def _quality(proposal: Mapping[str, Any], labels: Any) -> str:
+def _quality(proposal: Mapping[str, Any], distance_au: float | None) -> str:
     quality = mapping_value(proposal.get("quality"))
     cost = mapping_value(proposal.get("cost"))
     evidence = [str(item.get("note") or item.get("kind") or "") if isinstance(item, Mapping) else str(item)
@@ -94,12 +121,14 @@ def _quality(proposal: Mapping[str, Any], labels: Any) -> str:
     if cost_note:
         assumptions.append(cost_note)
     return (
-        '<section class="op-sheet"><div class="op-section-head"><h2>质量与成本估算</h2></div>'
+        '<section class="op-sheet"><div class="op-section-head"><h2>预测质量与成本</h2></div>'
+        '<p class="op-note">预测信噪比按整个计算窗口的最近距离和方案积分时长估算。</p>'
         + field_list((
-            ("质量状态", status_badge(str(quality.get("status") or UNKNOWN), labels=labels)),
-            ("整机功率假设", f'{fmt_num(cost.get("power_kw"), 1)} kW'),
+            ("预测质量", status_badge(str(quality.get("status") or UNKNOWN), kind="quality")),
+            ("计算窗口最近距离 / AU", fmt_num(distance_au, 6)),
             ("预测信噪比", f'{fmt_num(quality.get("snr_db"), 2)} dB'),
             ("信噪比门限", f'{fmt_num(quality.get("min_snr_db"), 1)} dB'),
+            ("整机功率假设", f'{fmt_num(cost.get("power_kw"), 1)} kW'),
             ("预计电费（合成）", fmt_num(cost.get("money"), 2)),
             ("G 维度", fmt_text(proposal.get("g_dim"))),
         ))
@@ -111,36 +140,42 @@ def _quality(proposal: Mapping[str, Any], labels: Any) -> str:
 
 
 def _decision(ctx: Mapping[str, Any], proposal: Mapping[str, Any], workspace: str) -> str:
-    history = record_list(ctx.get("schedules"))
-    schedule = next((item for item in history if item.get("status") == PUBLISHED), None)
+    scheduled = bool(ctx.get("proposal_scheduled"))
     status = proposal.get("status")
     outdated = status in {SUPERSEDED, PROFILE_CHANGED}
-    if status == SUPERSEDED:
+    time_error = ctx.get("proposal_time_error")
+    schedule_state, schedule_reason = ctx.get("proposal_schedule_status", ("", ""))
+    if scheduled:
+        help_text = "该方案已在当前日程中。"
+    elif status == SUPERSEDED:
         help_text = "该方案已被轨道更新替代。请前往新目标中心选取最新方案。"
     elif status == PROFILE_CHANGED:
         help_text = "设备参数已更新，该方案保留作历史参考。请使用当前配置重新规划。"
-    elif not schedule:
-        help_text = "生成预览需要已发布的基准日程。"
+    elif time_error:
+        help_text = time_error
+    elif schedule_state in {"blocked", "adjustment"}:
+        help_text = schedule_reason
+    elif not ctx.get("proposal_schedule"):
+        help_text = "当前日程为空。生成预览后，可确认发布首版日程。"
     else:
         help_text = "先查看将新增、移除的任务及资源冲突，再决定是否发布。"
     preview_form = form(
         "/actions/preview", csrf_field(ctx.get("csrf") or "")
-        + hidden_fields({"workspace": workspace, "proposal_id": proposal.get("id")})
-        + button("生成日程变更预览", disabled=outdated or not schedule),
+        + hidden_fields({"workspace": workspace, "proposal_id": proposal.get("id"), **proposal_return_fields(ctx)})
+        + button("生成日程变更预览", disabled=scheduled or outdated or bool(time_error) or schedule_state == "blocked"),
     )
-    schedule_link = page_url(workspace, "schedule")
     cost = mapping_value(proposal.get("cost"))
     return (
         '<aside class="op-decision"><h2>加入设备日程</h2>'
         '<dl class="op-decision-cost"><dt>预计设备能耗</dt>'
-        f'<dd>{fmt_num(cost.get("energy_kwh"), 3)} <small>kWh</small></dd></dl>'
-        f'<p>{help_text}</p>{preview_form}'
-        f'<a class="op-text-link" href="{schedule_link}">查看设备日程 <span aria-hidden="true">→</span></a>'
+        f'<dd>{fmt_num(cost.get("energy_kwh"), 3)} <small>kWh</small></dd>'
+        f'<dt class="op-publish-deadline">发布截止（UTC）</dt><dd>{fmt_utc(ctx.get("proposal_setup_start"), None)}</dd></dl>'
+        f'<div class="op-decision-action">{preview_form}<p>{esc(help_text)}</p></div>'
         '</aside>'
     )
 
 
-def render(ctx: Mapping[str, Any]) -> str:
+def render(ctx: Mapping[str, Any], *, in_panel: bool = False) -> str:
     workspace = ctx["workspace"]["id"]
     proposal = mapping_value(ctx.get("proposal"))
     if not proposal:
@@ -156,14 +191,27 @@ def render(ctx: Mapping[str, Any]) -> str:
     method = label_of(labels, "mode", proposal.get("method")) or "观测方式未知"
     name = target_label(target.get("name"), proposal.get("target_id"))
     title = page_head(kicker="", title=name, lede=f"{method} · 观测方案")
-    tags = (
-        status_badge(proposal.get("ranking_mode") or "", kind="ranking", labels=labels)
-        + status_badge(proposal.get("feasibility_status") or "", labels=labels)
-    )
+    analysis = _gain(proposal) + _quality(proposal, ctx.get("proposal_quality_distance_au"))
+    setup, end = ctx.get("proposal_setup_start"), proposal.get("end_utc")
+    agenda = (proposal_agenda(ctx.get("proposal_agenda", ()), bool(ctx.get("proposal_schedule")), proposal["id"],
+                              parse_iso_utc(setup), parse_iso_utc(end)) if setup and end else "")
+    if in_panel:
+        return (
+            '<div class="ops op-proposal planning-proposal">'
+            f'<p class="op-note">{esc(method)}</p>' + _window(ctx, proposal, target)
+            + agenda
+            + '<details class="op-details planning-analysis"><summary>质量、收益与成本依据</summary>'
+            + analysis + '</details>' + _decision(ctx, proposal, workspace) + '</div>'
+        )
+    ranking = status_badge(proposal.get("ranking_mode") or "", kind="ranking", labels=labels)
+    ability = ('<section class="op-sheet"><div class="op-section-head"><h2>能力适配</h2></div>'
+               + field_list((("给定条件下能否观测", status_badge(proposal.get("feasibility_status") or "", labels=labels)),),
+                            columns=1)
+               + '</section>')
     return (
         '<div class="ops op-proposal">' + _origin(ctx, proposal, workspace)
-        + f'<div class="op-decision-head">{title}<div class="op-tags">{tags}</div></div>'
+        + f'<div class="op-decision-head">{title}<div class="op-tags">{ranking}</div></div>'
         + '<div class="op-decision-grid"><div class="op-analysis">'
-        + _window(proposal, target, method) + _gain(proposal) + _quality(proposal, labels)
+        + _window(ctx, proposal, target) + agenda + ability + analysis
         + '</div>' + _decision(ctx, proposal, workspace) + '</div></div>'
     )

@@ -18,7 +18,6 @@
       toggle.setAttribute("aria-label", toggle.title);
     }
     show(root.dataset.navLayout);
-    toggle.hidden = false;
     toggle.addEventListener("click", () => {
       show(root.dataset.navLayout === "side" ? "top" : "side");
       try { localStorage.setItem(key, root.dataset.navLayout); }

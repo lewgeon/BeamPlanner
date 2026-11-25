@@ -169,8 +169,28 @@ def _times(start: datetime, end: datetime, step_s: int) -> Iterator[datetime]:
         yield start + timedelta(seconds=index * step_s)
 
 
-def _scan_segments(targets: list[dict[str, Any]], profile: dict[str, Any], start: datetime,
-                   end: datetime, step_s: int) -> list[VisibleSegments]:
+def _scan_segments(
+    targets: list[dict[str, Any]],
+    profile: dict[str, Any],
+    start: datetime,
+    end: datetime,
+    step_s: int
+) -> list[VisibleSegments]:
+    """在 start 到 end 这段时间区间内使用固定步长进行采样，逐点判断多个目标是否可见
+    【注意】此时的“可见”判据比较弱，只要在最低仰角之上、最远距离以内就算可见，尚未观测策略对距离的影响
+    地球与台站位置在每个采样时刻只计算一次，供全部可用目标共用；轨道无法解析的目标保留空累加器，不参与扫描也不抛错。末尾仍可见的段延伸到 end。
+
+    Args:
+        targets: 目标档案列表，每个目标需提供可解析的轨道根数。
+        profile: 设备配置，使用 station 提供站址与可见性阈值。
+        start: 扫描起点。
+        end: 扫描终点。
+        step_s: 粗筛步长（秒）。
+
+    Returns:
+        与 targets 顺序一致的可见段累加器列表；没有可用轨道时全部为空。
+    """
+
     tracks = [VisibleSegments() for _ in targets]
     active = [(orbit, track) for target, track in zip(targets, tracks)
               if (orbit := _orbit_parameters(target)) is not None]
@@ -187,8 +207,17 @@ def _scan_segments(targets: list[dict[str, Any]], profile: dict[str, Any], start
     return tracks
 
 
-def coarse_windows_for_targets(targets: list[dict[str, Any]], profile: dict[str, Any], start: datetime,
-                               end: datetime, step_s: int) -> list[list[Window]]:
+def coarse_windows_for_targets(
+    targets: list[dict[str, Any]],
+    profile: dict[str, Any],
+    start: datetime,
+    end: datetime,
+    step_s: int
+) -> list[list[Window]]:
+    """
+    输入与 _scan_segments() 相同，核心功能就是调用 _scan_segments()，不过对输出做了格式化
+    _scan_segments()输出为 VisibleSegments 对象，coarse_windows_for_targets() 将段转化为 Window 对象，同时过滤零长度段
+    """
     return [
         [Window(first, last, elevation, distance, step_s)
          for first, last, elevation, distance in track.segments if last > first]
@@ -203,22 +232,9 @@ def coarse_windows(
     end: datetime,
     step_s: int = 3600,
 ) -> list[Window]:
-    """按粗筛步长扫描区间，得到连续可见时间段的窗口列表。
-
-    逐点计算地球与台站位置及目标可见性，把连续可见的采样点合并成窗口，并在
-    窗口内累计最大仰角与最小距离。窗口边界取在采样点上，精度受 step_s 限制，
-    需要后续 refine_window 细化。末尾仍可见时窗口延伸到 end；只保留时长为正
-    的窗口。visibility 返回 None 时按不可见处理，不抛错。
-
-    Args:
-        target: 目标字典，含轨道根数。
-        profile: 设备配置，提供站址与最低仰角、最大测距。
-        start: 扫描起点。
-        end: 扫描终点。
-        step_s: 粗筛步长（秒），默认 3600。
-
-    Returns:
-        Window 列表，按时间先后排列；区间内没有可见时段时返回空列表。
+    """
+    coarse_windows_for_targets() 要求输入的 targets 和输出的结果都是列表
+    为了复用这个逻辑，coarse_windows() 将 target 包成单元素列表，再对结果取[0]
     """
     return coarse_windows_for_targets([target], profile, start, end, step_s)[0]
 
@@ -247,18 +263,18 @@ def refine_window(
 
     Returns:
         细化后的 Window：写入新的起止时刻与 refined_step_s，保留原窗口的
-        coarse_step_s、method 与 quality。若区间内找不到可见段，原样返回
+        coarse_step_s、method 与 quality。若找不到相交的可见段，原样返回
         输入窗口，不抛错。
     """
     search_start = max(annual_start, window.start - timedelta(seconds=window.coarse_step_s))
     search_end = min(annual_end, window.end + timedelta(seconds=window.coarse_step_s))
     segments = _scan_segments([target], profile, search_start, search_end, step_s)[0].segments
-    if not segments:
-        return window
     overlapping = [
         seg for seg in segments if seg[0] < window.end and seg[1] > window.start
     ]
-    chosen = max(overlapping, key=lambda seg: (seg[1] - seg[0]).total_seconds()) if overlapping else segments[0]
+    if not overlapping:
+        return window
+    chosen = max(overlapping, key=lambda seg: (seg[1] - seg[0]).total_seconds())
     return Window(
         start=chosen[0],
         end=chosen[1],

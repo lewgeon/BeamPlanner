@@ -8,7 +8,7 @@ from beamplanner_status import ACTIVE, PROFILE_CHANGED, SUPERSEDED
 from ..components import (
     button, csrf_field, empty_state, form, hidden_fields, page_head, status_badge, table,
 )
-from ..format import MISSING, esc, fmt_num, fmt_text, fmt_utc, label_of, mapping_value, record_list, target_label
+from ..format import MISSING, esc, fmt_num, fmt_text, fmt_utc, fmt_utc_interval, label_of, mapping_value, record_list, target_label
 from ..nav import page_url
 
 _INJECTIONS = (
@@ -51,21 +51,24 @@ def _message_list(events: Sequence[Mapping[str, Any]], selected_id: str, workspa
     )
 
 
-def _proposal_table(proposals: Sequence[Mapping[str, Any]], workspace: str, event_rank: str | None, labels: Any) -> str:
+def _proposal_table(proposals: Sequence[Mapping[str, Any]], workspace: str, event_id: str,
+                    event_rank: str | None, labels: Any) -> str:
     rows = []
     for item in proposals:
-        href = page_url(workspace, "proposal", proposal=item.get("id"))
+        href = page_url(workspace, "proposal", proposal=item.get("id"), from_tab="events", from_event=event_id)
         past_status = {SUPERSEDED: "轨道已更新", PROFILE_CHANGED: "设备参数已更新"}.get(item.get("status"))
         state = f'<small>{past_status}</small>' if past_status else ""
         if item.get("ranking_mode") and item["ranking_mode"] != event_rank:
             state += f'<small>{esc(label_of(labels, "ranking", item["ranking_mode"]))}</small>'
         start = fmt_utc(item.get("start_utc"))
         cost = mapping_value(item.get("cost"))
+        utility = item.get("u_value")
+        utility_text = "U 不可用" if utility is None else fmt_num(utility, 3)
         rows.append(
             '<tr><td><a class="op-option" '
             f'href="{href}">{fmt_text(item.get("duration_s"))} s <span aria-hidden="true">↗</span></a>'
             f'<small>{start} UTC</small>{state}</td>'
-            f'<td>{fmt_num(item.get("g_nats"), 3)}</td><td>{fmt_num(item.get("u_value"), 3)}</td>'
+            f'<td>{fmt_num(item.get("g_nats"), 3)}</td><td>{utility_text}</td>'
             f'<td>{fmt_num(cost.get("energy_kwh"), 2)}</td></tr>'
         )
     if not rows:
@@ -74,9 +77,56 @@ def _proposal_table(proposals: Sequence[Mapping[str, Any]], workspace: str, even
         (("积分时长", "left"), ("G / nats", "right"), ("效用 U", "right"), ("能耗 / kWh", "right")),
         "".join(rows), caption="候选方案：积分时长、信息增益、效用和合成能耗估计",
     )
-    if any(item.get("g_nats") is None or item.get("u_value") is None for item in proposals):
-        result += '<p class="op-note">收益或效用缺少计算依据时显示「—」。</p>'
+    if any(item.get("g_nats") is None for item in proposals):
+        result += '<p class="op-note">G 缺少计算依据时显示「—」。</p>'
     return result
+
+
+def _source_window(window: Mapping[str, Any], reference: Mapping[str, Any]) -> str:
+    head = '<section class="op-event-section" aria-labelledby="event-source-window"><h3 id="event-source-window">来源名义窗口</h3>'
+    if not window:
+        return head + '<p class="op-note">来源未提供名义窗口。</p></section>'
+    interval = fmt_utc_interval(window.get("start_utc"), window.get("end_utc"), timespec="seconds")
+    elevation = fmt_num(window.get("max_elevation_deg"), 1)
+    distance = fmt_num(window.get("distance_au"), 3)
+    latitude = fmt_text(reference.get("latitude_deg"))
+    longitude = fmt_text(reference.get("longitude_deg"))
+    altitude = fmt_text(reference.get("altitude_m"))
+    site = f"纬度 {latitude} °，经度 {longitude} °，海拔 {altitude} m" if reference else "来源未提供参考站址"
+    return (
+        head + '<dl class="op-event-meta">'
+        f'<div class="op-event-wide"><dt>时段（UTC）</dt><dd>{interval}</dd></div>'
+        f'<div class="op-event-wide"><dt>参考站址</dt><dd>{site}</dd></div>'
+        f'<div><dt>参考站最大仰角</dt><dd>{elevation}{"°" if elevation != MISSING else ""}</dd></div>'
+        f'<div><dt>参考站最近距离</dt><dd>{distance}{" AU" if distance != MISSING else ""}</dd></div>'
+        '</dl></section>'
+    )
+
+
+def _station_assessment(event: Mapping[str, Any], payload: Mapping[str, Any], has_candidates: bool,
+                        station_match: bool | None, labels: Any) -> str:
+    note = payload.get("assessment_note")
+    profile_version = payload.get("profile_version")
+    if event.get("status") == SUPERSEDED:
+        state = "历史评估" if profile_version else "未评估"
+    elif has_candidates:
+        state = "已生成候选方案"
+    elif note:
+        state = "未生成候选方案"
+    else:
+        state = "暂无评估记录"
+    feasibility = status_badge(event.get("feasibility_status") or "", labels=labels) if profile_version or has_candidates else ""
+    site_relation = {True: "参考站址与当前站址一致", False: "参考站址与当前站址不同", None: "站址关系未核对"}[station_match]
+    return (
+        '<section class="op-event-section" aria-labelledby="event-assessment"><h3 id="event-assessment">本站评估</h3>'
+        f'<div class="op-event-outcome"><strong>{state}</strong>'
+        + feasibility
+        + (f'<span class="op-note">设备配置 {fmt_text(profile_version)}</span>' if profile_version else "")
+        + '</div>'
+        + (f'<p class="op-note">{site_relation}</p>' if payload.get("nominal_window") else "")
+        + (f'<p class="op-note">{esc(note)}</p>' if note else "")
+        + '</section>'
+    )
 
 
 def render_inspector(ctx: Mapping[str, Any]) -> str:
@@ -106,34 +156,21 @@ def render_inspector(ctx: Mapping[str, Any]) -> str:
         ("排序依据", fmt_text(rank)),
     ]
     metadata = "".join(f"<div><dt>{name}</dt><dd>{value}</dd></div>" for name, value in meta)
-    window_html = ""
-    if window:
-        elevation = fmt_num(window.get("max_elevation_deg"), 1)
-        distance = fmt_num(window.get("distance_au"), 3)
-        window_html = (
-            '<dl class="op-event-meta">'
-            f'<div><dt>名义窗口（UTC）</dt><dd>{fmt_utc(window.get("start_utc"))} ~ {fmt_utc(window.get("end_utc"))}</dd></div>'
-            f'<div><dt>最大仰角</dt><dd>{elevation}{"°" if elevation != MISSING else ""}</dd></div>'
-            f'<div><dt>最近距离</dt><dd>{distance}{" AU" if distance != MISSING else ""}</dd></div>'
-            '</dl>'
-        )
-    assessment = payload.get("assessment_note")
     archive_html = ""
     if archived:
         archive_html = (
             f'<details class="op-details"><summary>历史方案 · {len(archived)}</summary>'
-            + _proposal_table(archived, workspace, event_rank, labels) + '</details>'
+            + _proposal_table(archived, workspace, event_id, event_rank, labels) + '</details>'
         )
     return (
         '<section class="op-inspector" id="sec-selected" aria-labelledby="selected-title">'
         f'<p class="op-type">{esc(_event_type(selected))}{" · 合成数据" if synthetic else ""}</p>'
-        f'<div class="op-inspector-title"><h2 id="selected-title">{esc(_target_name(selected))}</h2>'
-        + status_badge(selected.get("feasibility_status") or "", labels=labels)
-        + f'</div><dl class="op-event-meta">{metadata}</dl>'
-        + window_html
+        f'<div class="op-inspector-title"><h2 id="selected-title">{esc(_target_name(selected))}</h2></div>'
+        f'<dl class="op-event-meta">{metadata}</dl>'
+        + _source_window(window, mapping_value(payload.get("reference_station")))
+        + _station_assessment(selected, payload, bool(candidates), ctx.get("event_station_match"), labels)
         + f'<h3>候选观测方案 <small>{len(candidates)}</small></h3>'
-        + (f'<p class="op-note">{esc(assessment)}</p>' if assessment else "")
-        + _proposal_table(candidates, workspace, event_rank, labels)
+        + _proposal_table(candidates, workspace, event_id, event_rank, labels)
         + archive_html
         + '<details class="op-details"><summary>事件记录</summary><dl class="op-record">'
         f'<div><dt>事件标识</dt><dd>{fmt_text(event_id)}</dd></div>'
@@ -166,7 +203,8 @@ def render_inbox(ctx: Mapping[str, Any]) -> str:
     selected = mapping_value(ctx.get("selected_event"))
     workspace = ctx["workspace"]["id"]
     return (
-        f'<div class="op-inbox" id="event-inbox" data-event="{esc(selected.get("id"))}">'
+        f'<div class="op-inbox" id="event-inbox" data-event="{esc(selected.get("id"))}" '
+        f'data-events-return="{page_url(workspace, "events", event=selected.get("id"))}">'
         + _message_list(events, selected.get("id") or "", workspace)
         + render_inspector(ctx) + '</div>'
     )

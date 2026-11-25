@@ -6,8 +6,9 @@ from concurrent.futures import ThreadPoolExecutor
 import sqlite3
 from threading import Barrier
 import unittest
+from unittest.mock import patch
 
-from tests.support import TempV2
+from tests.support import PLANNING_FIXTURE_TIME, TempV2
 
 from app.equipment_edit import save_equipment_edit
 from app.equipment_fields import FIELDS, can_edit_equipment
@@ -52,6 +53,7 @@ class EquipmentFieldTests(unittest.TestCase):
 
 class EquipmentSaveTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch("beamplanner.schedule.utcnow", return_value=PLANNING_FIXTURE_TIME))
         self.temp = TempV2(target_count=2)
         self.settings = self.temp.settings
         self.workspace = self.temp.workspace
