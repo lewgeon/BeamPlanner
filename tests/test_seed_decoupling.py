@@ -46,7 +46,7 @@ class SeedDecouplingTests(unittest.TestCase):
     def test_demo_loader_defaults_to_separate_database(self) -> None:
         self.assertEqual(project_path(DEMO_DB_PATH), ROOT / "data" / "demo.db")
         self.assertEqual(DEMO_WORKSPACE_ID, "ws-station")
-        for name in ("seed_demo.py", "prepare_demo_workspace.py", "demo_inject_target.py"):
+        for name in ("demo_scenario.py",):
             source = (ROOT / "scripts" / name).read_text(encoding="utf8")
             self.assertIn('"--db", default=DEMO_DB_PATH', source)
             self.assertIn('"--workspace", default=DEMO_WORKSPACE_ID', source)
@@ -71,9 +71,9 @@ class SeedDecouplingTests(unittest.TestCase):
         directory = Path(tempfile.mkdtemp(prefix="beamplanner-seed-"))
         self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
         db_path = directory / "seed.db"
-        script = ROOT / "scripts" / "seed_demo.py"
+        script = ROOT / "scripts" / "demo_scenario.py"
         env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
-        common = [sys.executable, str(script), "--db", str(db_path), "--targets", "0", "--no-catalog"]
+        common = [sys.executable, str(script), "empty", "--db", str(db_path)]
         created = subprocess.run(common + ["--username", "demo-ops"], capture_output=True, encoding="utf-8", env=env)
         self.assertEqual(created.returncode, 0, created.stdout + created.stderr)
         duplicate = subprocess.run(common + ["--username", "demo-ops"], capture_output=True, encoding="utf-8", env=env)
