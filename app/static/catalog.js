@@ -43,6 +43,7 @@
     const chart = document.getElementById("catalog-chart");
     if (chart) {
       const series = JSON.parse(chart.dataset.series);
+      const scheduled = new Set(JSON.parse(chart.dataset.scheduled));
       const first = Date.parse(chart.dataset.start + "T00:00:00Z");
       const dayMs = 86400000;
       const secondsPerDay = 86400;
@@ -77,7 +78,8 @@
         highlight.style.width = (width - 2 * pad) / chart.width * 100 + "%";
         highlight.style.height = (end - start) / secondsPerDay * 100 + "%";
         highlight.hidden = false;
-        tooltip.show(isoDay(day) + " UTC", text, box.left + (day + .5) * box.width / series.length,
+        const heading = isoDay(day) + " UTC" + (scheduled.has(day) ? " · 有已排观测" : "");
+        tooltip.show(heading, text, box.left + (day + .5) * box.width / series.length,
           box.top + top * box.height);
       }
       function hide() {
@@ -87,7 +89,8 @@
       function inspect(day) {
         const windows = series[day];
         const text = windows.map(interval).join(" · ");
-        live.textContent = isoDay(day) + " UTC，" + (text || "当天没有可见窗口");
+        live.textContent = isoDay(day) + " UTC，" + (text || "当天没有可见窗口")
+          + (scheduled.has(day) ? "，有已排观测" : "");
         if (windows.length) show(day, windows[0], text);
         else hide();
       }
@@ -190,12 +193,14 @@
     const notice = document.querySelector(".content__inner > .flash");
     let listeners = new AbortController();
     setupBrowserView(listeners.signal);
+    if (document.querySelector(".planning-panel")) return;
     navigateBrowser = BeamLocalNav.bind({
       links: "#catalog-browser a",
       forms: "#catalog-browser form",
       region: "#catalog-browser",
       accepts(url) {
         const query = url.searchParams;
+        if (query.get("view") === "proposals" && query.get("target") && query.get("day")) return false;
         return url.pathname === "/" && (url.search === initial.search ||
           (query.get("tab") === "catalog" && query.get("workspace") === workspace && query.get("catalog") === catalogue));
       },
@@ -219,12 +224,7 @@
           if (notice) notice.hidden = url.search !== initial.search;
         };
       },
-      after({trigger}) {
-        if (trigger?.matches(".cat-plan-link")) {
-          const results = document.getElementById("catalog-results");
-          results.focus({preventScroll:true});
-          results.scrollIntoView({block:"start"});
-        }
+      after() {
         document.querySelector(".cat-date-picker input[aria-invalid]")?.focus({preventScroll:true});
       },
     });

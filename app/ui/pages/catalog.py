@@ -8,16 +8,16 @@ from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Mapping, Sequence
 
-from beamplanner_status import FEASIBILITY_URGENCY, INFORMATION_NEEDED, KNOWN, UTILITY
-from ..components import button, csrf_field, empty_state, form, hidden_fields, page_head, table, td
-from ..format import MISSING, esc, fmt_num, fmt_text, fmt_utc, label_of, parse_iso_utc, target_label, utc_interval
+from beamplanner_status import KIND_PROPOSAL, KIND_TASK, KNOWN
+from ..components import button, csrf_field, empty_state, form, hidden_fields, page_head, quality_label, table, td
+from ..format import MISSING, esc, fmt_num, fmt_text, fmt_utc, mapping_value, parse_iso_utc, target_label, utc_interval
 from ..nav import page_url
+from ..planning import panel, query_url, with_background
+from .schedule import proposal_agenda
 
-_TRACKS = {
-    UTILITY: "收益量化",
-    FEASIBILITY_URGENCY: "可行性与紧迫性",
-    INFORMATION_NEEDED: "待补信息",
-}
+_PROPOSAL_HEADERS = tuple((label, "left") for label in (
+    "观测时段（UTC）", "时长 / s", "日程", "预测质量", "G / nats", "效用 U", "窗口排序依据",
+))
 _PAGE_SIZE = 10
 _WINDOW_PAGE_SIZE = 40
 _DAYS_IN_COMMON_YEAR = 365
@@ -123,7 +123,8 @@ def _segments(windows: Sequence[Mapping[str, Any]], first: date, last: date) -> 
 
 
 def _chart(params: Mapping[str, Any], span: tuple[date, date],
-           months: Sequence[date], windows: Sequence[Mapping[str, Any]], dates: set[date]) -> str:
+           months: Sequence[date], windows: Sequence[Mapping[str, Any]], dates: set[date],
+           scheduled: Mapping[date, int]) -> str:
     target = params["target"]
     month_by_key = {value.strftime("%Y-%m"): value for value in months}
     month = month_by_key.get(params["chart_month"])
@@ -165,6 +166,20 @@ def _chart(params: Mapping[str, Any], span: tuple[date, date],
                     for hour in (0, 6, 12, 18, 24))
     series = _segments(windows, first, last)
     data = [series.get(first + timedelta(days=offset), []) for offset in range((last - first).days + 1)]
+    counts = [(day, count) for day, count in sorted(scheduled.items()) if first <= day <= last]
+    occupied = "[" + ",".join(str((day - first).days) for day, _ in counts) + "]"
+    agenda = ""
+    if counts:
+        markers = "".join(
+            f'<i style="--at:{((day - first).days + .5) / len(data):.6%}"></i>' for day, _ in counts
+        )
+        links = "".join(
+            f'<a href="{_catalog_link(params, mode="day", day=day, target=None, chart_month=None, view=None, q=None)}"'
+            f' aria-label="{day}，{count} 项已排观测">{day:%m-%d}</a>' for day, count in counts
+        )
+        agenda = (f'<div class="cat-scheduled-marker-row" aria-hidden="true">{markers}</div>'
+                  '<details class="cat-scheduled-dates"><summary>已排观测日期'
+                  f' · {len(counts)} 天</summary><div>{links}</div></details>')
     active_year = ' aria-current="true"' if month is None else ''
     active_month = ' aria-current="true"' if month else ''
     return (
@@ -177,16 +192,16 @@ def _chart(params: Mapping[str, Any], span: tuple[date, date],
         + f'</div><canvas id="catalog-chart" data-focus-key="window-chart" width="1095" height="192" tabindex="0" role="img" '
         f'aria-label="{first} 至 {last} 日内可见窗口图" aria-describedby="cat-chart-keys" '
         f'data-start="{first}" data-month-url="{month_href if month is None else ""}" '
-        f'data-series="{esc(json.dumps(data, separators=(",", ":")))}"></canvas>'
+        f'data-series="{esc(json.dumps(data, separators=(",", ":")))}" data-scheduled="{occupied}"></canvas>'
         f'<div aria-hidden="true">{ticks}</div><div class="cat-chart-highlight" hidden></div></div></div>'
         '<p class="visually-hidden" id="cat-chart-keys">用左右方向键查看日期与时段。全年视图按 Enter 查看对应月份。</p>'
-        '<p class="visually-hidden" id="cat-chart-live" aria-live="polite"></p></div>'
+        '<p class="visually-hidden" id="cat-chart-live" aria-live="polite"></p>' + agenda + '</div>'
     )
 
 
-def _plan_link(params: Mapping[str, Any], target: str, day: date, text: str, label: str) -> str:
-    href = _catalog_link(params, target=target, day=day, view="proposals", page=None, track=None)
-    return f'<a class="cat-plan-link" href="{href}#catalog-results" aria-label="{esc(label)}">{text}</a>'
+def _plan_button(target: str, day: date, text: str, label: str) -> str:
+    return (f'<button class="cat-plan-link" type="submit" form="catalog-day-plan" name="plan"'
+            f' value="{esc(f"{day}:{target}")}" aria-label="{esc(label)}">{text}</button>')
 
 
 def _target_browser(ctx: Mapping[str, Any], params: Mapping[str, Any], span: tuple[date, date],
@@ -222,11 +237,18 @@ def _target_browser(ctx: Mapping[str, Any], params: Mapping[str, Any], span: tup
     selected = sorted((item for item in windows if item["target_id"] == target),
                       key=lambda item: parse_iso_utc(item["start_utc"]))
     duration = (span[1] - span[0]).days + 1
+    scheduled: Counter = Counter()
+    for (start, end), _, entry in ctx.get("catalog_agenda", ()):
+        if entry["kind"] not in {KIND_TASK, KIND_PROPOSAL}:
+            continue
+        first = max(start.date(), span[0])
+        last = min((end - timedelta(microseconds=1)).date(), span[1])
+        scheduled.update(first + timedelta(days=offset) for offset in range((last - first).days + 1))
     rows = []
     for item in selected:
         covered = _segments([item], *span)
-        actions = "<br>".join(_plan_link(params, target, day, "规划该日" if len(covered) == 1 else f"规划 {day:%m-%d}",
-                                         f"规划 {day} 的 {names[target]}") for day in covered)
+        actions = "<br>".join(_plan_button(target, day, "规划该日" if len(covered) == 1 else f"规划 {day:%m-%d}",
+                                           f"规划 {day} 的 {names[target]}") for day in covered)
         rows.append(f'<tr>{td(_window_period(item), mono=True)}<td>{actions}</td></tr>')
     listing = table((("粗筛窗口（UTC）", "left"), ("方案", "right")), "".join(rows))
     listing = f'<div class="workbench-readout cat-window-table">{listing}</div>'
@@ -240,7 +262,7 @@ def _target_browser(ctx: Mapping[str, Any], params: Mapping[str, Any], span: tup
     return (
         f'<div class="cat-target-layout">{sidebar}<section class="cat-panel"><h2>{esc(names[target])}</h2>'
         f'<div class="cat-target-coverage">{_coverage_summary(dates, duration)}{no_window}</div>'
-        + _chart(params, span, months, selected, dates) + listing + '</section></div>'
+        + _chart(params, span, months, selected, dates, scheduled) + listing + '</section></div>'
     )
 
 
@@ -274,14 +296,17 @@ def _date_browser(ctx: Mapping[str, Any], params: Mapping[str, Any], span: tuple
                 f'<span class="cat-daily-time" style="--at:{end / 86400:.8%}">{_clock(end)}</span>'
                 f'<span class="cat-daily-segment" style="--from:{start / 86400:.8%};--span:{(end - start) / 86400:.8%}" aria-hidden="true"></span>'
             )
-        plan = _plan_link(params, key, day, "规划该目标 →", f"规划 {name}")
+        plan = _plan_button(key, day, "规划该目标 →", f"规划 {name}")
         rows.append(f'<div class="cat-timeline-row"><strong>{esc(name)}</strong><div class="cat-daily-axis">'
                     '<div class="cat-daily-track" aria-hidden="true"></div>' + "".join(bars) + f'</div>{plan}</div>')
     ticks = "".join(f'<span>{value:02d}:00</span>' for value in (0, 6, 12, 18, 24))
     timeline = ('<div class="cat-timeline"><div class="cat-timeline-row cat-axis-guide" aria-hidden="true"><span></span>'
                 f'<div class="cat-axis-labels">{ticks}</div><span></span></div>' + "".join(rows) + '</div>') if rows else ''
+    start = datetime.combine(day, datetime.min.time(), timezone.utc)
+    agenda = proposal_agenda([(occupied, item) for _, occupied, item in ctx.get("catalog_agenda", ())],
+                             bool(ctx.get("catalog_has_schedule")), None, start, start + timedelta(days=1))
     return (picker + f'<section class="cat-panel" id="cat-date-results" data-day="{day}">'
-            f'<h2>{len(rows)} 个可见目标</h2>{timeline}</section>')
+            f'<div class="ops cat-day-agenda">{agenda}</div><h2>{len(rows)} 个可见目标</h2>{timeline}</section>')
 
 
 def _coverage_picker(ctx: Mapping[str, Any], params: Mapping[str, Any], span: tuple[date, date],
@@ -350,37 +375,29 @@ def _year_panel(ctx: Mapping[str, Any], span: tuple[date, date] | None, months: 
     )
 
 
-def _proposal_rows(items: Sequence[Mapping[str, Any]], names: Mapping[str, str],
-                   ctx: Mapping[str, Any], params: Mapping[str, Any], page: int) -> str:
-    rows = []
-    return_query = {key: params[key] for key in ("catalog", "mode", "chart_month", "month", "q", "track", "target", "day")
-                    if params.get(key)}
-    if page > 1:
-        return_query["page"] = page
-    for item in items:
-        target_id = item.get("target_id") or ""
-        href = page_url(params["workspace"], "proposal", proposal=item.get("id"), **return_query)
-        name = target_label(names.get(target_id), target_id)
-        target = f'<td class="cat-target"><a href="{href}">{esc(name)}</a></td>'
-        feasibility = label_of(ctx.get("labels"), "feasibility", item.get("feasibility_status"))
-        if params["track"] in {UTILITY, "all"}:
-            comparison = td(fmt_num(item.get("g_nats"), 4), numeric=True) + td(fmt_num(item.get("u_value"), 4), numeric=True)
-        else:
-            comparison = td(fmt_utc(item.get("expires_at")), mono=True)
-        if params["day"]:
-            reference = item["reference_duration_s"]
-            basis = "几何排序" if reference is None else f"{reference} 秒 U/G"
-            if item["g_status"] != KNOWN:
-                basis += " · G 不可用"
-            elif item["u_value"] is None:
-                basis += " · U 不可用"
-            comparison += td(basis)
-        rows.append(
-            '<tr>' + target + td(_window_period(item, display_day=params["day"]), mono=True)
-            + td(item.get("duration_s"), numeric=True) + comparison + td(feasibility)
-            + f'<td class="cat-open"><a href="{href}" aria-label="查看 {esc(name)} 的方案">查看 →</a></td></tr>'
-        )
-    return "".join(rows)
+def _proposal_row(item: Mapping[str, Any], href: str, availability: Mapping, *,
+                  day: str, name: str = "", in_panel: bool = False) -> str:
+    quality = quality_label(mapping_value(item.get("quality")).get("status"), short=True)
+    if "reference_duration_s" in item:
+        reference = item["reference_duration_s"]
+        basis = f"{reference} 秒档的 U、G" if reference is not None else "距离、仰角"
+    else:
+        basis = "效用 U" if item.get("u_value") is not None else "目标、时长"
+    duration = item.get("duration_s", MISSING)
+    status, reason = availability.get(item["id"], ("", ""))
+    schedule_label = {"scheduled": "已排", "blocked": "冲突", "adjustment": "需调整", "clear": "无重叠"}.get(status, MISSING)
+    period = esc(_window_period(item, display_day=day))
+    target = f'<span class="cat-proposal-name">{esc(name)}</span> ' if name else ""
+    label = f"查看 {esc(name)} 的方案，{period}" if name else f"查看 {duration} 秒方案，{period}"
+    step = ' data-planning-step' if in_panel else ""
+    return (
+        f'<tr><td class="cat-open"><a{step} href="{href}" aria-label="{label}">'
+        f'{target}{period} <span aria-hidden="true">→</span></a></td>'
+        + td(duration)
+        + f'<td><span class="day-plan-status" data-status="{status}" title="{esc(reason)}">{esc(schedule_label)}</span></td>'
+        + td(quality) + td(fmt_num(item.get("g_nats") if item.get("g_status") == KNOWN else None, 4))
+        + td(fmt_num(item.get("u_value"), 4)) + td(basis) + '</tr>'
+    )
 
 
 def _window_rows(items: Sequence[Mapping[str, Any]]) -> str:
@@ -427,7 +444,6 @@ def _chronological(value: Any) -> float:
 
 
 def _results(ctx: Mapping[str, Any], proposals: list, windows: list, params: dict[str, Any]) -> str:
-    # Month links preserve the requested track, including automatic track choice.
     month_link = _catalog_link(params, month=None, day=None, view="windows")
     names = {item.get("target_id"): item.get("target_name") for item in windows}
     q = params["q"]
@@ -443,12 +459,8 @@ def _results(ctx: Mapping[str, Any], proposals: list, windows: list, params: dic
     else:
         first_day = last_day = None
     full_windows = bool(ctx["catalog"].get("coverage", {}).get("full_windows"))
-    tracks: dict[str, list] = {key: [] for key in _TRACKS}
     filtered_proposals = [item for item in proposals
                           if (not target or item["target_id"] == target) and _matches(item, month, q, names)]
-    for item in filtered_proposals:
-        if item.get("ranking_mode") in tracks:
-            tracks[item["ranking_mode"]].append(item)
     filtered_count = len(filtered_proposals)
     filtered_windows = [w for w in windows
                         if (not target or w["target_id"] == target) and _matches(w, "" if full_windows else month, q, names)]
@@ -457,12 +469,9 @@ def _results(ctx: Mapping[str, Any], proposals: list, windows: list, params: dic
         end = datetime.combine(last_day, datetime.max.time(), timezone.utc)
         filtered_windows = [w for w in filtered_windows
                             if parse_iso_utc(w["start_utc"]) <= end and start < parse_iso_utc(w["end_utc"])]
-    requested = params["track"]
-    track = requested if requested in _TRACKS else ("all" if day else next((k for k, v in tracks.items() if v), UTILITY))
     viewing_windows = params["view"] == "windows"
-    params = {**params, "track": track}
     tabs = []
-    for key, label, count in (("proposals", "当天候选方案" if full_windows else "候选方案", filtered_count),
+    for key, label, count in (("proposals", "候选方案", filtered_count),
                               ("windows", "机会窗口", len(filtered_windows))):
         current = ' aria-current="true"' if key == params["view"] else ""
         count_label = "" if key == "proposals" and full_windows and not day else f" <span>{count}</span>"
@@ -470,23 +479,13 @@ def _results(ctx: Mapping[str, Any], proposals: list, windows: list, params: dic
                     f'{label}{count_label}</a>')
     search_fields = {"workspace": params["workspace"], "tab": "catalog", "catalog": params["catalog"],
                      "mode": params["mode"], "chart_month": params["chart_month"], "month": month,
-                     "view": params["view"], "track": track, "target": target, "day": day}
+                     "view": params["view"], "target": target, "day": day}
     search = (f'<form class="cat-search" action="/#catalog-results" method="get">'
               f'{hidden_fields(search_fields)}<input type="search" name="q" value="{esc(q)}" '
               'placeholder="目标名称或编号" aria-label="目标名称或编号"><button data-focus-key="search" type="submit">'
               '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">'
               '<circle cx="8.5" cy="8.5" r="5.5"/><path d="m13 13 4 4"/></svg>'
               '<span class="visually-hidden">搜索目标</span></button></form>')
-    filters = ""
-    if not viewing_windows:
-        choices = []
-        choices_by_track = {"all": "全部", **_TRACKS} if day else _TRACKS
-        for key, label in choices_by_track.items():
-            current = ' aria-current="true"' if track == key else ""
-            count = filtered_count if key == "all" else len(tracks[key])
-            choices.append(f'<a data-focus-key="track-{key}" href="{_catalog_link(params, track=key)}#catalog-results"{current}>'
-                           f'{label} <span>{count}</span></a>')
-        filters = f'<nav class="cat-tracks" aria-label="方案分轨">{"".join(choices)}</nav>'
     clear = ""
     if month or q or day or target:
         suffix = day or month
@@ -501,10 +500,8 @@ def _results(ctx: Mapping[str, Any], proposals: list, windows: list, params: dic
                         + button("生成当天候选方案"))
     if viewing_windows:
         items = sorted(filtered_windows, key=lambda p: _chronological(p.get("start_utc")))
-    elif track == "all":
-        items = filtered_proposals
     else:
-        items = tracks[track]
+        items = filtered_proposals
     page_size = _WINDOW_PAGE_SIZE if viewing_windows and full_windows else _PAGE_SIZE
     n_pages = max(1, (len(items) + page_size - 1) // page_size)
     page = _page_number(ctx.get("page"), n_pages)
@@ -518,12 +515,7 @@ def _results(ctx: Mapping[str, Any], proposals: list, windows: list, params: dic
         body = table(headers, _window_rows(shown), empty_title="没有符合条件的记录",
                      empty_hint="可更换月份、日期或目标。")
     else:
-        comparison = (("G / nats", "right"), ("效用 U", "right")) if track in {UTILITY, "all"} else (("窗口截止（UTC）", "left"),)
-        if day:
-            comparison += (("排序依据", "left"),)
-        headers = (("目标", "left"), ("观测时段（UTC）", "left"), ("时长 / s", "right"),
-                   *comparison, ("可行性", "left"), ("方案", "left"))
-        empty_title, empty_hint = "没有符合条件的记录", "可更换月份、目标名称或查看其他分类。"
+        empty_title, empty_hint = "没有符合条件的记录", "可更换月份或目标名称。"
         if full_windows and not proposals:
             empty_title = "尚无当天候选方案"
             if can_generate:
@@ -532,30 +524,26 @@ def _results(ctx: Mapping[str, Any], proposals: list, windows: list, params: dic
                 empty_hint = "所选日期没有可见窗口。请选择其他日期。"
             else:
                 empty_hint = "选择目标和 UTC 日期后，可在此生成目录方案。事件方案在新目标中心查看。"
-        body = table(headers, _proposal_rows(shown, names, ctx, params, page),
-                     empty_title=empty_title, empty_hint=empty_hint)
+        return_query = {key: params[key] for key in ("catalog", "mode", "chart_month", "month", "q", "target", "day")
+                        if params.get(key)}
+        if page > 1:
+            return_query["page"] = page
+        rows = "".join(
+            _proposal_row(item, page_url(params["workspace"], "proposal", proposal=item["id"], **return_query),
+                          ctx.get("candidate_schedule", {}), day=day,
+                          name=target_label(names.get(item["target_id"]), item["target_id"]))
+            for item in shown
+        )
+        body = '<div class="day-plan-table">' + table(_PROPOSAL_HEADERS, rows,
+                    empty_title=empty_title, empty_hint=empty_hint) + '</div>'
     pager = _pager(params, page, n_pages, len(items)) if items and not browsing_year else ""
-    planned_view = full_windows and params["mode"] and day and selected and not viewing_windows
     heading = '<div class="cat-result-head"><nav class="cat-views" aria-label="记录类别">' + "".join(tabs) + f'</nav>{search}</div>'
-    if planned_view:
-        name = target_label(selected["name"], target)
-        heading = f'<div class="cat-plan-head"><h2>{esc(name)}</h2><time>{day} UTC</time></div><h3>当天候选方案</h3>'
-        if ctx["day"] in selected["dates"]:
-            wait = ctx.get("catalog_wait_days")
-            if wait is None:
-                _, last = _calendar_span(ctx["catalog"]["coverage"])
-                note = f"等待时间未知。目录搜索截至 {last} UTC。"
-            else:
-                note = f"错过所选日，需等待 {wait} 天。"
-            heading += f'<p class="cat-coverage-note">{note}</p>'
-        clear = ""
-    readout = " workbench-readout" if planned_view else ""
     return_url = _catalog_link(params, page=page if page > 1 else None)
     return (
-        f'<section class="cat-results{readout}" id="catalog-results" tabindex="-1" aria-label="目录记录" '
+        f'<section class="cat-results" id="catalog-results" tabindex="-1" aria-label="目录记录" '
         f'data-catalog="{esc(params["catalog"])}" data-month-link="{month_link}" data-month="{esc(month)}" '
         f'data-target="{esc(target)}" data-day="{esc(day)}" data-catalog-return="{return_url}">'
-        + heading + f'<div class="cat-filters">{filters}{generate}{clear}</div>'
+        + heading + f'<div class="cat-filters">{generate}{clear}</div>'
         + body + pager + '</section>'
     )
 
@@ -604,7 +592,7 @@ def _filter_params(ctx: Mapping[str, Any], months: Sequence[date], workspace: st
     day = ctx.get("day")
     default_view = "windows" if ctx["catalog"]["coverage"].get("full_windows") else "proposals"
     view = ctx.get("view")
-    return {"workspace": workspace, "catalog": ctx["catalog"]["id"], "track": ctx.get("track") or "",
+    return {"workspace": workspace, "catalog": ctx["catalog"]["id"],
             "month": month if not day and month in {m.strftime("%Y-%m") for m in months} else "",
             "view": view if view in {"windows", "proposals"} else default_view, "q": str(ctx.get("q") or "").strip(),
             "mode": ctx.get("mode") if ctx.get("mode") in {"target", "day"} else "",
@@ -627,30 +615,74 @@ def render_browser(ctx: Mapping[str, Any], span: tuple[date, date]) -> str:
     mode = params["mode"] or "target"
     params["mode"] = mode
     windows = catalog["opportunities"]
-    target_href = _catalog_link(params, mode="target", day=None, view=None, page=None, track=None, month=None)
+    target_href = _catalog_link(params, mode="target", day=None, view=None, page=None, month=None)
     day_href = _catalog_link(params, mode="day", day=params["day"] if mode == "day" else None,
-                             target=None, chart_month=None, view=None, page=None, track=None, month=None, q=None)
-    if params["view"] == "proposals" and params["day"] and params["target"]:
-        back = _catalog_link(params, target=params["target"] if mode == "target" else None,
-                             view=None, page=None, track=None, month=None, q=None)
-        caption = "目标查询" if mode == "target" else "日期查询"
-        content = f'<a class="cat-back" href="{back}">← 返回{caption}</a>' + _results(ctx, ctx["proposals"], windows, params)
-    else:
-        active = ' aria-current="true"'
-        modes = (f'<nav class="view-tabs cat-modes" aria-label="查询方式"><a href="{target_href}" data-focus-key="mode-target" data-catalog-mode="target"'
-                 f'{active if mode == "target" else ""}>按目标查窗口</a>'
-                 f'<a href="{day_href}" data-focus-key="mode-day" data-catalog-mode="day"{active if mode == "day" else ""}>按日期查窗口</a></nav>')
-        content = modes + (_date_browser(ctx, params, span, windows) if mode == "day"
-                           else _target_browser(ctx, params, span, months, windows))
+                             target=None, chart_month=None, view=None, page=None, month=None, q=None)
+    active = ' aria-current="true"'
+    modes = (f'<nav class="view-tabs cat-modes" aria-label="查询方式"><a href="{target_href}" data-focus-key="mode-target" data-catalog-mode="target"'
+             f'{active if mode == "target" else ""}>按目标查窗口</a>'
+             f'<a href="{day_href}" data-focus-key="mode-day" data-catalog-mode="day"{active if mode == "day" else ""}>按日期查窗口</a></nav>')
+    content = modes + (_date_browser(ctx, params, span, windows) if mode == "day"
+                       else _target_browser(ctx, params, span, months, windows))
+    plan_form = ('<form action="/actions/generate_day_proposals" method="post" id="catalog-day-plan">'
+                 + csrf_field(ctx.get("csrf", ""))
+                 + hidden_fields({key: params[key] for key in ("workspace", "catalog", "mode", "chart_month", "q")})
+                 + '</form><p id="catalog-plan-feedback" role="status" class="flash" hidden></p>')
     return_url = "" if ctx.get("catalog_date_error") else _catalog_link(params)
     return (f'<div id="catalog-browser" data-catalog="{esc(params["catalog"])}" '
-            f'data-catalog-return="{return_url}" tabindex="-1">{content}</div>')
+            f'data-catalog-return="{return_url}" tabindex="-1">{plan_form}{content}</div>')
 
 
 def render_browser_fragment(ctx: Mapping[str, Any]) -> str:
     coverage = ctx["catalog"]["coverage"]
     span = _calendar_span(coverage) if coverage.get("full_windows") else None
     return render_browser(ctx, span) if span else ""
+
+
+def day_plan(ctx: Mapping[str, Any]) -> bool:
+    return bool(ctx.get("catalog_targets") and ctx.get("target") and ctx.get("day")
+                and ctx.get("mode") in {"target", "day"} and ctx.get("view") == "proposals")
+
+
+def render_day_plan(ctx: Mapping[str, Any]) -> str:
+    workspace = ctx["workspace"]["id"]
+    version = ctx["catalog"]["id"]
+    target, day, mode = ctx["target"], ctx["day"], ctx["mode"]
+    month, q = ctx["chart_month"], ctx["q"]
+    name = target_label(ctx["catalog_targets"][target]["name"], target)
+    close = query_url(workspace, version, mode, target, day.isoformat(), chart_month=month, q=q) + "#catalog-browser"
+    plans = ctx["proposals"]
+    if plans:
+        rows = "".join(
+            _proposal_row(item, page_url(workspace, "proposal", proposal=item["id"], mode=mode,
+                                        chart_month=month or None, q=q or None) + "#catalog-browser",
+                          ctx.get("candidate_schedule", {}), day=day.isoformat(), in_panel=True)
+            for item in plans
+        )
+        body = ('<p class="day-plan-scroll-note">横向滑动查看质量、收益与排序依据。</p>'
+                '<div class="day-plan-table" role="region" aria-label="候选方案表格" tabindex="0">'
+                + table(_PROPOSAL_HEADERS, rows, caption="当天候选方案")
+                + '</div>')
+        body += ('<details class="planning-table-notes"><summary>指标说明</summary>'
+                 '<p>信息增益 G 以 nats 计。效用 U 综合收益、紧迫性和设备成本。'
+                 '日程按当前已发布任务判断。需调整的方案仍可生成预览。</p></details>')
+    elif ctx.get("msg") and ctx.get("msg_level") != "info":
+        body = empty_state("没有可用候选方案", "")
+    elif day in ctx["catalog_targets"][target]["dates"]:
+        body = form("/actions/generate_day_proposals", csrf_field(ctx["csrf"])
+                    + hidden_fields({"workspace": workspace, "catalog": version, "target": target,
+                                     "day": day, "mode": mode, "chart_month": month, "q": q})
+                    + button("生成当天候选方案"))
+    else:
+        body = empty_state("所选日期没有可见窗口", "返回目录选择其他日期。")
+    if day in ctx["catalog_targets"][target]["dates"]:
+        wait = ctx["catalog_wait_days"]
+        note = f"下一次可见日期在 {wait} 天后。" if wait is not None else "在此目录的覆盖范围内，当天是最后一个可见日。"
+        body += f'<p class="planning-note">{note}</p>'
+    return panel('<section id="catalog-results">' + body + '</section>',
+                 stage="当天候选方案", context=f"{name} · {day} UTC", close=close,
+                 message=ctx.get("msg", "") if not plans or ctx.get("msg_level") != "info" else "",
+                 level=ctx.get("msg_level", "info"))
 
 
 def render(ctx: Mapping[str, Any]) -> str:
@@ -667,6 +699,11 @@ def render(ctx: Mapping[str, Any]) -> str:
     Returns:
         页面主体的 HTML 片段。
     """
+    if day_plan(ctx):
+        by_date = ctx["mode"] == "day"
+        background = render({**ctx, "view": "", "target": "" if by_date else ctx["target"],
+                             "day": ctx["day"] if by_date else None})
+        return with_background(background, render_day_plan(ctx))
     catalog = ctx.get("catalog") or {}
     workspace = ctx["workspace"]["id"]
     profile = ctx.get("profile") or {}

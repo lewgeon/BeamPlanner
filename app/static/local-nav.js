@@ -147,6 +147,10 @@
       if (accepts(url)) visit(url, true, positions.get(event.state?.beamEntry) || event.state?.beamScroll);
       else if (key(url) !== rendered) location.reload();
     });
+    document.addEventListener("beam:planning-open", event => {
+      if (key(new URL(event.detail)) !== rendered) event.preventDefault();
+      else pending?.abort();
+    });
     window.addEventListener("pagehide", () => pending?.abort());
     return url => visit(url);
   }

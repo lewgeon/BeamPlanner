@@ -213,6 +213,33 @@ a.op-level-3:hover { color: var(--calendar-level-3-text); }
   .op-version-summary { grid-template-columns: minmax(0, 1fr); }
 }
 .op-preview { margin-bottom: 18px; border-top: 3px solid var(--accent) !important; }
+.planning-body .op-preview { border-top: 0 !important; margin: 0; padding: 0; }
+.planning-proposal .op-window { border-top: 0; padding-block: 8px 4px; }
+.planning-proposal .op-decision {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(180px, auto);
+  align-items: center;
+  gap: 8px 24px;
+  margin-top: 24px;
+  border-top: 1px solid var(--line) !important;
+  border-radius: 8px;
+}
+.planning-proposal .op-decision h2 { grid-column: 1/-1; }
+.planning-proposal .op-decision-cost { display: grid; grid-template-columns: repeat(2, max-content); gap: 4px 24px; margin: 0; padding: 0; border: 0; }
+.planning-proposal .op-decision-cost dt { grid-row: 1; margin: 0; }
+.planning-proposal .op-decision-cost dd { grid-row: 2; font-size: 15px; }
+.planning-proposal .op-decision-action p { margin: 8px 0 0; }
+.op-agenda-disclosure .op-note { margin: 0 0 8px; }
+.op-proposal-agenda { list-style: none; padding: 0; }
+.op-proposal-agenda li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 16px; padding-block: 8px; border-bottom: 1px solid var(--line); }
+.op-proposal-agenda li div { display: flex; align-items: baseline; gap: 8px; }
+.op-proposal-agenda li span { color: var(--muted); font-size: 13px; }
+.op-proposal-agenda time { font-variant-numeric: tabular-nums; }
+.op-proposal-agenda .op-agenda-relation { color: var(--accent); }
+@container (max-width: 640px) {
+  .planning-proposal .op-decision { display: block; }
+  .planning-proposal .op-decision-cost { margin-block: 12px; grid-template-columns: repeat(2, minmax(0, max-content)); gap: 4px 12px; }
+}
 .op-outcome { font-size: 14px; }
 .op-diff { margin-top: 14px !important; padding: 0; list-style: none; }
 .op-diff li { display: grid; grid-template-columns: 72px 1fr; gap: 12px; align-items: baseline; border-top: 1px solid var(--line); padding: 10px 0; font-size: 14px; }

@@ -84,7 +84,7 @@ RANKING_LABELS = {
 
 FEASIBILITY_LABELS = {
     QUALIFIED: "有依据满足能力条件",
-    NOMINAL: "仅名义/假设下可能适配",
+    NOMINAL: "需按假设条件观测",
     UNKNOWN: "几何或关键参数不足",
     UNSUPPORTED: "不支持",
 }

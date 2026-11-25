@@ -14,7 +14,9 @@ from tests.support import PLANNING_FIXTURE_TIME, TempV2
 from tests.test_ui_workbench import _Doc
 from tests.http_forms import FormClient
 from app.server import BeamHandler
-from beamplanner_status import BLOCKED, CONFIRMED, FEASIBILITY_URGENCY, KNOWN, QUALIFIED, READY, REJECTED, UTILITY
+from beamplanner_status import (
+    BLOCKED, CONFIRMED, FEASIBILITY_URGENCY, INFORMATION_NEEDED, KNOWN, NOMINAL, QUALIFIED, READY, REJECTED, UTILITY,
+)
 from beamplanner.catalog import CATALOG_WINDOW_EVIDENCE, catalog_target_coverage, catalog_window_trace
 from beamplanner.demo import synthetic_target
 from beamplanner.ephemeris import visibility
@@ -197,8 +199,10 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
         self.assertEqual(status, 303)
         results = _Doc(self.request(location)[2])
         self.assertIn("共 3 条", results.by_id("catalog-results")[0].deep_text())
-        self.assertEqual(next(a for a in results.tags("a") if a.attrs.get("data-focus-key") == "track-all")
-                         .attrs["aria-current"], "true")
+        self.assertFalse(results.by_class("cat-tracks"))
+        legacy = self.request(location.split("#", 1)[0] + "&track=information_needed")[2]
+        self.assertEqual(results.by_id("catalog-results")[0].deep_text(),
+                         _Doc(legacy).by_id("catalog-results")[0].deep_text())
         with session(self.temp.settings.db_path) as db:
             windows = {item["opportunity_id"]: item for item in catalog["opportunities"]}
             proposal = next(item for item in list_proposals(db, self.workspace, catalog["id"])
@@ -231,6 +235,18 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
         self.assertIn("该目录方案未保存计算窗口证据", page)
         self.assertNotIn("方案计算窗口（UTC）", page)
         self.assertIn('<dt class="fields__term">计算窗口最近距离 / AU</dt><dd class="fields__value">—</dd>', page)
+        with session(self.temp.settings.db_path) as db:
+            plans = sorted(list_proposals(db, self.workspace, catalog["id"]), key=lambda plan: plan["duration_s"])
+            for plan, (mode, utility) in zip(plans, ((INFORMATION_NEEDED, 0.6), (FEASIBILITY_URGENCY, None), (UTILITY, 0.1)),
+                                             strict=True):
+                db.execute("UPDATE proposals SET ranking_mode=?, u_value=? WHERE id=?", (mode, utility, plan["id"]))
+            legacy_coverage = {**catalog["coverage"], "full_windows": False}
+            db.execute("UPDATE catalog_versions SET coverage=? WHERE id=?", (json.dumps(legacy_coverage), catalog["id"]))
+        legacy = _Doc(self.request("/?" + urlencode({"tab": "catalog", "catalog": catalog["id"], "view": "proposals"}))[2])
+        records = legacy.by_id("catalog-results")[0]
+        ids = [parse_qs(urlsplit(a.attrs["href"]).query)["proposal"][0] for a in records.walk()
+               if a.tag == "a" and "proposal=" in a.attrs["href"]]
+        self.assertEqual(ids, [plans[0]["id"], plans[2]["id"], plans[1]["id"]])
 
     def test_event_proposal_details_show_source_and_preparation_on_either_side_of_window_start(self):
         with session(self.temp.settings.db_path) as db:
@@ -323,17 +339,36 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
                    "target": target_id, "day": day, "mode": "day", "view": "proposals"}
         _, _, selected = self.request("/?" + urlencode(filters))
         self.assertNotIn("tab=proposal", selected)
-        generate = next(f for f in _Doc(selected).tags("form") if f.attrs.get("action") == action)
+        fragment_headers = {"X-Beam-Planning": "1"}
+        status, _, fragment = self.request("/?" + urlencode(filters), headers=fragment_headers)
+        self.assertEqual(status, 200)
+        self.assertIn(fragment, selected)
+        self.assertFalse(_Doc(fragment).by_id("catalog-browser"))
+        self.assertEqual(self.request("/?tab=schedule", headers=fragment_headers)[0], 204)
+        self.assertEqual(self.request("/?" + urlencode({**filters, "workspace": "other"}), headers=fragment_headers)[0], 403)
+        date_url = "/?" + urlencode({"tab": "catalog", "mode": "day", "day": day})
+        directory = _Doc(self.request(date_url)[2])
+        generate = directory.by_id("catalog-day-plan")[0]
+        self.assertEqual(generate.attrs["action"], action)
         fields = {n.attrs["name"]: n.attrs["value"] for n in generate.walk() if n.tag == "input"}
-        self.assertEqual(fields["day"], day)
+        selecting = next(n for n in directory.tags("button") if n.attrs.get("value") == f"{day}:{target_id}")
+        fields[selecting.attrs["name"]] = selecting.attrs["value"]
         with session(self.temp.settings.db_path) as db:
             self.assertEqual(list_proposals(db, self.workspace, catalog["id"]), original)
         status, redirect, _ = self.request(action, fields)
         self.assertEqual(status, 303)
         self.assertIn("view=proposals", redirect)
         _, _, results = self.request(redirect)
-        links = [a.attrs["href"] for a in _Doc(results).by_class("cat-open")[0].walk() if a.tag == "a"]
-        self.assertEqual(len(links), 1)
+        pane = _Doc(results).tags("dialog")[0]
+        links = [a.attrs["href"] for a in pane.walk() if a.tag == "a" and "tab=proposal" in a.attrs["href"]]
+        self.assertEqual(len(links), 6)
+        legacy_results = _Doc(self.request("/?" + urlencode({**filters, "mode": "", "track": "utility"}))[2])
+        legacy_table = legacy_results.by_id("catalog-results")[0]
+        self.assertEqual([n.deep_text() for n in legacy_table.walk() if n.tag == "th"],
+                         [n.deep_text() for n in pane.walk() if n.tag == "th"])
+        self.assertEqual(len([n for n in legacy_table.walk() if n.tag == "a" and "tab=proposal" in n.attrs["href"]]), 6)
+        self.assertNotIn("生成当天候选方案", pane.deep_text())
+        self.assertFalse(any(n.attrs.get("class") == "cat-tracks" for n in pane.walk()))
         detail = links[0]
         proposal_id = parse_qs(urlsplit(detail).query)["proposal"][0]
         with session(self.temp.settings.db_path) as db:
@@ -349,13 +384,22 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
         status, _, page = self.request(detail)
         self.assertEqual(status, 200)
         self.assertIn("2027-01-15 23:00:00", page)
-        self.assertIn("view=proposals", _Doc(page).by_class("op-back")[0].attrs["href"])
-        status, preview_url, _ = self.request("/actions/preview", {
-            "workspace": self.workspace, "csrf": fields["csrf"], "proposal_id": proposal_id,
-        })
+        detail_doc = _Doc(page)
+        self.assertIn("view=proposals", detail_doc.by_class("planning-back")[0].attrs["href"])
+        close = parse_qs(urlsplit(detail_doc.by_class("planning-close")[0].attrs["href"]).query)
+        self.assertEqual(close["day"], [day])
+        self.assertEqual(close["mode"], ["day"])
+        self.assertNotIn("target", close)
+        preview_form = next(f for f in detail_doc.tags("form") if f.attrs.get("action") == "/actions/preview")
+        preview_fields = {n.attrs["name"]: n.attrs["value"] for n in preview_form.walk() if n.tag == "input"}
+        status, preview_url, _ = self.request("/actions/preview", preview_fields)
         self.assertEqual(status, 303)
         preview_id = parse_qs(urlsplit(preview_url).query)["preview"][0]
-        self.assertIn("日程变更预览", self.request(preview_url)[2])
+        self.assertEqual(parse_qs(urlsplit(preview_url).query)["tab"], ["proposal"])
+        review = _Doc(self.request(preview_url)[2])
+        self.assertIn("日程变更预览", review.tags("dialog")[0].deep_text())
+        self.assertTrue(review.by_id("catalog-browser"))
+        self.assertFalse(review.by_id("schedule-view"))
         self.assertEqual(self.request(action, fields)[0], 303)
         with session(self.temp.settings.db_path) as db:
             self.assertEqual(list_proposals(db, self.workspace, catalog["id"], target_id=target_id,
@@ -372,10 +416,24 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
                                for n in range(365) if first + timedelta(days=n) not in entry["dates"])
             original = list_proposals(db, self.workspace, catalog["id"])
         filters = {"workspace": self.workspace, "catalog": catalog["id"], "target": target, "day": day.isoformat()}
+        fields = {"workspace": self.workspace, "catalog": catalog["id"], "mode": "day", "csrf": self.csrf_at("/")}
+        for value, message in (
+            ("2027-01-16", "规划请求格式不正确，请从年度目录重新选择"),
+            (f":{target}", "请选择要规划的 UTC 日期"),
+            ("2027-01-16:", "请选择要规划的目标"),
+            (f"2027-02-30:{target}", "规划请求格式不正确，请从年度目录重新选择"),
+        ):
+            with self.subTest(plan=value):
+                status, location, _ = self.request("/actions/generate_day_proposals", {**fields, "plan": value})
+                self.assertEqual(status, 303)
+                result = parse_qs(urlsplit(location).query)
+                self.assertEqual(result["msg"], [message])
+                self.assertEqual(result["msg_level"], ["error"])
+                self.assertIn(message, self.request(location)[2])
         status, _, page = self.request("/?" + urlencode(filters))
         self.assertEqual(status, 200)
         self.assertIn("所选日期没有可见窗口", page)
-        self.assertNotIn("/actions/generate_day_proposals", page)
+        self.assertFalse(any(button.attrs.get("value") == f"{day}:{target}" for button in _Doc(page).tags("button")))
         status, location, _ = self.request("/actions/generate_day_proposals", {**filters, "csrf": self.csrf_at("/")})
         self.assertEqual(status, 303)
         self.assertEqual(parse_qs(urlsplit(location).query)["msg_level"], ["error"])
@@ -683,10 +741,10 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
         decision = detail.by_class("op-decision")[0]
         self.assertIn("方案已在当前日程中", decision.deep_text())
         self.assertIn("disabled", next(n for n in decision.walk() if n.tag == "button").attrs)
-        link = next(n.attrs["href"] for n in decision.walk() if n.tag == "a")
-        self.assertEqual(parse_qs(urlsplit(link).query)["version"], [version])
-        self.assertEqual(urlsplit(link).fragment, "day-2027-03-12")
-        self.assertEqual(len(_Doc(self.request(link)[2]).by_id("day-2027-03-12")), 1)
+        agenda = detail.by_class("op-agenda-disclosure")[0]
+        self.assertIn("2027-03-12 UTC", agenda.deep_text())
+        self.assertEqual(agenda.deep_text().count("本方案"), 1)
+        self.assertFalse(any(n.tag == "a" for n in agenda.walk()))
 
         with session(self.temp.settings.db_path) as db:
             current = latest_schedule(db, self.workspace)
@@ -716,6 +774,65 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
         self.assertIn("确认标识已用于其他预览", parse_qs(urlsplit(rejected).query)["msg"][0])
         with session(self.temp.settings.db_path) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM decisions").fetchone()[0], 1)
+
+    def test_preview_keeps_selected_event_and_historical_schedule_source(self):
+        event_candidate = self._event_candidate("tgt-2027-qb2")
+        self.assertEqual(event_candidate["feasibility_status"], NOMINAL)
+        event_params = {"tab": "events", "event": event_candidate["event_id"]}
+        events = _Doc(self.request("/?" + urlencode(event_params))[2])
+        self.assertIn("需按假设条件观测", events.by_id("sec-selected")[0].deep_text())
+
+        def link_to(doc, key, label=None):
+            return next(a.attrs["href"] for a in doc.tags("a")
+                        if key in a.attrs["href"] and (label is None or a.text().strip() == label))
+
+        def form_fields(doc, action):
+            form = next(f for f in doc.tags("form") if f.attrs.get("action") == "/actions/" + action)
+            return {n.attrs["name"]: n.attrs.get("value", "") for n in form.walk() if n.tag == "input"}
+
+        def assert_return(doc, label, expected):
+            close = link_to(doc, "tab=", label)
+            query = parse_qs(urlsplit(close).query)
+            self.assertEqual({key: query[key][0] for key in expected}, expected)
+            self.assertEqual(self.request(close)[0], 200)
+
+        def open_review(href, label, expected):
+            detail = _Doc(self.request(href)[2])
+            self.assertIn("能力适配", detail.text())
+            self.assertIn("预测质量与成本", detail.text())
+            self.assertIn("需按假设条件观测", detail.text())
+            self.assertNotIn("仅名义/假设下可能适配", detail.text())
+            status, review_url, _ = self.request("/actions/preview", form_fields(detail, "preview"))
+            self.assertEqual(status, 303)
+            review = _Doc(self.request(review_url)[2])
+            assert_return(review, label, expected)
+            return review
+
+        with session(self.temp.settings.db_path) as db:
+            initial_schedule = latest_schedule(db, self.workspace)
+        event_detail = link_to(events, "proposal=" + event_candidate["id"])
+        event_review = open_review(event_detail, "返回巡天事件", event_params)
+        _, rejected, _ = self.request("/actions/reject", form_fields(event_review, "reject"))
+        assert_return(_Doc(self.request(rejected)[2]), "返回巡天事件", event_params)
+        event_review = open_review(event_detail, "返回巡天事件", event_params)
+        _, published, _ = self.request("/actions/confirm", form_fields(event_review, "confirm"))
+        published_params = parse_qs(urlsplit(published).query)
+        self.assertEqual(published_params["from_event"], [event_candidate["event_id"]])
+        assert_return(_Doc(self.request(published)[2]), "返回巡天事件", event_params)
+        history = {"tab": "schedule", "version": published_params["version"][0], "agenda_day": "2027-04-02",
+                   "agenda_year": "2027", "agenda_layout": "matrix"}
+        with session(self.temp.settings.db_path) as db:
+            insert_schedule_version(db, {**initial_schedule, "id": "schedule-return-replacement",
+                                        "base_version_id": history["version"], "idempotency_key": None,
+                                        "created_at": PLANNING_FIXTURE_TIME.isoformat()})
+        agenda = _Doc(self.request("/?" + urlencode(history))[2])
+        historical_detail = link_to(agenda, "proposal=" + event_candidate["id"])
+        schedule_review = open_review(historical_detail, "返回设备日程", history)
+        _, rejected, _ = self.request("/actions/reject", form_fields(schedule_review, "reject"))
+        assert_return(_Doc(self.request(rejected)[2]), "返回设备日程", history)
+        schedule_review = open_review(historical_detail, "返回设备日程", history)
+        _, published, _ = self.request("/actions/confirm", form_fields(schedule_review, "confirm"))
+        assert_return(_Doc(self.request(published)[2]), "返回设备日程", history)
 
     def test_preview_feedback_distinguishes_scheduled_work_lock_and_outage(self):
         fields = {"workspace": self.workspace, "csrf": self.csrf_at("/")}
@@ -907,13 +1024,14 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
         status, rejected_url, _ = self.request("/actions/reject", fields)
         self.assertEqual(status, 303)
         result = parse_qs(urlsplit(rejected_url).query)
-        self.assertNotIn("msg", result)
-        self.assertEqual(result["preview"], [preview_id])
-        page = _Doc(self.request(rejected_url)[2])
         outcome = "已拒绝此次变更，未发布新的日程版本。"
-        self.assertEqual(page.by_class("op-outcome")[0].deep_text(), outcome)
-        self.assertEqual(page.by_id("schedule-view")[0].attrs["data-version"], base["id"])
-        self.assertEqual(len([row for row in page.by_class("op-task") if row.children[0].deep_text() == "合作观测 <A>"]), 3)
+        self.assertEqual(result["msg"], [outcome])
+        self.assertEqual(result["tab"], ["proposal"])
+        self.assertEqual(result["proposal"], [candidate["id"]])
+        self.assertNotIn("preview", result)
+        page = _Doc(self.request(rejected_url)[2])
+        self.assertEqual([message.deep_text() for message in page.by_class("flash")], [outcome])
+        self.assertFalse(page.by_id("schedule-view"))
         self.assertFalse(page.by_class("op-review-actions"))
         for previous_url in (preview_url, expired_url):
             status, _, original_html = self.request(previous_url)

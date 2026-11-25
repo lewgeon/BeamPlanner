@@ -73,6 +73,16 @@ def _occupied_interval(integration: Interval, setup_seconds: int) -> Interval:
     return preparation_start(integration[0], setup_seconds), integration[1]
 
 
+def schedule_item_timing(item: dict[str, Any]) -> tuple[Interval, Interval, str | None]:
+    """Return recorded time, equipment occupancy, and any invalid preparation field."""
+    integration = _interval(item)
+    if item["kind"] in {KIND_TASK, KIND_PROPOSAL}:
+        invalid = invalid_setup_field(item)
+        setup_seconds = item["setup_seconds"] if invalid is None else 0
+        return integration, _occupied_interval(integration, setup_seconds), invalid
+    return integration, integration, None
+
+
 def _blocks_observation(item: dict[str, Any]) -> bool:
     return item["kind"] == KIND_OUTAGE or (item["kind"] == KIND_RESERVATION and item["locked"])
 
@@ -96,16 +106,46 @@ def _reservation_conflict(integration: Interval, occupied: Interval, item: dict[
     return "setup_overlap", "准备时段" + message
 
 
+def _removal_reason(item: dict[str, Any], integration: Interval, max_duration: int) -> str | None:
+    if item.get("locked") or item["kind"] not in {KIND_TASK, KIND_PROPOSAL}:
+        return None
+    start, end = _interval(item)
+    if (end - start).total_seconds() > max_duration:
+        return f"超过当前设备连续观测上限 {max_duration} 秒，确认后移除该可调整任务"
+    if item["kind"] == KIND_TASK and _overlap(integration, (start, end)):
+        return "与候选方案冲突，确认后移除该可调整任务"
+    return None
+
+
+def proposal_schedule_status(proposal: dict[str, Any], items: list[dict[str, Any]],
+                             max_duration: int) -> tuple[str, str]:
+    """Explain this proposal's relation to the published schedule without writing a preview."""
+    if any(item.get("proposal_id") == proposal["id"] for item in items):
+        return "scheduled", "本方案已在当前日程中。"
+    integration = _interval(proposal)
+    occupied = _occupied_interval(integration, proposal["setup_seconds"])
+    adjustment = False
+    for item in items:
+        if _blocks_observation(item) and (conflict := _reservation_conflict(integration, occupied, item)):
+            return "blocked", conflict[1] + "。"
+        if _removal_reason(item, integration, max_duration):
+            adjustment = True
+        elif item["kind"] in {KIND_TASK, KIND_PROPOSAL} and _overlap(occupied, schedule_item_timing(item)[1]):
+            return "blocked", f"设备占用与「{_task_label(item)}」重叠。"
+    if adjustment:
+        return "adjustment", "预览会列出拟移除的可调整任务。"
+    return "clear", "与当前已发布任务的设备占用无重叠。"
+
+
 def validate_items(items: list[dict[str, Any]], profile: dict[str, Any]) -> dict[str, Any]:
     violations: list[dict[str, Any]] = []
     max_continuous_s = profile["constraints"]["max_continuous_seconds"]
-    active = [(item, _interval(item)) for item in items if item["kind"] in {KIND_TASK, KIND_PROPOSAL}]
-    active.sort(key=lambda entry: entry[0]["id"])
+    active = sorted((item for item in items if item["kind"] in {KIND_TASK, KIND_PROPOSAL}), key=lambda item: item["id"])
     observations = []
-    for item, interval in active:
+    for item in active:
+        interval, occupied, invalid = schedule_item_timing(item)
         start, end = interval
         duration = (end - start).total_seconds()
-        invalid = invalid_setup_field(item)
         if item["kind"] == KIND_PROPOSAL and invalid is not None:
             violations.append({"code": "invalid_setup", "item_id": item["id"],
                                "message": f"方案日程项的 {invalid} 缺失或无效"})
@@ -115,8 +155,7 @@ def validate_items(items: list[dict[str, Any]], profile: dict[str, Any]) -> dict
             violations.append(
                 {"code": "continuous_limit", "item_id": item["id"], "message": "超过连续运行上限"}
             )
-        setup_seconds = item["setup_seconds"] if invalid is None else 0
-        observations.append((item, interval, _occupied_interval(interval, setup_seconds)))
+        observations.append((item, interval, occupied))
     blocking = [item for item in items if _blocks_observation(item)] if observations else []
     for index, (item, interval, occupied) in enumerate(observations):
         for reservation in blocking:
@@ -242,16 +281,8 @@ def preview_proposal(
     if blocked is None:
         max_duration = profile["constraints"]["max_continuous_seconds"]
         for item in base_items:
-            if item.get("locked") or item.get("kind") not in {KIND_TASK, KIND_PROPOSAL}:
-                continue
-            start, end = _interval(item)
-            if (end - start).total_seconds() > max_duration:
-                reason = f"超过当前设备连续观测上限 {max_duration} 秒，确认后移除该可调整任务"
-            elif item.get("kind") == KIND_TASK and _overlap(integration, (start, end)):
-                reason = "与候选方案冲突，确认后移除该可调整任务"
-            else:
-                continue
-            removed.append({"item": item, "reason": reason})
+            if reason := _removal_reason(item, integration, max_duration):
+                removed.append({"item": item, "reason": reason})
     if blocked:
         unschedulable.append({"proposal_id": proposal["id"], "reason": blocked})
     removed_ids = {item["item"]["id"] for item in removed}

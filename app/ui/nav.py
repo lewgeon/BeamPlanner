@@ -96,7 +96,8 @@ def render_topbar(ctx: Mapping[str, Any]) -> str:
     current = tab
     if tab == "proposal":
         proposal = ctx["proposal"]
-        current = "events" if proposal is not None and proposal["event_id"] is not None else DEFAULT_TAB
+        source = (ctx.get("proposal_return") or {}).get("from_tab")
+        current = source or ("events" if proposal is not None and proposal["event_id"] is not None else DEFAULT_TAB)
     user_block = account_controls(ctx["user"], ctx["csrf"], origin=ctx["account_origin"])
     switcher = ""
     if len(workspaces) > 1:

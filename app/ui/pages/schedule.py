@@ -23,6 +23,7 @@ from beamplanner_status import (
 from ..components import button, csrf_field, field_list, form, hidden_fields, page_head, table, td
 from ..format import MISSING, esc, fmt_text, fmt_utc, fmt_utc_interval, mapping_value, parse_iso_utc, record_list, utc_interval
 from ..nav import page_url
+from ..planning import proposal_source
 
 _KINDS = {
     KIND_RESERVATION: "预约",
@@ -39,11 +40,12 @@ def _task_name(item: Mapping[str, Any]) -> str:
     return fmt_text(item.get("label"), "未命名任务")
 
 
-def _agenda_item(item: Mapping[str, Any], workspace: str, start: datetime, end: datetime) -> str:
+def _agenda_item(item: Mapping[str, Any], workspace: str, start: datetime, end: datetime,
+                 origin: Mapping[str, Any]) -> str:
     kind = item.get("kind")
     title = _task_name(item)
     if item.get("proposal_id"):
-        href = page_url(workspace, "proposal", proposal=item["proposal_id"])
+        href = page_url(workspace, "proposal", proposal=item["proposal_id"], **origin)
         title = f'<a href="{href}">{title}</a>'
     locked = item.get("locked")
     if locked is None:
@@ -70,8 +72,9 @@ def _schedule_link(ctx: Mapping[str, Any], **changes: Any) -> str:
     params = {"version": mapping_value(ctx.get("schedule")).get("id"),
               "preview": mapping_value(ctx.get("preview")).get("id"),
               "agenda_year": year, "agenda_day": selected, "agenda_layout": layout}
-    if params["preview"] and changes.get("preview", params["preview"]):
-        params.update(ctx.get("proposal_return", {}))
+    origin = ctx.get("proposal_return", {})
+    if origin.get("from_tab") or (params["preview"] and changes.get("preview", params["preview"])):
+        params.update(origin)
     return page_url(ctx["workspace"]["id"], "schedule", **{**params, **changes})
 
 
@@ -80,8 +83,40 @@ def _intervals(items: Sequence[Mapping[str, Any]]) -> list:
     return sorted(intervals, key=lambda entry: entry[0])
 
 
+def proposal_agenda(items: Sequence[tuple[tuple[datetime, datetime], Mapping[str, Any]]], has_schedule: bool,
+                    proposal_id: str | None, start: datetime, end: datetime) -> str:
+    first, last = start.date(), (end - timedelta(microseconds=1)).date()
+    days = str(first) if first == last else f"{first} 至 {last}"
+    rows = []
+    for (item_start, item_end), item in sorted(items, key=lambda entry: entry[0]):
+        if item_start.date() > last or (item_end - timedelta(microseconds=1)).date() < first:
+            continue
+        kind = _KINDS[item["kind"]]
+        if item.get("locked"):
+            kind += " · 已锁定"
+        if proposal_id and item.get("proposal_id") == proposal_id:
+            relation = "本方案"
+        elif proposal_id and item_start < end and start < item_end:
+            relation = "与所需占用重叠"
+        else:
+            relation = ""
+        rows.append(
+            f'<li><div><strong>{_task_name(item)}</strong><span>{esc(kind)}</span></div>'
+            f'<time>{fmt_utc_interval(item_start.isoformat(), item_end.isoformat())}</time>'
+            + (f'<span class="op-agenda-relation">{relation}</span>' if relation else "") + '</li>'
+        )
+    if rows:
+        agenda = '<ul class="op-proposal-agenda">' + "".join(rows) + '</ul>'
+    else:
+        text = "这段日期没有已发布任务。" if has_schedule else "尚无已发布日程。"
+        agenda = f'<p class="op-note">{text}</p>'
+    label = "查看设备日程" if proposal_id else f"当天设备日程 · {len(rows)} 项占用"
+    return (f'<details class="op-details op-agenda-disclosure"><summary>{label}</summary>'
+            f'<p class="op-note">{days} UTC · 已发布日程 · 设备占用含准备</p>{agenda}</details>')
+
+
 def _agenda(ctx: Mapping[str, Any], intervals: Sequence, historical: bool) -> str:
-    today, selected, _, _ = _selection(ctx)
+    today, selected, year, layout = _selection(ctx)
     workspace = ctx["workspace"]["id"]
     entries = [(start, end, item) for start, end, item in intervals
                if start.date() <= selected <= (end - timedelta(microseconds=1)).date()]
@@ -93,7 +128,9 @@ def _agenda(ctx: Mapping[str, Any], intervals: Sequence, historical: bool) -> st
         content += f'<p class="op-note">历史日程 · {current_link}</p>'
     if entries:
         count = sum(item["kind"] in _OBSERVATION_KINDS for _, _, item in entries)
-        rows = "".join(_agenda_item(item, workspace, start, end) for start, end, item in entries)
+        origin = {"from_tab": "schedule", "from_version": mapping_value(ctx.get("schedule")).get("id"),
+                  "from_day": selected, "from_year": year, "from_layout": layout}
+        rows = "".join(_agenda_item(item, workspace, start, end, origin) for start, end, item in entries)
         content += f'<p class="op-note">{count} 项观测 · {len(entries)} 项日程</p>'
         content += table((("任务", "left"), ("起止（UTC）", "left"), ("类型", "right"), ("锁定状态", "right")), rows)
     elif ctx.get("schedule"):
@@ -244,7 +281,7 @@ def _diff(preview: Mapping[str, Any]) -> str:
     return '<ul class="op-diff">' + "".join(rows) + '</ul>'
 
 
-def _preview(preview: Mapping[str, Any], ctx: Mapping[str, Any], latest: Mapping[str, Any]) -> str:
+def render_preview(preview: Mapping[str, Any], ctx: Mapping[str, Any], latest: Mapping[str, Any]) -> str:
     workspace = ctx["workspace"]["id"]
     csrf = ctx["csrf"]
     key = preview.get("id")
@@ -295,23 +332,14 @@ def _preview(preview: Mapping[str, Any], ctx: Mapping[str, Any], latest: Mapping
         "/actions/reject", fields + button("拒绝此次变更", variant="secondary",
                                            disabled=bool(scheduled) or status not in {READY, BLOCKED}),
     )
-    proposal_link = ""
-    if proposal_status == PROFILE_CHANGED:
-        proposal_link = f'<a class="op-text-link" href="{page_url(workspace, "catalog")}">前往年度目录</a>'
-    elif proposal_status == SUPERSEDED:
-        proposal_link = f'<a class="op-text-link" href="{page_url(workspace, "events")}">查看最新事件</a>'
-    elif preview.get("proposal_id"):
-        href = page_url(workspace, "proposal", proposal=preview["proposal_id"], **origin)
-        proposal_link = f'<a class="op-text-link" href="{href}">返回方案</a>'
     return (
-        '<section class="op-preview" id="sec-preview"><div class="op-section-head">'
-        f'<h2>日程变更预览</h2>{proposal_link}</div><p class="op-outcome">{esc(reason)}</p>'
+        f'<section class="op-preview" id="sec-preview"><p class="op-outcome">{esc(reason)}</p>'
+        + _diff(preview)
         + field_list((
             ("发布截止（UTC）", fmt_utc(ctx.get("preview_publish_deadline"), None)),
             ("观测窗口结束（UTC）", fmt_utc(ctx.get("preview_window_end"), None)),
             ("预览有效至（UTC）", fmt_utc(preview.get("expires_at"), None)),
         ))
-        + _diff(preview)
         + (f'<div class="op-review-actions">{confirm}{reject}</div>' if status != REJECTED else "")
         + f'<details class="op-details"><summary>预览记录</summary><dl class="op-record">'
         + f'<div><dt>预览标识</dt><dd>{fmt_text(key)}</dd></div>'
@@ -337,11 +365,7 @@ def render_schedule_view(ctx: Mapping[str, Any]) -> str:
 
 
 def render(ctx: Mapping[str, Any]) -> str:
-    head = page_head(kicker="", title="设备日程")
-    preview = mapping_value(ctx.get("preview"))
-    latest = next((item for item in record_list(ctx.get("schedules")) if item.get("status") == PUBLISHED), {})
-    return (
-        head + '<div class="ops op-schedule">'
-        + (_preview(preview, ctx, latest) if preview else "")
-        + render_schedule_view(ctx) + '</div>'
-    )
+    source = proposal_source(ctx["workspace"]["id"], ctx.get("proposal_return", {}), None)
+    action = f'<a class="btn btn--secondary" href="{source[1]}">{esc(source[0])}</a>' if source else ""
+    head = page_head(kicker="", title="设备日程", actions=action)
+    return head + '<div class="ops op-schedule">' + render_schedule_view(ctx) + '</div>'

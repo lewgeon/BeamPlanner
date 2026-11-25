@@ -35,9 +35,10 @@ async function checkCatalogue(page) {
   page.on("request", request => {
     if (request.resourceType() === "document" && request.frame() === page.mainFrame()) documents.push(request.url());
   });
-  await page.goto(new URL("/?tab=catalog&view=proposals", base).href);
+  await page.goto(new URL("/?tab=catalog&view=proposals&track=utility", base).href);
   const version = await page.locator("#catalog-results").getAttribute("data-catalog");
   assert.ok(version, "Load the seeded annual catalogue first");
+  assert.equal(await page.getByRole("navigation", {name: "方案分轨"}).count(), 0);
   const account = page.getByRole("link", {name: /账号设置/});
   async function accountView() {
     const accountURL = new URL(await account.getAttribute("href"), base);
@@ -92,6 +93,16 @@ async function checkCatalogue(page) {
   await page.waitForFunction(() => document.querySelector("#catalog-results").dataset.month === "");
   assert.equal(await page.locator(".cat-pager").count(), 0);
   await monthLinks.first().click();
+  await page.waitForFunction(m => document.querySelector("#catalog-results").dataset.month === m, first);
+  const headerOffset = () => page.locator("#catalog-results thead").evaluate(head =>
+    head.getBoundingClientRect().top - head.closest("#catalog-results").getBoundingClientRect().top);
+  const before = await headerOffset();
+  await page.locator('[data-focus-key="view-proposals"]').click();
+  await page.waitForFunction(() => document.querySelector("#catalog-results thead").textContent.includes("预测质量"));
+  assert.ok(Math.abs(await headerOffset() - before) <= 1);
+  assert.equal(new URL(page.url()).searchParams.has("track"), false);
+  await page.locator('[data-focus-key="view-windows"]').click();
+  await page.waitForFunction(() => document.querySelector("#catalog-results thead").textContent.includes("最近距离"));
   await page.locator('[data-focus-key="next"]').click();
   await page.waitForFunction(() => new URL(location.href).searchParams.get("page") === "2");
   assert.equal(await page.locator("#catalog-results").getAttribute("data-catalog"), version);
@@ -226,23 +237,107 @@ async function checkNarrowUnread(page) {
   }
 }
 
-async function checkDayProposals(page, day, coarseStart, localNavigation = false) {
+async function checkDayProposals(page, day, coarseStart, completeFlow = false) {
   await page.goto(base.href);
+  const panel = page.getByRole("dialog");
   const result = page.locator("#catalog-results");
   assert.equal(await result.locator('a[href*="tab=proposal"]').count(), 0);
   await page.getByRole("link", {name: "按日期查窗口"}).click();
   const picker = page.locator(".cat-date-picker");
   await picker.getByRole("textbox").fill(day);
   await picker.getByRole("button", {name: "查看当天窗口"}).click();
-  await page.locator("#cat-date-results").getByRole("link", {name: "规划 Ryugu"}).click();
-  await page.getByRole("link", {name: /返回日期查询/}).click();
+  const trigger = page.locator('#cat-date-results[data-day="' + day + '"]').getByRole("button", {name: "规划 Ryugu"});
+  await trigger.waitFor();
+  if (completeFlow) await page.waitForFunction(() => !document.querySelector("#catalog-browser[aria-busy]"));
+  const documents = [];
+  if (completeFlow) {
+    await page.evaluate(() => { window.catalogueBeforePlanning = document.getElementById("catalog-browser"); });
+    page.on("request", request => {
+      if (request.resourceType() === "document" && request.frame() === page.mainFrame()) documents.push(request.url());
+    });
+    const endpoint = "**/*view=proposals*";
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    await page.route(endpoint, async route => { await gate; await route.continue(); }, {times: 1});
+    let resumeFilter;
+    const filterGate = new Promise(resolve => { resumeFilter = resolve; });
+    await page.route("**/api/catalog/results?**", async route => {
+      await filterGate;
+      await route.continue();
+    }, {times: 1});
+    const filter = page.waitForRequest(r => r.url().includes("/api/catalog/results") && r.url().includes("mode=target"));
+    await page.getByRole("link", {name: "按目标查窗口"}).click();
+    await filter;
+    await trigger.click();
+    await page.locator(".cat-plan-link[aria-busy=true]").waitFor();
+    assert.equal(await panel.count(), 0);
+    resumeFilter();
+    release();
+  } else {
+    await trigger.click();
+  }
+  await panel.getByRole("heading", {name: "当天候选方案"}).waitFor();
+  if (completeFlow) {
+    assert.equal(await panel.locator(".planning-close").evaluate(el => el.matches(":focus-visible")), false);
+  }
+  await panel.getByRole("link", {name: "关闭规划"}).click();
+  await panel.waitFor({state: "detached"});
   assert.equal(await picker.getByRole("textbox").inputValue(), day);
-  await page.locator("#cat-date-results").getByRole("link", {name: "规划 Ryugu"}).click();
-  await result.getByRole("button", {name: "生成当天候选方案"}).click();
+  if (completeFlow) {
+    assert.deepEqual(documents, []);
+    assert.equal(await page.locator("#catalog-browser").evaluate(el => el.matches(":focus-visible")), false);
+    assert.ok(await page.evaluate(() => window.catalogueBeforePlanning === document.getElementById("catalog-browser")));
+    await trigger.focus();
+    await trigger.press("Enter");
+    await panel.getByRole("heading", {name: "当天候选方案"}).waitFor();
+    await page.keyboard.press("Tab");
+    assert.equal(await panel.locator(".planning-close").evaluate(el => el.matches(":focus-visible")), true);
+    await page.keyboard.press("Escape");
+    await panel.waitFor({state: "detached"});
+    assert.equal(await trigger.evaluate(el => el === document.activeElement), true);
+  }
+  await trigger.click();
+  await result.locator("tbody tr").first().waitFor();
+  assert.equal(await panel.getByRole("heading", {name: "当天候选方案"}).count(), 1);
+  assert.equal(await result.locator("tbody tr").count(), 6);
+  assert.deepEqual(await result.getByRole("columnheader").allTextContents(), [
+    "观测时段（UTC）", "时长 / s", "日程", "预测质量", "G / nats", "效用 U", "窗口排序依据",
+  ]);
+  assert.equal(await panel.getByRole("navigation", {name: "方案分轨"}).count(), 0);
+  if (completeFlow) {
+    assert.equal(await panel.evaluate(el => el.matches(":modal")), true);
+    assert.equal(await page.evaluate(() => document.activeElement.id), "planning-title");
+    const visible = await result.locator("tbody tr").first().evaluate(row => {
+      const [period, duration, occupancy] = row.cells;
+      return period.getBoundingClientRect().right <= duration.getBoundingClientRect().left &&
+        occupancy.getBoundingClientRect().right <= row.closest(".day-plan-table").getBoundingClientRect().right &&
+        [...row.cells].every(el => getComputedStyle(el).textAlign === "left");
+    });
+    assert.ok(visible, "The narrow table shows the clickable period, duration, and schedule status.");
+    const screenshotDir = process.env.BEAM_SCREENSHOT_DIR;
+    if (screenshotDir) {
+      await page.screenshot({path: require("node:path").join(screenshotDir, "planning-candidates-narrow.png")});
+      await page.setViewportSize({width: 1440, height: 900});
+      await page.screenshot({path: require("node:path").join(screenshotDir, "planning-candidates-wide.png")});
+    }
+  }
   await result.locator('.cat-open a').first().click();
   const periods = page.locator(".op-window");
   assert.ok((await periods.textContent()).includes(coarseStart));
   assert.match(await periods.textContent(), /设备准备（UTC）.*积分观测（UTC）.*所需设备占用（UTC）/);
+  await panel.getByText("质量、收益与成本依据", {exact: true}).click();
+  assert.equal(await panel.getByText("预测质量未达标", {exact: true}).isVisible(), true);
+  await panel.getByText("质量、收益与成本依据", {exact: true}).click();
+  await panel.getByText("查看设备日程", {exact: true}).click();
+  const agenda = panel.locator(".op-agenda-disclosure");
+  assert.equal(await agenda.evaluate(el => el.open), true);
+  assert.match(await agenda.innerText(), /UTC · 已发布日程/);
+  if (completeFlow) assert.match(await agenda.innerText(), /2027-01-15 至 2027-01-16/);
+  assert.equal(page.context().pages().length, 1);
+  await agenda.locator("summary").click();
+  if (completeFlow && process.env.BEAM_SCREENSHOT_DIR) {
+    await page.screenshot({path: require("node:path").join(process.env.BEAM_SCREENSHOT_DIR, "planning-detail-wide.png")});
+  }
   const proposalURL = page.url();
   await page.getByRole("button", {name: "生成日程变更预览"}).click();
   await page.waitForURL(url => url.searchParams.has("preview"));
@@ -251,28 +346,111 @@ async function checkDayProposals(page, day, coarseStart, localNavigation = false
     assert.equal(await preview.getByText(label, {exact: true}).isVisible(), true);
   }
   assert.equal(await preview.getByRole("button", {name: "确认并发布新版本"}).isEnabled(), true);
-  if (localNavigation) {
-    await page.getByRole("link", {name:"下一年"}).click();
-    await page.waitForURL(url => url.searchParams.get("agenda_year") === "2028");
-    await page.reload();
-    await preview.getByRole("link", {name: "返回方案"}).click();
-    await page.getByRole("link", {name: /返回年度目录/}).click();
+  assert.equal(await page.locator("#schedule-view").count(), 0);
+  assert.equal(await page.locator('#primary-nav [aria-current="page"]').getAttribute("data-tab"), "catalog");
+  if (completeFlow) {
+    if (process.env.BEAM_SCREENSHOT_DIR) {
+      await page.screenshot({path: require("node:path").join(process.env.BEAM_SCREENSHOT_DIR, "planning-preview-wide.png")});
+    }
+    await panel.getByRole("link", {name: "返回方案"}).click();
+    await panel.getByRole("heading", {name: "核对观测方案"}).waitFor();
+    await panel.getByRole("link", {name: "返回当天候选方案"}).click();
+    await panel.getByRole("heading", {name: "当天候选方案"}).waitFor();
+    assert.equal(await result.locator("tbody tr").count(), 6);
+    await page.goBack();
+    await panel.getByRole("heading", {name: "核对观测方案"}).waitFor();
+    await page.keyboard.press("Escape");
+    await panel.waitFor({state: "detached"});
     assert.equal(new URL(page.url()).searchParams.get("mode"), "day");
-    await page.getByRole("link", {name: /返回日期查询/}).click();
     assert.equal(await picker.getByRole("textbox").inputValue(), day);
-    await page.goto(proposalURL);
+    await trigger.click();
+    await result.locator(".cat-open a").first().click();
     await page.getByRole("button", {name: "生成日程变更预览"}).click();
+    await preview.getByRole("button", {name: "拒绝此次变更"}).click();
+    await panel.getByText("已拒绝此次变更，未发布新的日程版本。", {exact: true}).waitFor();
+    assert.equal(await page.locator("#sec-preview, #schedule-view").count(), 0);
+    await panel.getByRole("button", {name: "生成日程变更预览"}).click();
+    await preview.getByRole("button", {name: "确认并发布新版本"}).waitFor();
+    assert.deepEqual(documents, []);
+    assert.ok(await page.evaluate(() => window.catalogueBeforePlanning === document.getElementById("catalog-browser")));
     await preview.getByRole("button", {name: "确认并发布新版本"}).click();
     await page.waitForURL(url => url.searchParams.has("version"));
-    const version = new URL(page.url()).searchParams.get("version");
+    assert.equal(await page.locator("#sec-items").getByRole("link", {name: "Ryugu"}).count(), 1);
+    assert.equal(await panel.count(), 0);
     await page.goto(proposalURL);
     const decision = page.locator(".op-decision");
     assert.match(await decision.textContent(), /该方案已在当前日程中/);
     assert.equal(await decision.getByRole("button", {name: "生成日程变更预览"}).isDisabled(), true);
-    await decision.getByRole("link", {name: "查看已排日程"}).click();
-    await page.waitForURL(url => url.searchParams.get("version") === version && url.hash === "#day-" + day);
-    assert.equal(await page.locator("#sec-items").getByRole("link", {name: "Ryugu"}).count(), 1);
+    await page.getByText("查看设备日程", {exact: true}).click();
+    assert.match(await panel.locator(".op-agenda-disclosure").innerText(), /Ryugu.*本方案/s);
+    await panel.getByRole("link", {name: "返回当天候选方案"}).click();
+    await result.locator("tbody tr").first().waitFor();
+    assert.equal(await result.getByText("已排", {exact: true}).count(), 1);
+    assert.equal(await result.getByText("冲突", {exact: true}).count(), 2);
+    await result.locator("tr").filter({hasText:"冲突"}).getByRole("link").first().click();
+    await panel.getByText("设备占用与「Ryugu」重叠。", {exact: true}).waitFor();
+    assert.equal(await panel.getByRole("button", {name: "生成日程变更预览"}).isDisabled(), true);
+    await page.goto(new URL("/?tab=catalog&mode=target", base).href);
+    const scheduledDates = page.locator(".cat-scheduled-dates");
+    await scheduledDates.locator("summary").click();
+    await scheduledDates.getByRole("link", {name: day + "，1 项已排观测"}).click();
+    const dailySchedule = page.locator('#cat-date-results[data-day="' + day + '"] .cat-day-agenda');
+    await dailySchedule.locator("summary").click();
+    await dailySchedule.getByText("Ryugu", {exact: true}).waitFor();
   }
+}
+
+async function checkTargetPlanningReturn(page) {
+  await page.goto(base.href);
+  const search = page.getByRole("searchbox", {name: "名称或编号"});
+  await search.fill("Ryugu");
+  await search.press("Enter");
+  await page.waitForURL(url => url.searchParams.get("q") === "Ryugu");
+  await page.getByRole("heading", {name: "Ryugu", exact: true}).waitFor();
+  const month = page.getByRole("navigation", {name: "窗口图时间尺度"}).getByRole("link", {name: "按月"});
+  if (await month.count()) await month.click();
+  await page.waitForURL(url => url.searchParams.has("chart_month"));
+  const query = new URL(page.url()).searchParams;
+  const disclosure = page.locator(".cat-window-list");
+  if (!(await disclosure.evaluate(el => el.open))) await disclosure.locator("summary").click();
+  await disclosure.locator(".cat-plan-link").first().click();
+  const panel = page.getByRole("dialog");
+  await panel.getByRole("link", {name: "关闭规划"}).click();
+  await panel.waitFor({state: "detached"});
+  assert.equal(await search.inputValue(), "Ryugu");
+  assert.equal(await disclosure.evaluate(el => el.open), true);
+  assert.equal(new URL(page.url()).searchParams.get("catalog"), query.get("catalog"));
+  assert.equal(new URL(page.url()).searchParams.get("chart_month"), query.get("chart_month"));
+  assert.equal(await page.getByRole("dialog").count(), 0);
+  await disclosure.locator(".cat-plan-link").first().click();
+  await panel.getByRole("heading", {name: "当天候选方案"}).waitFor();
+  await page.reload();
+  await panel.getByRole("heading", {name: "当天候选方案"}).waitFor();
+  await page.goBack();
+  await panel.waitFor({state: "detached"});
+  assert.equal(await search.inputValue(), "Ryugu");
+}
+
+async function checkPlanningDuringHistory(page) {
+  await page.goto(base.href);
+  await page.getByRole("link", {name: "按日期查窗口"}).click();
+  const picker = page.locator(".cat-date-picker");
+  for (const date of ["2027-01-16", "2027-01-17"]) {
+    await picker.getByRole("textbox").fill(date);
+    await picker.getByRole("button", {name: "查看当天窗口"}).click();
+    await page.locator('#cat-date-results[data-day="' + date + '"]').waitFor();
+    await page.waitForFunction(() => !document.querySelector("#catalog-browser[aria-busy]"));
+  }
+  let resume;
+  const gate = new Promise(resolve => { resume = resolve; });
+  await page.route("**/api/catalog/results?**", async route => { await gate; await route.continue(); }, {times: 1});
+  const returning = page.waitForRequest(r => r.url().includes("/api/catalog/results") && r.url().includes("day=2027-01-16"));
+  await page.goBack();
+  await returning;
+  await page.locator('#cat-date-results[data-day="2027-01-17"]').getByRole("button", {name: "规划 Ryugu"}).click();
+  assert.equal(await page.getByRole("dialog").count(), 0);
+  resume();
+  await page.locator('#cat-date-results[data-day="2027-01-16"]').waitFor();
 }
 
 async function checkCoverageForm(page) {
@@ -484,6 +662,12 @@ async function checkEventWindow(page, noJs) {
 
   await page.locator(".op-option").filter({hasText: "300 s"}).click();
   const periods = page.locator(".op-window");
+  await periods.waitFor();
+  const eventId = new URL(page.url()).searchParams.get("from_event");
+  assert.ok(eventId);
+  await page.getByRole("heading", {name: "能力适配"}).waitFor();
+  await page.getByRole("heading", {name: "预测质量与成本"}).waitFor();
+  assert.equal(await page.getByText("仅名义/假设下可能适配", {exact: true}).count(), 0);
   assert.match(await periods.textContent(), /设备准备（UTC）2027-03-12 17:52:00–18:00:00/);
   assert.match(await periods.textContent(), /所需设备占用（UTC）2027-03-12 17:52:00–18:05:00/);
   assert.match(await periods.textContent(), /事件来源名义窗口（UTC）2027-03-12 18:00:00–22:00:00/);
@@ -491,6 +675,11 @@ async function checkEventWindow(page, noJs) {
   assert.equal(timeFits, true);
   await page.setViewportSize({width: 1440, height: 900});
   assert.equal(await periods.evaluate(node => node.scrollWidth <= node.clientWidth), true);
+  await page.getByRole("button", {name: "生成日程变更预览"}).click();
+  const preview = page.getByRole("dialog", {name: "日程变更预览"});
+  await preview.getByRole("link", {name: "返回巡天事件"}).click();
+  assert.equal(new URL(page.url()).searchParams.get("event"), eventId);
+  await page.locator("#sec-selected #selected-title").getByText("2027 XA1", {exact: true}).waitFor();
 }
 
 async function main() {
@@ -508,6 +697,9 @@ async function main() {
     await page.setViewportSize({width: 390, height: 780});
     await checkCoverageForm(page);
     await checkPrototypeViews(page);
+    await checkTargetPlanningReturn(page);
+    await checkPlanningDuringHistory(page);
+    await page.setViewportSize({width: 320, height: 780});
     await checkDayProposals(page, "2027-01-16", "2027-01-15 23:00:00", true);
     await checkScheduleYear(page);
     assert.deepEqual(errors, []);

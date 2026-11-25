@@ -51,10 +51,11 @@ def _message_list(events: Sequence[Mapping[str, Any]], selected_id: str, workspa
     )
 
 
-def _proposal_table(proposals: Sequence[Mapping[str, Any]], workspace: str, event_rank: str | None, labels: Any) -> str:
+def _proposal_table(proposals: Sequence[Mapping[str, Any]], workspace: str, event_id: str,
+                    event_rank: str | None, labels: Any) -> str:
     rows = []
     for item in proposals:
-        href = page_url(workspace, "proposal", proposal=item.get("id"))
+        href = page_url(workspace, "proposal", proposal=item.get("id"), from_tab="events", from_event=event_id)
         past_status = {SUPERSEDED: "轨道已更新", PROFILE_CHANGED: "设备参数已更新"}.get(item.get("status"))
         state = f'<small>{past_status}</small>' if past_status else ""
         if item.get("ranking_mode") and item["ranking_mode"] != event_rank:
@@ -159,7 +160,7 @@ def render_inspector(ctx: Mapping[str, Any]) -> str:
     if archived:
         archive_html = (
             f'<details class="op-details"><summary>历史方案 · {len(archived)}</summary>'
-            + _proposal_table(archived, workspace, event_rank, labels) + '</details>'
+            + _proposal_table(archived, workspace, event_id, event_rank, labels) + '</details>'
         )
     return (
         '<section class="op-inspector" id="sec-selected" aria-labelledby="selected-title">'
@@ -169,7 +170,7 @@ def render_inspector(ctx: Mapping[str, Any]) -> str:
         + _source_window(window, mapping_value(payload.get("reference_station")))
         + _station_assessment(selected, payload, bool(candidates), ctx.get("event_station_match"), labels)
         + f'<h3>候选观测方案 <small>{len(candidates)}</small></h3>'
-        + _proposal_table(candidates, workspace, event_rank, labels)
+        + _proposal_table(candidates, workspace, event_id, event_rank, labels)
         + archive_html
         + '<details class="op-details"><summary>事件记录</summary><dl class="op-record">'
         f'<div><dt>事件标识</dt><dd>{fmt_text(event_id)}</dd></div>'

@@ -9,6 +9,7 @@ from beamplanner_status import READY, SUPERSEDED
 from beamplanner.schedule import (
     confirm_preview,
     preview_proposal,
+    proposal_schedule_status,
     reject_proposal,
     validate_items,
 )
@@ -46,6 +47,21 @@ class ScheduleTests(unittest.TestCase):
             if preview["status"] == READY:
                 return proposal, preview
         return None, None
+
+    def test_candidate_schedule_status_distinguishes_published_hard_and_adjustable_occupancy(self) -> None:
+        proposal = {"id": "candidate", "start_utc": "2027-01-16T00:02:00Z",
+                    "end_utc": "2027-01-16T00:07:00Z", "setup_seconds": 480}
+        reservation = {"id": "reservation", "kind": "reservation", "locked": True, "label": "合作预约",
+                       "start_utc": "2027-01-15T23:00:00Z", "end_utc": "2027-01-15T23:54:00Z"}
+        task = {"id": "task", "kind": "task", "locked": False, "label": "可调观测",
+                "start_utc": "2027-01-16T00:04:00Z", "end_utc": "2027-01-16T00:06:00Z"}
+        self.assertEqual(proposal_schedule_status(proposal, [reservation], 1800)[0], "clear")
+        blocker = {**reservation, "end_utc": "2027-01-15T23:55:00Z"}
+        self.assertEqual(proposal_schedule_status(proposal, [blocker], 1800), ("blocked", "准备时段与锁定预约“合作预约”冲突。"))
+        self.assertEqual(proposal_schedule_status(proposal, [task], 1800)[0], "adjustment")
+        self.assertEqual(proposal_schedule_status(proposal, [{**task, "locked": True}], 1800)[0], "blocked")
+        saved = {**task, "kind": "proposal", "proposal_id": "candidate"}
+        self.assertEqual(proposal_schedule_status(proposal, [blocker, saved], 1800)[0], "scheduled")
 
     def test_preview_and_confirm_create_new_version(self) -> None:
         with session(self.temp.settings.db_path) as connection:

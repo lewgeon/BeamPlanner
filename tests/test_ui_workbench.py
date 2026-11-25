@@ -538,8 +538,9 @@ class UIWorkbenchTests(unittest.TestCase):
         )
         for status, validation_ok, expect_disabled in cases:
             with self.subTest(status=status, validation_ok=validation_ok):
-                ctx = dict(base_ctx)
-                ctx["preview"] = make_preview(status, validation_ok)
+                ctx = {**base_ctx, "tab": "proposal", "proposal": None,
+                       "preview": {**make_preview(status, validation_ok), "proposal_id": "candidate"},
+                       "preview_base_latest": {"id": base_version}}
                 doc = _Doc(render_page(ctx))
                 buttons = _find_button(doc, "确认并发布新版本")
                 self.assertEqual(

@@ -138,6 +138,83 @@ html:has(> body.app[data-page]) { scrollbar-gutter: stable; }
 .table__num { text-align: right; font-variant-numeric: tabular-nums; }
 .table__first { font-weight: 550; }
 .table--compact :is(th,td) { padding-block: 7px; }
+
+html:has(.planning-panel[open]) { overflow: hidden; }
+.planning-panel {
+  position: fixed;
+  inset: min(7dvh, 56px) 0 auto;
+  width: min(1024px, calc(100% - 64px));
+  max-width: none;
+  max-height: calc(100dvh - min(14dvh, 112px));
+  margin: 0 auto;
+  padding: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  box-shadow: 0 16px 64px rgb(15 31 46 / 18%);
+  z-index: 30;
+}
+.planning-panel::backdrop { background: rgb(24 42 57 / 28%); }
+.planning-panel[open]:not(:modal) { box-shadow: 0 0 0 100vmax rgb(24 42 57 / 28%); }
+.planning-head {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 4px 20px;
+  padding: 20px 32px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--line);
+}
+.planning-navigation { display: contents; }
+.planning-navigation :is(a, button) { display: inline-flex; align-items: center; min-height: 40px; font-weight: 600; color: var(--accent); }
+.planning-navigation button { border: 0; padding: 0; background: transparent; font: inherit; cursor: pointer; }
+.planning-navigation :is(a, button):hover { text-decoration: underline; }
+.planning-back { grid-column: 1; grid-row: 1; justify-self: start; }
+.planning-close { grid-column: 2; grid-row: 1 / span 2; justify-self: end; }
+.planning-head :is(h1, h2) { grid-column: 1; margin: 0; font-size: clamp(22px, 3vw, 29px); line-height: 1.3; }
+.planning-head:has(.planning-back) h1 { grid-row: 2; }
+.planning-head :is(h1, h2):focus { outline: none; }
+.planning-head p { grid-column: 1; margin: 0; color: var(--muted); font-variant-numeric: tabular-nums; }
+.planning-body { padding: 24px 32px 28px; }
+.planning-note, .planning-table-notes { margin: 12px 0 0; color: var(--muted); font-size: 14px; }
+.planning-table-notes summary { min-height: 32px; cursor: pointer; }
+.planning-table-notes p { margin: 0; }
+.planning-feedback { margin: 12px 0 0; color: var(--muted); font-size: 14px; }
+.day-plan-scroll-note { display: none; }
+.day-plan-table { overflow-x: auto; }
+.day-plan-table .table-wrap { overflow: visible; }
+.day-plan-table .table { min-width: 640px; table-layout: fixed; }
+.day-plan-table :is(th, td) { padding-block: 11px; text-align: left; vertical-align: middle; }
+.day-plan-table th:nth-child(1) { width: 19%; }
+.day-plan-table th:nth-child(2) { width: 9%; }
+.day-plan-table th:nth-child(3) { width: 13%; }
+.day-plan-table th:nth-child(4) { width: 12%; }
+.day-plan-table th:nth-child(5) { width: 13%; }
+.day-plan-table th:nth-child(6) { width: 12%; }
+.day-plan-table td { font-variant-numeric: tabular-nums; }
+.day-plan-table th { white-space: nowrap; }
+.day-plan-status[data-status="blocked"], .day-plan-status[data-status="adjustment"] { color: var(--accent); font-weight: 600; }
+.day-plan-status[data-status="scheduled"] { font-weight: 600; }
+.day-plan-status[data-status="clear"] { color: var(--muted); }
+@media (max-width: 600px) {
+  .planning-panel { inset-block-start: 24px; width: calc(100% - 16px); max-height: calc(100dvh - 32px); }
+  .planning-head { gap: 4px 8px; padding: 14px 16px; }
+  .planning-navigation :is(a, button) { font-size: 13px; min-height: 36px; }
+  .planning-body { padding: 20px 16px; }
+  .day-plan-scroll-note { display: block; margin: 0 0 8px; color: var(--muted); font-size: 13px; }
+  .day-plan-table th:first-child { width: 18%; }
+  .day-plan-table th:nth-child(2) { width: 9%; }
+  .day-plan-table th:nth-child(3) { width: 11%; }
+  .day-plan-table :is(th, td) { padding-inline: 8px; }
+  .day-plan-table .cat-open a { text-decoration: underline; text-underline-offset: 3px; }
+  .day-plan-table .cat-open a > span { display: none; }
+}
 .workbench-readout .table { font-size: 14px; }
 .workbench-readout .table :is(th,td) { padding: var(--readout-row-pad) 4px; vertical-align: top; }
 .workbench-readout .table th { background: var(--surface); font-weight: 550; }

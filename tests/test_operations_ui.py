@@ -11,7 +11,9 @@ from app.ui.pages import events, proposal, schedule
 from app.server import BeamHandler
 from app.render import render_page
 from beamplanner_status import ACTIVE, BLOCKED, PUBLISHED, READY, SUPERSEDED
+from beamplanner.schedule import schedule_item_timing
 from beamplanner.storage import ScheduleItemsError, StoredRecordError, session
+from beamplanner.utils import parse_iso
 
 
 class Markup(HTMLParser):
@@ -28,6 +30,25 @@ class Markup(HTMLParser):
 
 
 class OperationsUITests(unittest.TestCase):
+    def test_proposal_agenda_includes_preparation_across_midnight_and_excludes_boundary_overlap(self):
+        jobs = [
+            {"kind": "proposal", "proposal_id": "other", "label": "跨午夜观测",
+             "start_utc": "2027-01-16T00:02:00Z", "end_utc": "2027-01-16T00:04:00Z",
+             "setup_seconds": 480, "setup_scope": "pre"},
+            {"kind": "reservation", "label": "前置预约", "locked": True,
+             "start_utc": "2027-01-15T23:00:00Z", "end_utc": "2027-01-15T23:55:00Z"},
+            {"kind": "outage", "label": "次日停机", "locked": True,
+             "start_utc": "2027-01-16T00:00:00Z", "end_utc": "2027-01-16T00:01:00Z"},
+        ]
+        occupied = [(schedule_item_timing(item)[1], item) for item in jobs]
+        start, end = map(parse_iso, ("2027-01-15T23:55:00Z", "2027-01-15T23:58:00Z"))
+        html = schedule.proposal_agenda(occupied, True, "candidate", start, end)
+        self.assertIn("前置预约", html)
+        self.assertIn("23:54:00", html)
+        self.assertIn("跨午夜观测", html)
+        self.assertNotIn("次日停机", html)
+        self.assertEqual(html.count("与所需占用重叠"), 1)
+
     def test_malformed_records_identify_the_record_and_field(self):
         temp = TempV2(target_count=8)
         self.addCleanup(temp.cleanup)
@@ -73,8 +94,8 @@ class OperationsUITests(unittest.TestCase):
             "id": "historical", "status": READY, "validation": {"ok": True}, "diff": None,
         }}
         with self.assertRaisesRegex(KeyError, "csrf"):
-            schedule.render({key: value for key, value in ctx.items() if key != "csrf"})
-        source = schedule.render(ctx)
+            schedule.render_preview(ctx["preview"], {"workspace": ctx["workspace"]}, {})
+        source = schedule.render_preview(ctx["preview"], ctx, {})
         self.assertIn("变更明细无法读取", source)
         self.assertIn("disabled", Markup(source).with_attr("button", "class", "btn btn--primary")[0])
 
@@ -83,7 +104,9 @@ class OperationsUITests(unittest.TestCase):
                    "validation": {"ok": True}}
         for state in [ACTIVE, SUPERSEDED]:
             with self.subTest(state=state):
-                source = schedule.render({"csrf": "test-token", "workspace": {"id": "station"}, "preview": preview, "preview_proposal_status": state})
+                source = schedule.render_preview(preview, {
+                    "csrf": "test-token", "workspace": {"id": "station"}, "preview_proposal_status": state,
+                }, {})
                 self.assertEqual("轨道更新已替代" in source, state == SUPERSEDED)
                 primary = Markup(source).with_attr("button", "class", "btn btn--primary")[0]
                 self.assertEqual("disabled" in primary, state == SUPERSEDED)
@@ -128,7 +151,7 @@ class OperationsUITests(unittest.TestCase):
         self.assertEqual(len([attrs for tag, attrs in Markup(browsed).nodes if tag == "a" and "data-day" in attrs]), 366)
 
     def test_decision_preserves_catalog_search_and_blocks_superseded(self):
-        ctx = {"workspace": {"id": "org"}, "current_schedule_id": "sch-A", "month": "2027-01", "q": "α & β", "page": "2",
+        ctx = {"workspace": {"id": "org"}, "proposal_schedule": {"id": "sch-A"}, "month": "2027-01", "q": "α & β", "page": "2",
                "proposal": {"id": "P", "status": ACTIVE, "catalog_version_id": "V"}}
         page = Markup(proposal.render(ctx))
         back = urlsplit(page.with_attr("a", "class", "op-back")[0]["href"])
