@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import time
 import uuid
-from dataclasses import replace
 from datetime import date, datetime, time as clock_time, timedelta, timezone
 from typing import Any
 
@@ -15,10 +14,6 @@ from .utility import prepare_policy
 from .utils import iso, json_dumps, parse_iso, sha256_text, stable_id, utcnow
 
 
-# 预生成方案按粗筛距离优先细化，并为排序靠前的窗口计算多档观测时长。
-WINDOWS_PER_TARGET = 4
-REFINE_WINDOW_LIMIT = 40
-MULTI_DURATION_WINDOW_LIMIT = 20
 CATALOG_WINDOW_EVIDENCE = "catalog_window"
 REFERENCE_DURATION_S = 900
 DURATIONS_S = (300, REFERENCE_DURATION_S, 1800)
@@ -116,13 +111,7 @@ def _target_revision(target: dict[str, Any]) -> list[str | int | None]:
 
 
 def catalog_target_is_current(catalog: dict[str, Any], target: dict[str, Any]) -> bool:
-    revisions = catalog["coverage"].get("target_revisions")
-    if revisions is not None:
-        return revisions.get(target["id"]) == _target_revision(target)
-    # Full snapshots without provenance have only second-resolution timestamps.
-    updated = parse_iso(target["updated_at"])
-    surveyed = parse_iso(catalog["generated_at"])
-    return updated < surveyed or (updated == surveyed and target["source_snapshot_id"] is None)
+    return catalog["coverage"]["target_revisions"].get(target["id"]) == _target_revision(target)
 
 
 def rank_day_proposals(proposals: list[dict[str, Any]], catalog: dict[str, Any]) -> list[dict[str, Any]]:
@@ -184,12 +173,10 @@ def build_catalog(
     change_reason: str,
     coarse_step_s: int,
     refine_step_s: int,
-    max_proposals: int,
-) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+) -> dict[str, Any]:
     started = time.perf_counter()
     policy = prepare_policy(profile.get("policy"))
     policy_version = policy.version
-    candidates: list[tuple[dict[str, Any], Window, dict[str, Any]]] = []
     opportunities: list[dict[str, Any]] = []
     failures: list[dict[str, Any]] = []
     visible_targets = 0
@@ -202,11 +189,7 @@ def build_catalog(
             failures.append({"target_id": target["id"], "target_name": target["name"], "reason": "年度粗筛无可见窗口"})
             continue
         visible_targets += 1
-        indexed = [_opportunity(target, window) for window in windows]
-        opportunities.extend(indexed)
-        if max_proposals:
-            candidates.extend((target, window, entry)
-                              for window, entry in zip(windows[:WINDOWS_PER_TARGET], indexed))
+        opportunities.extend(_opportunity(target, window) for window in windows)
     input_payload = {
         "identity": {"id": profile["identity"]["id"], "version": profile["identity"]["version"]},
         "targets": [
@@ -224,10 +207,6 @@ def build_catalog(
         "end": range_end,
         "coarse_step_s": coarse_step_s,
         "refine_step_s": refine_step_s,
-        "max_proposals": max_proposals,
-        "windows_per_target": WINDOWS_PER_TARGET,
-        "refine_window_limit": REFINE_WINDOW_LIMIT,
-        "multi_duration_window_limit": MULTI_DURATION_WINDOW_LIMIT,
         "policy_version": policy_version,
     }
     input_hash = sha256_text(json_dumps(input_payload))
@@ -264,44 +243,7 @@ def build_catalog(
         "status": PUBLISHED,
     }
 
-    proposals: list[dict[str, Any]] = []
-    ordered = sorted(
-        candidates,
-        key=lambda candidate: (round(candidate[1].min_range_au, 6), candidate[1].start.isoformat()),
-    )
-    physical_by_target = {target["id"]: prepare_physical(target["physical"])
-                          for target, windows in zip(targets, all_windows) if windows and max_proposals}
-    for index, (target, window, opportunity) in enumerate(ordered):
-        # Candidate ranking and unrefined plans use the published coarse precision.
-        window = replace(window, start=window.start.astimezone(timezone.utc), end=window.end.astimezone(timezone.utc),
-                         max_elevation_deg=round(window.max_elevation_deg, 3), min_range_au=round(window.min_range_au, 6))
-        if index < REFINE_WINDOW_LIMIT:
-            window = refine_window(window, target, profile, start, end, refine_step_s)
-        source_id = opportunity["opportunity_id"]
-        trace = _catalog_window_trace(source_id, window)
-        durations = DURATIONS_S if index < MULTI_DURATION_WINDOW_LIMIT else (REFERENCE_DURATION_S,)
-        for duration in durations:
-            proposal = build_proposal(
-                workspace_id=workspace_id,
-                profile=profile,
-                target=target,
-                window=window,
-                physical=physical_by_target[target["id"]],
-                policy=policy,
-                duration_s=duration,
-                catalog_version_id=catalog_id,
-                now=generated_at,
-            )
-            if proposal:
-                proposal["opportunity_id"] = source_id
-                proposal["evidence"].append(trace)
-                proposals.append(proposal)
-            if len(proposals) >= max_proposals:
-                break
-        if len(proposals) >= max_proposals:
-            break
     catalog["coverage"]["elapsed_ms"] = int((time.perf_counter() - started) * 1000)
-    catalog["coverage"]["proposal_count"] = len(proposals)
     diff = diff_catalogs(parent, catalog)
     catalog["coverage"]["diff_counts"] = {key: len(value) for key, value in diff.items()}
-    return catalog, proposals
+    return catalog

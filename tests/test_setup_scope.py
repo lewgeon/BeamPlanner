@@ -11,7 +11,7 @@ from tests.support import TempV2
 from beamplanner_status import KNOWN, UNKNOWN
 from beamplanner.config import PROJECT_ROOT, load_equipment
 from beamplanner.demo import synthetic_target
-from beamplanner.live_event import build_event_from_target
+from beamplanner.live_event import EventSearch, select_event_window
 from beamplanner.models import Window
 from beamplanner.quality import prepare_physical
 from beamplanner.utility import prepare_policy
@@ -104,36 +104,50 @@ class SetupPlanTests(unittest.TestCase):
 
 
 class EventWindowTests(unittest.TestCase):
-    def _build(self, profile: dict, target: dict, seconds: int):
+    def _select(self, profile: dict, target: dict, seconds: int):
         window = _window(seconds)
         with patch("beamplanner.live_event.coarse_windows", return_value=[window]), patch(
             "beamplanner.live_event.refine_window", return_value=window
         ):
-            return build_event_from_target(target, profile, window.start, window.end)
+            return select_event_window(target, profile, EventSearch(window.start, window.end, 3600, 60))
 
     def test_pre_scope_accepts_window_shorter_than_setup_plus_floor(self) -> None:
-        event = self._build(_profile("pre"), synthetic_target(2), 600)
-        self.assertEqual(event["nominal_window"]["start_utc"], iso(_window().start))
-        self.assertEqual(event["nominal_window"]["end_utc"],
-                         iso(_window().start + timedelta(seconds=600)))
+        window, note = self._select(_profile("pre"), synthetic_target(2), 600)
+        self.assertEqual(note, "")
+        self.assertEqual(window.start, _window().start)
+        self.assertEqual(window.end, _window().start + timedelta(seconds=600))
 
     def test_window_scope_rejects_same_window_with_scope_message(self) -> None:
-        with self.assertRaisesRegex(ValueError, "窗口内准备口径.*不足 780 秒"):
-            self._build(_profile("window"), synthetic_target(2), 600)
+        window, note = self._select(_profile("window"), synthetic_target(2), 600)
+        self.assertEqual(window, _window(600))
+        self.assertIn("无法容纳候选时长", note)
 
     def test_pre_scope_with_unknown_covariance_uses_window_message(self) -> None:
-        with self.assertRaisesRegex(ValueError, "窗口内准备口径.*不足 780 秒"):
-            self._build(_profile("pre"), synthetic_target(0), 600)
+        window, note = self._select(_profile("pre"), synthetic_target(0), 600)
+        self.assertEqual(window, _window(600))
+        self.assertIn("无法容纳候选时长", note)
+
+    def test_later_window_can_fit_when_highest_window_is_too_short(self) -> None:
+        short = _window(299)
+        start = short.end + timedelta(hours=1)
+        long = Window(start, start + timedelta(seconds=300), 40, 0.1, 60)
+        search = EventSearch(short.start, long.end, 60, 30)
+        with patch("beamplanner.live_event.coarse_windows", return_value=[long, short]), patch(
+            "beamplanner.live_event.refine_window", side_effect=lambda window, *_: window,
+        ) as refine:
+            window, note = select_event_window(synthetic_target(2), _profile("pre"), search)
+        self.assertEqual([call.args[0] for call in refine.call_args_list], [short, long])
+        self.assertEqual((window, note), (long, ""))
 
     def test_event_keeps_its_coarse_window_when_refinement_is_disjoint(self) -> None:
-        event = build_event_from_target(
-            synthetic_target(11), _profile("pre"),
-            parse_iso("2027-01-01T21:00:00Z"), parse_iso("2027-01-08T21:00:00Z"),
-            coarse_step_s=108000, refine_step_s=86400,
+        window, note = select_event_window(
+            synthetic_target(11), _profile("pre"), EventSearch(
+                parse_iso("2027-01-01T21:00:00Z"), parse_iso("2027-01-08T21:00:00Z"), 108000, 86400,
+            ),
         )
-        window = event["nominal_window"]
-        self.assertEqual(window["start_utc"], "2027-01-04T09:00:00+00:00")
-        self.assertEqual(window["end_utc"], "2027-01-06T21:00:00+00:00")
+        self.assertEqual(note, "")
+        self.assertEqual(iso(window.start), "2027-01-04T09:00:00+00:00")
+        self.assertEqual(iso(window.end), "2027-01-06T21:00:00+00:00")
 
 
 class SetupOverlapTests(unittest.TestCase):

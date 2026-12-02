@@ -5,11 +5,12 @@ from unittest.mock import patch
 
 from tests.support import TempV2
 
-from beamplanner_status import FEASIBILITY_URGENCY, KNOWN, UTILITY
+from beamplanner_status import FEASIBILITY_URGENCY, KNOWN, SUPERSEDED, UNKNOWN, UTILITY
 from beamplanner.events import ingest_event, ingest_fixture_events, load_fixture_events
 from beamplanner.proposals import rank_proposals
 from beamplanner.storage import (
     insert_notification,
+    get_event,
     latest_profile,
     list_events,
     list_notifications,
@@ -144,6 +145,52 @@ class EventTests(unittest.TestCase):
             proposals = list_proposals(connection, workspace, event_id=event["id"])
             self.assertTrue(proposals)
             self.assertTrue(all(item["g_status"] == "unknown" for item in proposals))
+
+    def test_covariance_status_controls_gain_and_orbit_update_can_restore_it(self) -> None:
+        fixture = next(event for event in load_fixture_events(self.temp.settings.fixture_dir / "events.json")
+                       if event["key"] == "evt-2027-tc3-live")
+        workspace = self.temp.workspace
+        with session(self.temp.settings.db_path) as connection:
+            profile = latest_profile(connection, workspace)
+            previous_id = None
+            for version, status in enumerate((None, "unknown", "non_gaussian", "known"), start=1):
+                with self.subTest(status=status):
+                    target = dict(fixture["target"], orbit_version=f"orbit-{version}")
+                    if status is None:
+                        del target["covariance_status"]
+                    else:
+                        target["covariance_status"] = status
+                    result = ingest_event(connection, workspace_id=workspace, profile=profile, event={
+                        **fixture, "event_type": "new_discovery" if version == 1 else "orbit_update",
+                        "event_version": version, "target": target,
+                    })
+                    known = status == "known"
+                    self.assertEqual((result["proposals"], result["notifications"]), (3, 1))
+                    self.assertEqual(result["ranking_mode"], UTILITY if known else FEASIBILITY_URGENCY)
+                    self.assertEqual(result["g_status"], KNOWN if known else UNKNOWN)
+                    for proposal in list_proposals(connection, workspace, event_id=result["event_id"]):
+                        self.assertEqual(proposal["g_nats"] is not None, known)
+                        self.assertEqual(proposal["u_value"] is not None, known)
+                    if previous_id is not None:
+                        previous = get_event(connection, workspace, previous_id)
+                        self.assertEqual(previous["status"], SUPERSEDED)
+                        self.assertEqual(previous["g_status"], UNKNOWN)
+                    previous_id = result["event_id"]
+
+    def test_invalid_covariance_status_is_rejected_before_writing(self) -> None:
+        fixture = next(event for event in load_fixture_events(self.temp.settings.fixture_dir / "events.json")
+                       if event["key"] == "evt-2027-tc3-live")
+        workspace = self.temp.workspace
+        with session(self.temp.settings.db_path) as connection:
+            profile = latest_profile(connection, workspace)
+            original = list_events(connection, workspace)
+            for status in ("typo", "", None, [], {}):
+                with self.subTest(status=status), self.assertRaisesRegex(ValueError, "covariance_status"):
+                    ingest_event(connection, workspace_id=workspace, profile=profile, event={
+                        **fixture, "target": {**fixture["target"], "covariance_status": status},
+                    })
+            self.assertEqual(list_events(connection, workspace), original)
+            self.assertEqual(list_notifications(connection, workspace), [])
 
     def test_orbit_update_supersedes_old_proposals(self) -> None:
         with session(self.temp.settings.db_path) as connection:

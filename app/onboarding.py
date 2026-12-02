@@ -51,7 +51,6 @@ DEFAULT_SURVEY = {
     "coarse_step_s": 3600,
     "refine_step_s": 60,
     "max_targets": 100,
-    "max_proposals": 220,
 }
 
 

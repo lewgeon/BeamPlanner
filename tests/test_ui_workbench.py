@@ -15,7 +15,7 @@ from app.render import render_page
 from app.server import BeamHandler
 from app.ui.pages.account import render_account
 from beamplanner_status import BLOCKED, QUALIFIED, READY, UTILITY
-from beamplanner.storage import latest_catalog, list_proposals, session
+from beamplanner.storage import session
 
 try:  # pragma: no cover - 按用例报告导入失败
     from app.ui import components as ui_components
@@ -152,18 +152,8 @@ class UIWorkbenchTests(unittest.TestCase):
         self.handler.settings = self.temp.settings
         self.handler._user = self.temp.user
         self.workspace_id = self.temp.workspace
-        with session(self.temp.settings.db_path) as connection:
-            catalog = latest_catalog(connection, self.workspace_id)
-            proposals = (
-                list_proposals(connection, self.workspace_id, catalog["id"])
-                if catalog
-                else []
-            )
-        self.proposal_id = next(
-            (item["id"] for item in proposals if item["ranking_mode"] == UTILITY), ""
-        )
-        if not self.proposal_id and proposals:
-            self.proposal_id = proposals[0]["id"]
+        proposals = self.temp.plan_demo_day()
+        self.proposal_id = next(item["id"] for item in proposals if item["ranking_mode"] == UTILITY)
 
     def tearDown(self) -> None:
         self.temp.cleanup()

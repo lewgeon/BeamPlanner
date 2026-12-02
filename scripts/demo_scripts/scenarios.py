@@ -6,7 +6,7 @@ from beamplanner.catalog import build_catalog
 from beamplanner.demo import seed_targets
 from beamplanner.events import ingest_fixture_events
 from beamplanner.schedule import seed_schedule
-from beamplanner.storage import insert_catalog, insert_proposals, list_targets
+from beamplanner.storage import insert_catalog, list_targets
 from beamplanner.utils import parse_iso
 
 from .schedule import prepare_dense_schedule
@@ -41,7 +41,7 @@ def full(
     limit = int(survey["max_targets"])
     if target_count > 0:
         limit = min(limit, target_count)
-    catalog, proposal_rows = build_catalog(
+    catalog = build_catalog(
         workspace_id=workspace_id,
         profile=profile,
         targets=list_targets(connection, limit),
@@ -51,9 +51,7 @@ def full(
         change_reason="合成目标与日程",
         coarse_step_s=int(survey["coarse_step_s"]),
         refine_step_s=int(survey["refine_step_s"]),
-        max_proposals=int(survey["max_proposals"]),
     )
     insert_catalog(connection, catalog)
-    insert_proposals(connection, proposal_rows)
 
     prepare_dense_schedule(connection, workspace_id, profile, per_month=per_month)

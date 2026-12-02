@@ -5,6 +5,7 @@ import json
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import date, timedelta
 from http.server import ThreadingHTTPServer
 from unittest.mock import patch
@@ -15,12 +16,14 @@ from tests.test_ui_workbench import _Doc
 from tests.http_forms import FormClient
 from app.server import BeamHandler
 from beamplanner_status import (
-    BLOCKED, CONFIRMED, FEASIBILITY_URGENCY, INFORMATION_NEEDED, KNOWN, NOMINAL, QUALIFIED, READY, REJECTED, UTILITY,
+    BLOCKED, CONFIRMED, FEASIBILITY_URGENCY, KNOWN, NOMINAL, QUALIFIED, READY, REJECTED, UTILITY,
 )
 from beamplanner.catalog import CATALOG_WINDOW_EVIDENCE, catalog_target_coverage, catalog_window_trace
 from beamplanner.demo import synthetic_target
 from beamplanner.ephemeris import visibility
 from beamplanner.events import ingest_event, load_fixture_events
+from beamplanner.live_event import build_event_from_target
+from beamplanner.models import Window
 from beamplanner.schedule import validate_items
 from beamplanner.storage import (
     get_preview, get_target, insert_preview, insert_schedule_version, latest_catalog, latest_profile, latest_schedule,
@@ -46,10 +49,43 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
         self.workspace = self.temp.workspace
         self.assertEqual(self.sign_in(self.temp.user["username"], self.temp.password)[0], 303)
 
+    def _ingest_schedule_case(self, db, profile, event, start, end):
+        search = {**event["search"], "start_utc": start, "end_utc": end}
+        window = Window(parse_iso(start), parse_iso(end), 45.0, 0.1, search["coarse_step_s"])
+        with patch("beamplanner.events.select_event_window", return_value=(window, "")):
+            return ingest_event(db, workspace_id=self.workspace, profile=profile, backfill=True,
+                                event={**event, "search": search})
+
     def _event_candidate(self, target_id, duration_s=300):
         with session(self.temp.settings.db_path) as db:
             event = next(e for e in list_events(db, self.workspace) if e["target_id"] == target_id)
             return next(p for p in list_proposals(db, self.workspace, event_id=event["id"]) if p["duration_s"] == duration_s)
+
+    def test_search_event_http_shows_station_window_and_frozen_proposal_evidence(self):
+        target = {**synthetic_target(2), "id": "event-computed", "canonical_id": "SIM-COMPUTED",
+                  "orbit_version": "recorded-orbit"}
+        event = build_event_from_target(target, "2027-01-29T00:00:00Z", "2027-01-31T00:00:00Z",
+                                        coarse_step_s=3600, refine_step_s=60)
+        fixture_dir = self.temp.settings.db_path.parent
+        (fixture_dir / "events.json").write_text(json.dumps({"events": [event]}), encoding="utf-8")
+        self.server.RequestHandlerClass.settings = replace(self.temp.settings, fixture_dir=fixture_dir)
+        fields = {"workspace": self.workspace, "csrf": self.csrf_at("/"), "event_key": event["key"]}
+        status, location, _ = self.request("/actions/inject_event", fields)
+        self.assertEqual(status, 303)
+        page = _Doc(self.request(location)[2])
+        detail = page.by_id("sec-selected")[0].deep_text()
+        self.assertIn("本站窗口（UTC）", detail)
+        self.assertIn("2027-01-29 21:10:00", detail)
+        self.assertNotIn("来源名义窗口", detail)
+        link = next(node.attrs["href"] for node in page.by_class("op-option") if node.deep_text().startswith("300 s"))
+        with session(self.temp.settings.db_path) as con:
+            con.execute("UPDATE targets SET orbit_version='newer' WHERE id=?", (target["id"],))
+        status, _, body = self.request(link)
+        self.assertEqual(status, 200)
+        self.assertIn("计算所用轨道版本", body)
+        self.assertIn("recorded-orbit", body)
+        self.assertIn("0.214860", body)
+        self.assertNotIn('>event_window<', body)
 
     def test_account_return_links_are_local_and_scoped_to_current_membership(self):
         origin = "/?" + urlencode({"workspace": self.workspace, "tab": "equipment"})
@@ -72,7 +108,7 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
         self.assertEqual(status, 303)
         self.assertEqual(parse_qs(urlsplit(redirect).query)["return_to"], [origin])
 
-    def test_event_details_keep_source_window_and_site_assessment_separate_after_site_edit(self):
+    def test_event_details_recompute_station_window_after_site_edit(self):
         with session(self.temp.settings.db_path) as db:
             event_id = next(e["id"] for e in list_events(db, self.workspace) if e["target_id"] == "tgt-2027-xa1")
         query = urlencode({"workspace": self.workspace, "tab": "events", "event": event_id})
@@ -83,30 +119,21 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
             status, _, fragment = self.request("/api/operations/events?region=inspector&" + query)
             self.assertEqual(status, 200)
             self.assertIn(fragment, page)
-            sections = {node.attrs["aria-labelledby"]: node.deep_text() for node in _Doc(fragment).tags("section")
-                        if node.attrs.get("aria-labelledby")}
-            return sections["event-source-window"], sections["event-assessment"], _Doc(fragment)
+            return _Doc(fragment).by_id("sec-selected")[0].deep_text()
 
-        source, local, initial = detail()
-        self.assertIn("2027-03-12 18:00:00–22:00:00", source)
-        self.assertIn("纬度 40.0 °，经度 116.0 °，海拔 100.0 m", source)
-        self.assertIn("参考站最大仰角42.0°", source)
-        self.assertIn("参考站址与当前站址一致", local)
-        self.assertIn("已生成候选方案", local)
-        self.assertEqual(len(initial.by_class("op-option")), 3)
-
+        original = detail()
+        self.assertIn("本站窗口（UTC）2027-03-12 18:00:00–22:00:00", original)
+        self.assertIn("最大仰角58.4°", original)
+        self.assertIn("设备配置 2026.11-demo", original)
         page = _Doc(self.request("/?tab=equipment&edit=1")[2])
         editor = next(form for form in page.tags("form") if form.attrs.get("action") == "/actions/update_equipment")
         fields = {node.attrs["name"]: node.attrs.get("value", "") for node in editor.walk() if node.tag == "input"}
         self.assertEqual(self.request("/actions/update_equipment", {**fields, "altitude_m": "101"})[0], 303)
-        same_source, local, revised = detail()
-        self.assertEqual(same_source, source)
-        self.assertIn("参考站址与当前站址不同", local)
-        self.assertIn("未生成候选方案", local)
-        self.assertIn("需要本站星历", local)
-        self.assertIn("暂无可执行方案", revised.by_id("sec-selected")[0].deep_text())
-        self.assertEqual(len(revised.by_class("op-option")), 3)  # retained under historical proposals
-        self.assertIn("历史方案 · 3", revised.by_id("sec-selected")[0].deep_text())
+        revised = detail()
+        self.assertIn("设备配置 edit-0001", revised)
+        self.assertIn("已生成候选方案", revised)
+        self.assertIn("历史方案 · 3", revised)
+        self.assertIn("2027-03-12 18:00:00–22:00:00", revised)
 
     def test_event_with_gain_but_missing_cost_stays_available_and_notifies(self):
         with session(self.temp.settings.db_path) as db:
@@ -143,27 +170,24 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
         detail = page.by_class("op-option")[0].attrs["href"]
         self.assertIn("U 不可用", self.request(detail)[2])
 
-    def test_event_details_report_missing_inputs_separately_from_site_match(self):
+    def test_event_details_distinguish_missing_inputs(self):
         original = load_fixture_events(self.temp.settings.fixture_dir / "events.json")[0]
         cases = (
-            ("missing-target", {"target": None}, "参考站址与当前站址一致", "缺少目标资料"),
-            ("missing-window", {"target": synthetic_target(0), "nominal_window": None},
-             "来源未提供名义窗口", "缺少名义观测窗口"),
+            ("missing-target", {"target": None}, "缺少目标资料"),
+            ("missing-orbit", {"target": {**original["target"], "elements": {}}}, "缺少轨道根数"),
+            ("missing-physical", {"target": {**original["target"], "physical": {}}}, "缺少有效的直径或反照率"),
         )
-        expected = []
         with session(self.temp.settings.db_path) as db:
             profile = latest_profile(db, self.workspace)
-            for key, overrides, source, reason in cases:
-                event = ingest_event(db, workspace_id=self.workspace, profile=profile, backfill=True,
-                                     event={**original, "key": key, **overrides})
-                expected.append((event["event_id"], source, reason))
-        for event_id, source, reason in expected:
-            with self.subTest(event=event_id):
-                page = self.request("/?" + urlencode({"tab": "events", "event": event_id}))[2]
-                self.assertIn(source, page)
+            records = [(key, reason, ingest_event(db, workspace_id=self.workspace, profile=profile, backfill=True,
+                                                   event={**original, "key": key, "event_version": version, **overrides}))
+                       for version, (key, overrides, reason) in enumerate(cases, start=2)]
+        for key, reason, record in records:
+            with self.subTest(key=key):
+                page = self.request("/?" + urlencode({"tab": "events", "event": record["event_id"]}))[2]
                 self.assertIn(reason, page)
-                self.assertIn("未生成候选方案", page)
-                self.assertNotIn("已生成候选方案", page)
+                self.assertIn("暂无可执行方案", page)
+                self.assertEqual("本站窗口（UTC）" in page, key == "missing-physical")
 
     def test_event_details_distinguish_historical_assessment_from_late_unassessed_event(self):
         fixtures = {e["key"]: e for e in load_fixture_events(self.temp.settings.fixture_dir / "events.json")}
@@ -227,33 +251,54 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
         self.assertEqual(fields["积分观测（UTC）"], "2027-01-01 01:16:00–01:21:00 · 300 s")
         self.assertEqual(fields["所需设备占用（UTC）"], "2027-01-01 01:08:00–01:21:00")
 
+        fields = {"workspace": self.workspace, "csrf": self.csrf_at("/")}
+        status, preview_url, _ = self.request("/actions/preview", {**fields, "proposal_id": proposal["id"]})
+        self.assertEqual(status, 303)
+        preview_id = parse_qs(urlsplit(preview_url).query)["preview"][0]
+        status, _, _ = self.request("/actions/confirm", {
+            **fields, "preview_id": preview_id, "idempotency_key": "publish-historical-catalog",
+        })
+        self.assertEqual(status, 303)
         with session(self.temp.settings.db_path) as db:
+            published = latest_schedule(db, self.workspace)
+            self.assertTrue(any(item.get("proposal_id") == proposal["id"] for item in published["items"]))
+            historical_evidence = [{key: value for key, value in item.items() if key != "day"}
+                                   if item == trace else item for item in proposal["evidence"]]
+            db.execute("UPDATE proposals SET evidence=? WHERE id=?", (json.dumps(historical_evidence), proposal["id"]))
+        day_results = _Doc(self.request(location)[2]).by_id("catalog-results")[0]
+        day_links = [link.attrs.get("href", "") for link in day_results.walk() if link.tag == "a"]
+        self.assertEqual(sum("proposal=" in href for href in day_links), 2)
+        self.assertTrue(all("proposal=" + proposal["id"] not in href for href in day_links))
+        self.assertEqual(self.request(path)[0], 200)
+        with session(self.temp.settings.db_path) as db:
+            legacy_coverage = {**catalog["coverage"], "full_windows": False}
+            db.execute("UPDATE catalog_versions SET coverage=? WHERE id=?", (json.dumps(legacy_coverage), catalog["id"]))
+        status, _, page = self.request(path)
+        self.assertEqual(status, 200)
+        fields = {row.children[0].deep_text(): row.children[1].deep_text()
+                  for row in _Doc(page).by_class("fields__row")}
+        self.assertEqual(fields["目录粗筛窗口（UTC）"], "未记录")
+        self.assertEqual(fields["方案计算窗口（UTC）"], "2027-01-01 01:16:00–12:47:00")
+        self.assertEqual(fields["计算窗口最近距离 / AU"], f'{refined["min_range_au"]:.6f}')
+        agenda = "/?" + urlencode({"tab": "schedule", "version": published["id"], "agenda_day": "2027-01-01"})
+        self.assertIn("proposal=" + proposal["id"], self.request(agenda)[2])
+        with session(self.temp.settings.db_path) as db:
+            self.assertEqual(latest_schedule(db, self.workspace), published)
             legacy_evidence = [item for item in proposal["evidence"] if item != trace]
             db.execute("UPDATE proposals SET evidence=? WHERE id=?", (json.dumps(legacy_evidence), proposal["id"]))
         status, _, page = self.request(path)
         self.assertEqual(status, 200)
         self.assertIn("该目录方案未保存计算窗口证据", page)
+        self.assertIn('<dt class="fields__term">目录粗筛窗口（UTC）</dt><dd class="fields__value">未记录</dd>', page)
         self.assertNotIn("方案计算窗口（UTC）", page)
         self.assertIn('<dt class="fields__term">计算窗口最近距离 / AU</dt><dd class="fields__value">—</dd>', page)
-        with session(self.temp.settings.db_path) as db:
-            plans = sorted(list_proposals(db, self.workspace, catalog["id"]), key=lambda plan: plan["duration_s"])
-            for plan, (mode, utility) in zip(plans, ((INFORMATION_NEEDED, 0.6), (FEASIBILITY_URGENCY, None), (UTILITY, 0.1)),
-                                             strict=True):
-                db.execute("UPDATE proposals SET ranking_mode=?, u_value=? WHERE id=?", (mode, utility, plan["id"]))
-            legacy_coverage = {**catalog["coverage"], "full_windows": False}
-            db.execute("UPDATE catalog_versions SET coverage=? WHERE id=?", (json.dumps(legacy_coverage), catalog["id"]))
-        legacy = _Doc(self.request("/?" + urlencode({"tab": "catalog", "catalog": catalog["id"], "view": "proposals"}))[2])
-        records = legacy.by_id("catalog-results")[0]
-        ids = [parse_qs(urlsplit(a.attrs["href"]).query)["proposal"][0] for a in records.walk()
-               if a.tag == "a" and "proposal=" in a.attrs["href"]]
-        self.assertEqual(ids, [plans[0]["id"], plans[2]["id"], plans[1]["id"]])
 
-    def test_event_proposal_details_show_source_and_preparation_on_either_side_of_window_start(self):
+    def test_event_proposal_details_show_station_window_and_preparation_on_either_side(self):
         with session(self.temp.settings.db_path) as db:
             ids = {e["target_id"]: e["id"] for e in list_events(db, self.workspace)}
         examples = (
-            ("tgt-2027-xa1", "2027-03-12", "18:00:00", "22:00:00", "17:52:00", "18:00:00", "18:05:00", "计算窗口前", "0.080000"),
-            ("tgt-2027-qb2", "2027-04-02", "20:00:00", "23:30:00", "20:00:00", "20:08:00", "20:13:00", "计算窗口内", "0.120000"),
+            ("tgt-2027-xa1", "2027-03-12", "18:00:00", "22:00:00", "17:52:00", "18:00:00", "18:05:00", "计算窗口前", "0.088920"),
+            ("tgt-2027-qb2", "2027-04-02", "20:00:00", "23:30:00", "20:00:00", "20:08:00", "20:13:00", "计算窗口内", "0.118277"),
         )
         for target, day, start, end, preparation, integration, finish, scope, distance in examples:
             with self.subTest(target=target):
@@ -263,8 +308,7 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
                 status, _, page = self.request(link)
                 self.assertEqual(status, 200)
                 fields = {row.children[0].deep_text(): row.children[1].deep_text() for row in _Doc(page).by_class("fields__row")}
-                self.assertEqual(fields["事件来源名义窗口（UTC）"], f"{day} {start}–{end}")
-                self.assertEqual(fields["方案计算窗口（UTC）"], "采用事件来源名义窗口")
+                self.assertEqual(fields["方案计算窗口（UTC）"], f"{day} {start}–{end}")
                 self.assertEqual(fields["设备准备（UTC）"], f"{day} {preparation}–{integration} · 480 s · {scope}")
                 self.assertEqual(fields["积分观测（UTC）"], f"{day} {integration}–{finish} · 300 s")
                 self.assertEqual(fields["所需设备占用（UTC）"], f"{day} {preparation}–{finish}")
@@ -305,7 +349,7 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
         self.assertEqual(self.request("/actions/update_equipment", {**values, "setup_seconds": "0"})[0], 303)
         template = load_fixture_events(self.temp.settings.fixture_dir / "events.json")[0]
         event = {**template, "key": "fractional-window", "event_type": "orbit_update", "event_version": 2,
-                 "nominal_window": {**template["nominal_window"], "start_utc": "2027-03-13T02:00:00.200000+08:00"}}
+                 "search": {**template["search"], "start_utc": "2027-03-13T02:00:00.200000+08:00"}}
         with session(self.temp.settings.db_path) as db:
             profile = latest_profile(db, self.workspace)
             record = ingest_event(db, workspace_id=self.workspace, profile=profile, event=event, backfill=True)
@@ -318,17 +362,16 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
         self.assertEqual(fields["设备准备（UTC）"], "无需设备准备")
         self.assertEqual(fields["积分观测（UTC）"], f"{period} · 300 s")
         self.assertEqual(fields["所需设备占用（UTC）"], period)
-        self.assertEqual(fields["事件来源名义窗口（UTC）"], "2027-03-12 18:00:00.200000–22:00:00")
+        self.assertEqual(fields["方案计算窗口（UTC）"], "2027-03-12 18:00:00.200000–22:00:00")
 
-    def test_generates_selected_day_outside_seeded_windows_and_previews_cross_midnight_source(self):
+    def test_generates_selected_day_and_previews_cross_midnight_source(self):
         target_id = synthetic_target(2)["id"]
         day = "2027-01-16"
         with session(self.temp.settings.db_path) as db:
             catalog = latest_catalog(db, self.workspace)
             baseline = latest_schedule(db, self.workspace)
             original = list_proposals(db, self.workspace, catalog["id"])
-            self.assertTrue(any(p["target_id"] == target_id for p in original))
-            self.assertFalse(any(p["target_id"] == target_id and p["start_utc"].startswith(day) for p in original))
+            self.assertEqual(original, [])
             source = next(w for w in catalog["opportunities"] if w["target_id"] == target_id
                           and w["start_utc"] == "2027-01-15T23:00:00+00:00")
         action = "/actions/generate_day_proposals"
@@ -561,7 +604,7 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
             self.assertIn(version["id"], body)
             self.assertIn("setup_scope", body)
 
-    def test_catalog_summary_failure_can_be_rebuilt_from_the_error_page(self):
+    def test_catalog_summary_failure_is_rejected_without_rebuild_form(self):
         fields = {"workspace": self.workspace, "csrf": self.csrf_at("/")}
         self.assertEqual(self.request("/actions/survey", fields)[0], 303)
         with session(self.temp.settings.db_path) as db:
@@ -575,14 +618,96 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
         self.assertIn(revision["id"], page)
         self.assertIn("coverage.diff_counts", page)
         self.assertEqual(self.request("/api/catalog/results?" + query)[0], 422)
-        rebuild = next(node for node in _Doc(page).tags("form") if node.attrs["action"] == "/actions/survey")
-        payload = {node.attrs["name"]: node.attrs["value"] for node in rebuild.walk() if node.tag == "input"}
-        self.assertEqual(payload, fields)
-        self.assertEqual(self.request(rebuild.attrs["action"], payload)[0], 303)
+        self.assertEqual([node for node in _Doc(page).tags("form") if node.attrs["action"] == "/actions/survey"], [])
+
+        status, location, _ = self.request("/actions/survey", fields)
+        self.assertEqual(status, 303)
+        self.assertEqual(self.request(location)[0], 200)
         with session(self.temp.settings.db_path) as db:
             newest = latest_catalog(db, self.workspace)
             self.assertEqual(newest["parent_id"], revision["id"])
-            self.assertEqual(newest["coverage"]["diff_counts"], {"added": 0, "changed": 0, "removed": 0})
+            self.assertEqual(newest["coverage"]["diff_counts"], {"added": 0, "removed": 0, "changed": 0})
+
+    def test_legacy_catalog_is_rejected_and_excluded_from_survey_parent(self):
+        with session(self.temp.settings.db_path) as db:
+            previous = latest_catalog(db, self.workspace)
+        fields = {"workspace": self.workspace, "csrf": self.csrf_at("/")}
+        self.assertEqual(self.request("/actions/survey", fields)[0], 303)
+        with session(self.temp.settings.db_path) as db:
+            revision = latest_catalog(db, self.workspace)
+        query = urlencode({"workspace": self.workspace, "catalog": revision["id"]})
+        page_url = "/?tab=catalog&" + query
+        fragment_url = "/api/catalog/results?" + query
+        missing_flag = {**revision["coverage"]}
+        del missing_flag["full_windows"]
+        missing_revisions = {**revision["coverage"]}
+        del missing_revisions["target_revisions"]
+        for coverage in ({**revision["coverage"], "full_windows": False}, {**revision["coverage"], "full_windows": 1},
+                         missing_flag, missing_revisions):
+            with self.subTest(coverage_keys=tuple(coverage), full_windows=coverage.get("full_windows")):
+                with session(self.temp.settings.db_path) as db:
+                    db.execute("UPDATE catalog_versions SET coverage=? WHERE id=?",
+                               (json.dumps(coverage), revision["id"]))
+                for url in (page_url, fragment_url):
+                    status, _, page = self.request(url)
+                    self.assertEqual(status, 422)
+                    self.assertIn(revision["id"], page)
+                    self.assertIn("该目录为旧格式，请重新生成年度目录", page)
+        status, _, page = self.request("/")
+        self.assertEqual(status, 422)
+        self.assertEqual([node for node in _Doc(page).tags("form") if node.attrs["action"] == "/actions/survey"], [])
+
+        history_url = "/?" + urlencode({"tab": "catalog", "workspace": self.workspace, "catalog": previous["id"]})
+        status, _, history = self.request(history_url)
+        self.assertEqual(status, 200)
+        generate = next(node for node in _Doc(history).tags("form") if node.attrs["action"] == "/actions/survey")
+        submitted = {node.attrs["name"]: node.attrs["value"] for node in generate.walk() if node.tag == "input"}
+        self.assertEqual(submitted, fields)
+        status, location, _ = self.request(generate.attrs["action"], submitted)
+        self.assertEqual(status, 303)
+        self.assertEqual(self.request(location)[0], 200)
+        with session(self.temp.settings.db_path) as db:
+            self.assertIsNone(latest_catalog(db, self.workspace)["parent_id"])
+
+    def test_catalog_accepts_empty_opportunities_and_reports_damaged_rows(self):
+        fields = {"workspace": self.workspace, "csrf": self.csrf_at("/")}
+        with session(self.temp.settings.db_path) as db:
+            catalog = latest_catalog(db, self.workspace)
+            db.execute("UPDATE catalog_versions SET opportunities='[]', opportunity_count=0, n_visible=0 WHERE id=?",
+                       (catalog["id"],))
+        query = urlencode({"workspace": self.workspace, "catalog": catalog["id"]})
+        url = "/api/catalog/results?" + query
+        self.assertEqual(self.request("/?tab=catalog&" + query)[0], 200)
+        self.assertEqual(self.request(url)[0], 200)
+        for opportunities, message in (("[", "包含无效 JSON"), ("{}", "需要 JSON 列表")):
+            with self.subTest(opportunities=opportunities):
+                with session(self.temp.settings.db_path) as db:
+                    db.execute("UPDATE catalog_versions SET opportunities=? WHERE id=?",
+                               (opportunities, catalog["id"]))
+                status, _, body = self.request(url)
+                self.assertEqual(status, 422)
+                self.assertIn(f"目录 {catalog['id']} 的 opportunities {message}", body)
+        for bad_field, value, message in (("target_revisions", [], "需要对象"), ("failures", {}, "需要对象列表")):
+            with self.subTest(bad_field=bad_field):
+                coverage = {**catalog["coverage"], "full_windows": False, bad_field: value}
+                with session(self.temp.settings.db_path) as db:
+                    db.execute("UPDATE catalog_versions SET coverage=?, opportunities='[]' WHERE id=?",
+                               (json.dumps(coverage), catalog["id"]))
+                status, _, body = self.request(url)
+                self.assertEqual(status, 422)
+                self.assertIn(f"coverage.{bad_field} {message}", body)
+        with session(self.temp.settings.db_path) as db:
+            coverage = {**catalog["coverage"], "full_windows": False}
+            db.execute("UPDATE catalog_versions SET coverage=?, opportunities='[' WHERE id=?",
+                       (json.dumps(coverage), catalog["id"]))
+        status, _, body = self.request(url)
+        self.assertEqual(status, 422)
+        self.assertIn("opportunities 包含无效 JSON", body)
+        status, location, _ = self.request("/actions/survey", fields)
+        self.assertEqual(status, 303)
+        self.assertIn("opportunities 包含无效 JSON", parse_qs(urlsplit(location).query)["msg"][0])
+        with session(self.temp.settings.db_path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM catalog_versions").fetchone()[0], 1)
 
     def test_past_first_equipment_use_blocks_preview_and_confirmation_before_window_end(self):
         fields = {"workspace": self.workspace, "csrf": self.csrf_at("/")}
@@ -854,9 +979,8 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
                 ("outage", "2027-02-01T08:30:00Z", "2027-02-01T09:30:00Z", "与停机“设备维护（停机）”冲突"),
             ):
                 event = {**source, "key": "s1-" + key,
-                         "target": {**source["target"], "id": "target-" + key, "canonical_id": key, "name": key},
-                         "nominal_window": {**source["nominal_window"], "start_utc": first, "end_utc": last}}
-                record = ingest_event(db, workspace_id=self.workspace, profile=profile, event=event, backfill=True)
+                         "target": {**source["target"], "id": "target-" + key, "canonical_id": key, "name": key}}
+                record = self._ingest_schedule_case(db, profile, event, first, last)
                 plan = next(p for p in list_proposals(db, self.workspace, event_id=record["event_id"]) if p["duration_s"] == 300)
                 candidates.append((plan, message, "unschedulable"))
         for plan, message, code in candidates:
@@ -886,10 +1010,9 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
                     profile = latest_profile(db, self.workspace)
                     base_id = latest_schedule(db, self.workspace)["id"]
                     event = {**source, "key": "s5-" + key,
-                             "target": {**source["target"], "id": "s5-" + key, "canonical_id": "s5-" + key, "name": key},
-                             "nominal_window": {**source["nominal_window"], "start_utc": starts,
-                                                "end_utc": (parse_iso(starts) + timedelta(hours=1)).isoformat()}}
-                    entry = ingest_event(db, workspace_id=self.workspace, profile=profile, event=event, backfill=True)
+                             "target": {**source["target"], "id": "s5-" + key, "canonical_id": "s5-" + key, "name": key}}
+                    end = (parse_iso(starts) + timedelta(hours=1)).isoformat()
+                    entry = self._ingest_schedule_case(db, profile, event, starts, end)
                     proposal = next(p for p in list_proposals(db, self.workspace, event_id=entry["event_id"])
                                     if p["duration_s"] == 300)
                 self.assertEqual(proposal["setup_scope"], "window")
@@ -941,10 +1064,8 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
             base = latest_schedule(db, self.workspace)
             source = next(e for e in load_fixture_events(self.temp.settings.fixture_dir / "events.json")
                           if e["key"] == "evt-2027-qb2-short-arc")
-            event = {**source, "key": "s2-replacement",
-                     "nominal_window": {**source["nominal_window"], "start_utc": "2027-04-03T23:55:00Z",
-                                        "end_utc": "2027-04-04T01:00:00Z"}}
-            entry = ingest_event(db, workspace_id=self.workspace, profile=profile, event=event, backfill=True)
+            event = {**source, "key": "s2-replacement"}
+            entry = self._ingest_schedule_case(db, profile, event, "2027-04-03T23:55:00Z", "2027-04-04T01:00:00Z")
             candidate = next(p for p in list_proposals(db, self.workspace, event_id=entry["event_id"])
                              if p["duration_s"] == 300)
             tasks = [
@@ -1065,11 +1186,16 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
         with session(self.temp.settings.db_path) as db:
             original = latest_catalog(db, self.workspace)
             baseline = latest_schedule(db, self.workspace)
+        fields = {"workspace": self.workspace, "csrf": self.csrf_at("/")}
+        status, _, _ = self.request("/actions/generate_day_proposals", {
+            **fields, "catalog": original["id"], "target": synthetic_target(2)["id"], "day": "2027-01-01",
+        })
+        self.assertEqual(status, 303)
+        with session(self.temp.settings.db_path) as db:
             proposals = list_proposals(db, self.workspace, original["id"])
             self.assertTrue(any(p["duration_s"] > 300 for p in proposals))
             selected = next(p for p in proposals if p["ranking_mode"] == UTILITY)
 
-        fields = {"workspace": self.workspace, "csrf": self.csrf_at("/")}
         status, location, _ = self.request("/actions/preview", {**fields, "proposal_id": selected["id"]})
         self.assertEqual(status, 303)
         preview_id = parse_qs(urlsplit(location).query)["preview"][0]

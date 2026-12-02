@@ -120,7 +120,7 @@ class RefactorContractTests(unittest.TestCase):
             ("radar", "frequency_hz", "0", 0), ("radar", "bandwidth_hz", "nan", float("nan")),
             ("constraints", "max_continuous_seconds", "0", 0),
             ("survey", "coarse_step_s", "0", 0), ("survey", "refine_step_s", "0", 0),
-            ("survey", "max_targets", "0", 0), ("survey", "max_proposals", "0", 0),
+            ("survey", "max_targets", "0", 0),
             ("survey", "annual_end", '"2026-01-01T00:00:00Z"', "2026-01-01T00:00:00Z"),
         )
         save_profile(self.db, "station", self.profile)
@@ -278,29 +278,21 @@ class RefactorContractTests(unittest.TestCase):
             self.assertEqual((again["status"], again["event_id"], again["notifications"]),
                              ("duplicate", first["event_id"], 0))
 
-    def test_nominal_window_requires_explicit_station_and_positive_integer_step(self):
+    def test_event_collection_time_distinguishes_missing_from_invalid(self):
         kwargs = dict(workspace_id="station", profile=self.profile, backfill=True)
-        coordinates = {key: self.profile["station"][key] for key in ("latitude_deg", "longitude_deg", "altitude_m")}
-        window = {"start_utc": "2027-01-15T09:00:00Z", "end_utc": "2027-01-15T10:00:00Z",
-                  "distance_au": 0.01, "max_elevation_deg": 60, "step_s": 3600}
-        event = {"key": "nominal", "target": self.target, "nominal_window": window, "reference_station": coordinates}
-        for override, field in (
-            ({"reference_station": None}, "reference_station"),
-            ({"reference_station": {}}, "reference_station.latitude_deg"),
-            ({"nominal_window": {key: value for key, value in window.items() if key != "step_s"}}, "step_s"),
-            ({"nominal_window": {**window, "step_s": 0}}, "step_s"),
-            ({"nominal_window": {**window, "step_s": 1.5}}, "step_s"),
-        ):
-            with self.subTest(override=override), self.assertRaisesRegex(ValueError, field):
-                ingest_event(self.db, **kwargs, event={**event, **override})
+        for invalid in ("", " ", None, "2027-01-01"):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "fetched_at"):
+                ingest_event(self.db, **kwargs, event={"key": "timed", "fetched_at": invalid})
         self.assertEqual(self.db.execute("SELECT count(*) FROM source_snapshots").fetchone()[0], 0)
-        complete = ingest_event(self.db, **kwargs, event=event)
-        self.assertGreater(complete["proposals"], 0)
-        incomplete = ingest_event(self.db, **kwargs, event={"key": "no-window", "nominal_window": None,
-                                                             "target": {**self.target, "id": "other-target",
-                                                                        "canonical_id": "other-target"}})
-        self.assertEqual((incomplete["status"], incomplete["ranking_mode"], incomplete["proposals"]),
-                         (INSERTED, INFORMATION_NEEDED, 0))
+        when = datetime(2027, 1, 1, tzinfo=timezone.utc)
+        with patch("beamplanner.events.utcnow", return_value=when):
+            defaulted = ingest_event(self.db, **kwargs, event={"key": "no-time"})
+            explicit = ingest_event(self.db, **kwargs, event={
+                "key": "timed", "fetched_at": "2027-01-02T08:00:00+08:00",
+            })
+        rows = {row["id"]: row["fetched_at"] for row in list_events(self.db, "station")}
+        self.assertEqual(rows[defaulted["event_id"]], "2027-01-01T00:00:00+00:00")
+        self.assertEqual(rows[explicit["event_id"]], "2027-01-02T00:00:00+00:00")
 
     def test_noncanonical_stored_event_key_blocks_import_and_replay(self):
         kwargs = dict(workspace_id="station", profile=self.profile, backfill=True)

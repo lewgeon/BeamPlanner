@@ -766,8 +766,8 @@ def insert_catalog(connection: sqlite3.Connection, catalog: dict[str, Any]) -> N
             catalog["target_count"],
             catalog["opportunity_count"],
             catalog["n_visible"],
-            json_dumps(catalog.get("coverage", {})),
-            json_dumps(catalog.get("opportunities", [])),
+            json_dumps(catalog["coverage"]),
+            json_dumps(catalog["opportunities"]),
             catalog.get("change_reason", ""),
             catalog.get("status", PUBLISHED),
         ),
@@ -778,10 +778,8 @@ class StoredRecordError(ValueError):
     """业务记录不符合当前存储契约。"""
 
 
-class CatalogSummaryError(StoredRecordError):
-    def __init__(self, catalog_id: str, workspace_id: str) -> None:
-        self.workspace_id = workspace_id
-        super().__init__(f"目录 {catalog_id} 的 coverage.diff_counts 缺失或无效")
+class LegacyCatalogError(StoredRecordError):
+    """目录缺少全量窗口或目标版本来源。"""
 
 
 def _stored_json(data: dict[str, Any], record: str, field: str, expected: type) -> Any:
@@ -806,29 +804,43 @@ def _catalog_opportunities(data: dict[str, Any]) -> list[dict[str, Any]]:
     return opportunities
 
 
+def _catalog_coverage(data: dict[str, Any]) -> dict[str, Any]:
+    coverage = _stored_json(data, "目录", "coverage", dict)
+    if "failures" in coverage:
+        failures = coverage["failures"]
+        if not isinstance(failures, list) or any(not isinstance(item, dict) for item in failures):
+            raise StoredRecordError(f"目录 {data['id']} 的 coverage.failures 需要对象列表")
+    if "target_revisions" in coverage and not isinstance(coverage["target_revisions"], dict):
+        raise StoredRecordError(f"目录 {data['id']} 的 coverage.target_revisions 需要对象")
+    if coverage.get("full_windows") is not True or "target_revisions" not in coverage:
+        raise LegacyCatalogError(f"目录 {data['id']}：该目录为旧格式，请重新生成年度目录")
+    return coverage
+
+
 def catalog_refresh_parent(connection: sqlite3.Connection, workspace_id: str) -> dict[str, Any] | None:
     row = connection.execute(
-        "SELECT id, opportunities FROM catalog_versions WHERE workspace_id = ? "
+        "SELECT id, coverage, opportunities FROM catalog_versions WHERE workspace_id = ? "
         "ORDER BY generated_at DESC, rowid DESC LIMIT 1", (workspace_id,),
     ).fetchone()
     if row is None:
         return None
     data = dict(row)
-    data["opportunities"] = _catalog_opportunities(data)
-    return data
+    opportunities = _catalog_opportunities(data)
+    try:
+        _catalog_coverage(data)
+    except LegacyCatalogError:
+        return None
+    return {"id": data["id"], "opportunities": opportunities}
 
 
 def _catalog_row(row: sqlite3.Row) -> dict[str, Any]:
     data = dict(row)
-    coverage = _stored_json(data, "目录", "coverage", dict)
     data["opportunities"] = _catalog_opportunities(data)
-    failures = coverage.get("failures", [])
-    if not isinstance(failures, list) or any(not isinstance(item, dict) for item in failures):
-        raise StoredRecordError(f"目录 {data['id']} 的 coverage.failures 需要对象列表")
+    coverage = _catalog_coverage(data)
     if data["parent_id"] is not None:
         counts = coverage.get("diff_counts")
         if not isinstance(counts, dict) or any(type(counts.get(key)) is not int for key in ("added", "removed", "changed")):
-            raise CatalogSummaryError(data["id"], data["workspace_id"])
+            raise StoredRecordError(f"目录 {data['id']}：coverage.diff_counts 缺失或无效")
     data["coverage"] = coverage
     return data
 

@@ -28,17 +28,18 @@ def _origin(ctx: Mapping[str, Any], proposal: Mapping[str, Any], workspace: str)
 
 
 def _catalog_windows(trace: Mapping[str, Any] | None) -> str:
+    coarse = trace["coarse"] if trace is not None else None
+    coarse_field = ("目录粗筛窗口（UTC）", fmt_utc_interval(coarse["start_utc"], coarse["end_utc"]) if coarse else "未记录")
     if trace is None:
-        return '<p class="op-note">该目录方案未保存计算窗口证据。</p>'
+        return field_list((coarse_field,), columns=1) + '<p class="op-note">该目录方案未保存计算窗口证据。</p>'
 
-    coarse = trace["coarse"]
     calculation = trace["refined"]
     if calculation:
         calculated = fmt_utc_interval(calculation["start_utc"], calculation["end_utc"])
     else:
-        calculated = "采用目录粗筛窗口" if coarse else "未找到计算窗口"
+        calculated = "采用目录粗筛窗口" if coarse else "未记录"
     return field_list((
-        ("目录粗筛窗口（UTC）", fmt_utc_interval(coarse["start_utc"], coarse["end_utc"]) if coarse else "未找到关联窗口"),
+        coarse_field,
         ("方案计算窗口（UTC）", calculated),
     ), columns=1)
 
@@ -60,12 +61,20 @@ def _window(ctx: Mapping[str, Any], proposal: Mapping[str, Any], target: Mapping
     if proposal.get("catalog_version_id"):
         windows = _catalog_windows(ctx.get("proposal_catalog_windows"))
     elif proposal.get("event_id"):
-        event_window = ctx.get("proposal_event_window")
-        windows = field_list((
-            ("事件来源名义窗口（UTC）", fmt_utc_interval(event_window["start_utc"], event_window["end_utc"])
-             if event_window else "未找到关联窗口"),
-            ("方案计算窗口（UTC）", "采用事件来源名义窗口" if event_window else "未找到计算窗口"),
-        ), columns=1)
+        trace = ctx.get("proposal_event_trace")
+        if trace:
+            window = trace["window"]
+            windows = field_list((
+                ("方案计算窗口（UTC）", fmt_utc_interval(window["start_utc"], window["end_utc"])),
+                ("计算所用轨道版本", fmt_text(trace["orbit_version"])),
+                ("计算所用设备版本", fmt_text(trace["profile_version"])),
+            ), columns=1)
+        else:
+            windows = field_list((
+                ("方案计算窗口（UTC）", "未记录"),
+                ("计算所用轨道版本", "未记录"),
+                ("计算所用设备版本", "未记录"),
+            ), columns=1)
     return (
         '<section class="op-window"><div class="op-section-head"><h2>方案时段</h2></div>'
         '<div class="op-intervals">'

@@ -7,7 +7,6 @@ from tests.support import TempV2
 from app.render import render_page
 from app.server import BeamHandler
 from beamplanner_status import UTILITY
-from beamplanner.storage import latest_catalog, list_proposals, session
 
 
 class UITests(unittest.TestCase):
@@ -32,10 +31,7 @@ class UITests(unittest.TestCase):
             self.assertNotIn("None", page)
 
     def test_proposal_detail_renders_components(self) -> None:
-        with session(self.temp.settings.db_path) as connection:
-            catalog = latest_catalog(connection, self.temp.workspace)
-            proposals = list_proposals(connection, self.temp.workspace, catalog["id"])
-            proposal = next(item for item in proposals if item["ranking_mode"] == UTILITY)
+        proposal = next(item for item in self.temp.plan_demo_day() if item["ranking_mode"] == UTILITY)
         ctx = self.handler._context(
             {
                 "tab": ["proposal"],

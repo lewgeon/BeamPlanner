@@ -8,7 +8,7 @@ from beamplanner_status import ACTIVE, PROFILE_CHANGED, SUPERSEDED
 from ..components import (
     button, csrf_field, empty_state, form, hidden_fields, page_head, status_badge, table,
 )
-from ..format import MISSING, esc, fmt_num, fmt_text, fmt_utc, fmt_utc_interval, label_of, mapping_value, record_list, target_label
+from ..format import esc, fmt_num, fmt_text, fmt_utc, fmt_utc_interval, label_of, mapping_value, record_list, target_label
 from ..nav import page_url
 
 _INJECTIONS = (
@@ -82,29 +82,8 @@ def _proposal_table(proposals: Sequence[Mapping[str, Any]], workspace: str, even
     return result
 
 
-def _source_window(window: Mapping[str, Any], reference: Mapping[str, Any]) -> str:
-    head = '<section class="op-event-section" aria-labelledby="event-source-window"><h3 id="event-source-window">来源名义窗口</h3>'
-    if not window:
-        return head + '<p class="op-note">来源未提供名义窗口。</p></section>'
-    interval = fmt_utc_interval(window.get("start_utc"), window.get("end_utc"), timespec="seconds")
-    elevation = fmt_num(window.get("max_elevation_deg"), 1)
-    distance = fmt_num(window.get("distance_au"), 3)
-    latitude = fmt_text(reference.get("latitude_deg"))
-    longitude = fmt_text(reference.get("longitude_deg"))
-    altitude = fmt_text(reference.get("altitude_m"))
-    site = f"纬度 {latitude} °，经度 {longitude} °，海拔 {altitude} m" if reference else "来源未提供参考站址"
-    return (
-        head + '<dl class="op-event-meta">'
-        f'<div class="op-event-wide"><dt>时段（UTC）</dt><dd>{interval}</dd></div>'
-        f'<div class="op-event-wide"><dt>参考站址</dt><dd>{site}</dd></div>'
-        f'<div><dt>参考站最大仰角</dt><dd>{elevation}{"°" if elevation != MISSING else ""}</dd></div>'
-        f'<div><dt>参考站最近距离</dt><dd>{distance}{" AU" if distance != MISSING else ""}</dd></div>'
-        '</dl></section>'
-    )
-
-
 def _station_assessment(event: Mapping[str, Any], payload: Mapping[str, Any], has_candidates: bool,
-                        station_match: bool | None, labels: Any) -> str:
+                        labels: Any) -> str:
     note = payload.get("assessment_note")
     profile_version = payload.get("profile_version")
     if event.get("status") == SUPERSEDED:
@@ -116,14 +95,21 @@ def _station_assessment(event: Mapping[str, Any], payload: Mapping[str, Any], ha
     else:
         state = "暂无评估记录"
     feasibility = status_badge(event.get("feasibility_status") or "", labels=labels) if profile_version or has_candidates else ""
-    site_relation = {True: "参考站址与当前站址一致", False: "参考站址与当前站址不同", None: "站址关系未核对"}[station_match]
+    geometry = mapping_value(payload.get("assessment_window"))
+    window = ""
+    if geometry:
+        interval = fmt_utc_interval(geometry["start_utc"], geometry["end_utc"])
+        window = ('<dl class="op-event-meta">'
+                  f'<div class="op-event-wide"><dt>本站窗口（UTC）</dt><dd>{interval}</dd></div>'
+                  f'<div><dt>最大仰角</dt><dd>{fmt_num(geometry["max_elevation_deg"], 1)}°</dd></div>'
+                  f'<div><dt>最近距离</dt><dd>{fmt_num(geometry["min_range_au"], 3)} AU</dd></div></dl>')
     return (
         '<section class="op-event-section" aria-labelledby="event-assessment"><h3 id="event-assessment">本站评估</h3>'
         f'<div class="op-event-outcome"><strong>{state}</strong>'
         + feasibility
         + (f'<span class="op-note">设备配置 {fmt_text(profile_version)}</span>' if profile_version else "")
         + '</div>'
-        + (f'<p class="op-note">{site_relation}</p>' if payload.get("nominal_window") else "")
+        + window
         + (f'<p class="op-note">{esc(note)}</p>' if note else "")
         + '</section>'
     )
@@ -145,7 +131,6 @@ def render_inspector(ctx: Mapping[str, Any]) -> str:
     rank = label_of(labels, "ranking", event_rank)
     payload = mapping_value(selected.get("payload"))
     target = mapping_value(payload.get("target"))
-    window = mapping_value(payload.get("nominal_window"))
     synthetic = bool(target.get("is_synthetic")) or payload.get("data_nature") == "simulation"
     meta = [
         ("发现时间（UTC）", fmt_utc(payload.get("discovered_at"))),
@@ -167,8 +152,7 @@ def render_inspector(ctx: Mapping[str, Any]) -> str:
         f'<p class="op-type">{esc(_event_type(selected))}{" · 合成数据" if synthetic else ""}</p>'
         f'<div class="op-inspector-title"><h2 id="selected-title">{esc(_target_name(selected))}</h2></div>'
         f'<dl class="op-event-meta">{metadata}</dl>'
-        + _source_window(window, mapping_value(payload.get("reference_station")))
-        + _station_assessment(selected, payload, bool(candidates), ctx.get("event_station_match"), labels)
+        + _station_assessment(selected, payload, bool(candidates), labels)
         + f'<h3>候选观测方案 <small>{len(candidates)}</small></h3>'
         + _proposal_table(candidates, workspace, event_id, event_rank, labels)
         + archive_html

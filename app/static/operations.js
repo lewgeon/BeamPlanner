@@ -77,12 +77,6 @@
       },
     });
   } else if (tab === "schedule") {
-    const oldDay = /^#day-(\d{4}-\d{2}-\d{2})$/.exec(initial.hash);
-    if (oldDay && initial.searchParams.has("agenda_month") && !initial.searchParams.has("agenda_day")) {
-      initial.searchParams.set("agenda_day", oldDay[1]);
-      location.replace(initial);
-      return;
-    }
     const tooltip = window.BeamTimeTooltip;
     let hoveredDay = null;
     let gapTimer;

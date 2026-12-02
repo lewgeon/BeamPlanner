@@ -10,6 +10,7 @@ from beamplanner_status import (
     INFORMATION_NEEDED,
     INSUFFICIENT,
     KNOWN,
+    NON_GAUSSIAN,
     NOMINAL,
     QUALIFIED,
     UNKNOWN,
@@ -65,7 +66,6 @@ def build_proposal(
     policy: UtilityPolicy,
     event_id: str | None = None,
     now: datetime,
-    nominal: bool = False,
 ) -> dict[str, Any] | None:
     """为一个目标在指定窗口内生成给定积分时长的候选观测方案。
 
@@ -86,7 +86,6 @@ def build_proposal(
         policy: 已解析的效用策略。
         event_id: 所属事件；目录方案传 None。
         now: 评估时刻，用于算剩余时间和紧迫性。
-        nominal: True 表示按名义窗口评估，可行性只记为 nominal。
 
     Returns:
         方案字典；时长超过连续上限或窗口容纳不下时返回 None。
@@ -112,11 +111,13 @@ def build_proposal(
     # 4. 估算能耗和费用。
     cost = estimate_energy(duration_s, setup_s, radar)
     # 5. 计算 G；协方差或噪声不足时记为未知。
-    prior = covariance_from_prior(target.get("covariance", {}))
-    if target.get("covariance_status") == UNKNOWN or prior is None or noise is None:
+    covariance_status = target.get("covariance_status")
+    prior = covariance_from_prior(target.get("covariance", {})) if covariance_status == KNOWN else None
+    if prior is None or noise is None:
         gain = None
         g_status = UNKNOWN
-        g_reason = "轨道协方差或测量噪声不足"
+        g_reason = ("轨道不确定性不满足局部高斯近似" if covariance_status == NON_GAUSSIAN
+                    else "轨道协方差或测量噪声不足")
     else:
         gain = compute_gain(prior, noise)
         g_status = gain.status
@@ -135,8 +136,6 @@ def build_proposal(
     )
     # 7. 决定方案进入哪条排序轨。
     feasibility = _quality_status_to_feasibility(quality["status"])
-    if nominal:
-        feasibility = NOMINAL
     if utility.value is not None and feasibility == QUALIFIED:
         ranking_mode = UTILITY
     elif feasibility in {QUALIFIED, NOMINAL}:
