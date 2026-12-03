@@ -28,6 +28,7 @@ _BUSINESS_TABLES = (
     "previews",
     "decisions",
     "notifications",
+    "ai_explanations",
     "proposals",
     "events",
     "catalog_versions",

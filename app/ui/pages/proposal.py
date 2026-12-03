@@ -148,6 +148,124 @@ def _quality(proposal: Mapping[str, Any], distance_au: float | None) -> str:
     )
 
 
+_EXPLANATION_TITLES = (
+    ("summary", "结论"),
+    ("fills", "需要补充的信息"),
+    ("uncertainties", "不确定性与边界"),
+    ("tradeoffs", "方案权衡"),
+    ("boundary", "适用边界"),
+)
+
+
+def _explanation_content(output: Mapping[str, Any], *, in_panel: bool) -> str:
+    summary = f'<h3>结论</h3><p>{esc(output.get("summary") or "—")}</p>'
+    remaining = "".join(
+        f'<h3>{esc(title)}</h3><p>{esc(output.get(key) or "—")}</p>'
+        for key, title in _EXPLANATION_TITLES[1:]
+    )
+    if not in_panel:
+        return summary + remaining
+    if not any(output.get(key) for key, _ in _EXPLANATION_TITLES[1:]):
+        return summary
+    return summary + f'<details class="op-details"><summary>展开其余解释</summary>{remaining}</details>'
+
+
+def _explanation_meta(record: Mapping[str, Any]) -> str:
+    created = fmt_utc(record.get("created_at"), "%Y-%m-%d %H:%M")
+    latency = record.get("latency_ms")
+    parts = [f"模型 {record.get('model') or '未记录'}",
+             f"耗时 {latency} ms" if latency is not None else "耗时未记录"]
+    if created != "—":
+        parts.append(f"{created} UTC")
+    return f'<p class="op-note">{esc(" · ".join(parts))}</p>'
+
+
+def _explanation_failure(attempt: Mapping[str, Any]) -> str:
+    created = fmt_utc(attempt.get("created_at"), "%Y-%m-%d %H:%M")
+    suffix = f"{created} UTC" if created != "—" else "时间未记录"
+    return (f'<p class="op-note">本次生成失败：{esc(attempt.get("error") or "原因未记录")}'
+            f'（{esc(suffix)}）</p>')
+
+
+def _explanation_form(ctx: Mapping[str, Any], workspace: str, label: str, *,
+                      regenerate: bool = False) -> str:
+    proposal = mapping_value(ctx.get("proposal"))
+    fields = {"workspace": workspace, "proposal_id": proposal.get("id"), **proposal_return_fields(ctx)}
+    if regenerate:
+        fields["regenerate"] = "1"
+    return form(
+        "/actions/explain_proposal",
+        csrf_field(ctx.get("csrf") or "") + hidden_fields(fields)
+        + button(label, variant="secondary", size="sm"),
+    )
+
+
+def _target_refresh_link(ctx: Mapping[str, Any], workspace: str) -> str:
+    proposal = mapping_value(ctx.get("proposal"))
+    if proposal.get("catalog_version_id"):
+        return (f'<a class="btn btn--secondary btn--sm" href="{page_url(workspace, "catalog")}">'
+                '前往年度目录重新生成</a>')
+    event_id = ctx.get("proposal_target_event_id")
+    extra = {"event": event_id} if event_id else {}
+    return (f'<a class="btn btn--secondary btn--sm" href="{page_url(workspace, "events", **extra)}">'
+            '前往巡天事件重新生成</a>')
+
+
+def _target_refresh_note(ctx: Mapping[str, Any], workspace: str) -> str:
+    stored = ctx.get("proposal_target_stored")
+    current = ctx.get("proposal_target_current")
+    if ctx.get("proposal_target_state") == "stale" and stored and current:
+        text = f"该方案按目标轨道 {stored} 计算，目标档案已更新到 {current}。请重新生成方案后再解释。"
+    else:
+        text = "该方案未记录计算时的目标轨道版本。请重新生成方案后再解释。"
+    return f'<p class="op-note">{esc(text)}</p>' + _target_refresh_link(ctx, workspace)
+
+
+def _explanation(ctx: Mapping[str, Any], workspace: str, *, in_panel: bool = False) -> str:
+    head = ('<section class="op-sheet"><div class="op-section-head"><h2>科学解释</h2></div>'
+            '<p class="op-note">模型生成 · 不参与计算与排序</p>')
+    error = ctx.get("explanation_error")
+    if error:
+        return head + f'<p class="op-note">{esc(error)}</p>' + "</section>"
+    if not ctx.get("explanation_configured"):
+        return head + ('<p class="op-note">未配置模型服务。设置 BEAM_LLM_ENDPOINT、BEAM_LLM_API_KEY、'
+                       'BEAM_LLM_MODEL 后，可在这里生成解释。</p>') + "</section>"
+    stale = ctx.get("proposal_target_state") in {"stale", "unknown"}
+    record = mapping_value(ctx.get("explanation"))
+    attempt = mapping_value(ctx.get("explanation_attempt"))
+    history = mapping_value(ctx.get("explanation_history"))
+    if record:
+        body = _explanation_content(mapping_value(record.get("output_json")), in_panel=in_panel)
+        if attempt.get("status") == "failed":
+            body += _explanation_failure(attempt)
+        body += _explanation_meta(record)
+        if stale:
+            body += ('<p class="op-note">目标档案已更新，该解释基于旧档案；请重新生成方案。</p>'
+                     + _target_refresh_link(ctx, workspace))
+        else:
+            body += _explanation_form(ctx, workspace, "重新生成", regenerate=True)
+    elif history:
+        body = '<p class="op-note">以下解释基于旧的事实、提示词或模型服务。</p>'
+        body += _explanation_content(mapping_value(history.get("output_json")), in_panel=in_panel)
+        body += _explanation_meta(history)
+        if attempt.get("status") == "failed":
+            body += _explanation_failure(attempt)
+        if stale:
+            body += ('<p class="op-note">目标档案已更新，请重新生成方案后再解释。</p>'
+                     + _target_refresh_link(ctx, workspace))
+        else:
+            body += _explanation_form(ctx, workspace, "重试" if attempt.get("status") == "failed" else "生成当前解释")
+    elif stale:
+        body = _target_refresh_note(ctx, workspace)
+    elif attempt.get("status") == "failed":
+        body = _explanation_failure(attempt)
+        body += _explanation_form(ctx, workspace, "重试")
+    else:
+        body = '<p class="op-note">尚未生成解释。</p>'
+        body += _explanation_form(ctx, workspace, "生成科学解释")
+    return head + body + "</section>"
+
+
 def _decision(ctx: Mapping[str, Any], proposal: Mapping[str, Any], workspace: str) -> str:
     scheduled = bool(ctx.get("proposal_scheduled"))
     status = proposal.get("status")
@@ -201,6 +319,7 @@ def render(ctx: Mapping[str, Any], *, in_panel: bool = False) -> str:
     name = target_label(target.get("name"), proposal.get("target_id"))
     title = page_head(kicker="", title=name, lede=f"{method} · 观测方案")
     analysis = _gain(proposal) + _quality(proposal, ctx.get("proposal_quality_distance_au"))
+    explanation = _explanation(ctx, workspace)
     setup, end = ctx.get("proposal_setup_start"), proposal.get("end_utc")
     agenda = (proposal_agenda(ctx.get("proposal_agenda", ()), bool(ctx.get("proposal_schedule")), proposal["id"],
                               parse_iso_utc(setup), parse_iso_utc(end)) if setup and end else "")
@@ -208,7 +327,7 @@ def render(ctx: Mapping[str, Any], *, in_panel: bool = False) -> str:
         return (
             '<div class="ops op-proposal planning-proposal">'
             f'<p class="op-note">{esc(method)}</p>' + _window(ctx, proposal, target)
-            + agenda
+            + agenda + _explanation(ctx, workspace, in_panel=True)
             + '<details class="op-details planning-analysis"><summary>质量、收益与成本依据</summary>'
             + analysis + '</details>' + _decision(ctx, proposal, workspace) + '</div>'
         )
@@ -221,6 +340,6 @@ def render(ctx: Mapping[str, Any], *, in_panel: bool = False) -> str:
         '<div class="ops op-proposal">' + _origin(ctx, proposal, workspace)
         + f'<div class="op-decision-head">{title}<div class="op-tags">{ranking}</div></div>'
         + '<div class="op-decision-grid"><div class="op-analysis">'
-        + _window(ctx, proposal, target) + agenda + ability + analysis
+        + _window(ctx, proposal, target) + agenda + ability + analysis + explanation
         + '</div>' + _decision(ctx, proposal, workspace) + '</div></div>'
     )

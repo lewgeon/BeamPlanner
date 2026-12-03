@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -18,8 +19,8 @@ from beamplanner_status import (
 )
 from .gain import compute_gain, covariance_from_prior
 from .models import Window
-from .quality import TargetPhysical, assess_radar, estimate_energy
-from .utils import iso, parse_iso, stable_id
+from .quality import TargetPhysical, assess_radar, estimate_energy, prepare_physical
+from .utils import iso, json_dumps, parse_iso, sha256_text, stable_id
 from .utility import UtilityPolicy, compute_utility
 
 
@@ -52,6 +53,51 @@ def _quality_status_to_feasibility(status: str) -> str:
     if status in {INSUFFICIENT, UNKNOWN}:
         return NOMINAL
     return UNKNOWN
+
+
+def _fingerprint_number(value: Any) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _covariance_inputs(target: dict[str, Any]) -> Any:
+    """G 计算实际使用的先验：仅 known 状态参与，其他状态不使用协方差数值。"""
+    if target.get("covariance_status") != KNOWN:
+        return None
+    return covariance_from_prior(target.get("covariance") or {})
+
+
+def _setup_pre(target: dict[str, Any]) -> bool:
+    """准备时段由「known 且协方差是非空 dict」决定，与 prior 是否有效无关。"""
+    covariance = target.get("covariance")
+    return (target.get("covariance_status") == KNOWN
+            and isinstance(covariance, dict) and bool(covariance))
+
+
+def target_input_fingerprint(target: dict[str, Any]) -> str:
+    """对计算入口实际消费的目标输入取指纹，接收时间等元数据不参与。
+
+    elements、physical、covariance 都沿用 build_proposal 的转译方式，
+    数值等价的写法（如 0.16 与 "0.16"）得到同一指纹。
+    """
+    elements = target.get("elements") or {}
+    physical = prepare_physical(target.get("physical") or {})
+    return sha256_text(json_dumps({
+        "object_type": target.get("object_type"),
+        "orbit_version": target.get("orbit_version"),
+        "covariance_status": target.get("covariance_status"),
+        "elements": {
+            key: _fingerprint_number(elements.get(key))
+            for key in ("a_au", "e", "i_deg", "raan_deg", "argp_deg", "mean_anomaly_deg")
+        },
+        "covariance": _covariance_inputs(target),
+        "setup_pre": _setup_pre(target),
+        "diameter_km": physical.diameter_km,
+        "albedo": physical.albedo,
+    }))
 
 
 def build_proposal(
@@ -176,6 +222,9 @@ def build_proposal(
         "catalog_version_id": catalog_version_id,
         "event_id": event_id,
         "target_id": target["id"],
+        "target_orbit_version": str(target["orbit_version"]) if target.get("orbit_version") is not None else None,
+        "target_input_hash": target_input_fingerprint(target),
+        "record_id": uuid.uuid4().hex,
         "opportunity_id": stable_id("opp", target["id"], iso(window.start), iso(window.end)),
         "version": 1,
         "method": window.method,

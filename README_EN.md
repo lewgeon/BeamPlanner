@@ -27,7 +27,7 @@ The four workspace sections appear across the top by default. On desktop, use th
 
 ## Data and services
 
-The demo uses SQLite, synthetic two-body ephemerides and a synthetic schedule. A catalogue snapshot saves all coarse windows found during its scan. Event windows are calculated from the event's orbital snapshot and the current station configuration. Equipment edits trigger a new assessment, and the inbox reports missing orbital data or a search with no visible windows. G represents local Gaussian range/range-rate information gain. Energy and monetary estimates rely on the demo equipment power assumptions.
+The demo uses SQLite, synthetic two-body ephemerides and a synthetic schedule. A catalogue snapshot saves all coarse windows found during its scan. Event windows are calculated from the event's orbital snapshot and the current station configuration. Equipment edits trigger a new assessment, and the inbox reports missing orbital data or a search with no visible windows. G represents local Gaussian range/range-rate information gain. Energy and monetary estimates rely on the demo equipment power assumptions. Model-generated scientific explanations are wired into the proposal page; configure `BEAM_LLM_ENDPOINT / BEAM_LLM_API_KEY / BEAM_LLM_MODEL` to enable them, otherwise the page shows configuration guidance only.
 
 ## Development
 

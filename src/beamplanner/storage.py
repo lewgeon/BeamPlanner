@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import secrets
 import sqlite3
 from contextlib import contextmanager
 from datetime import date, timedelta
@@ -17,7 +18,7 @@ from beamplanner_status import (
     UNKNOWN,
 )
 from .config import EquipmentProfileError, validate_equipment
-from .utils import json_dumps, json_loads, utcnow_iso
+from .utils import json_dumps, json_loads, stable_id, utcnow_iso
 
 SCHEMA = f"""
 PRAGMA foreign_keys = ON;
@@ -157,6 +158,10 @@ CREATE TABLE IF NOT EXISTS proposals (
     catalog_version_id TEXT,
     event_id TEXT,
     target_id TEXT NOT NULL REFERENCES targets(id),
+    target_orbit_version TEXT,
+    target_snapshot_id INTEGER,
+    target_input_hash TEXT,
+    record_id TEXT,
     opportunity_id TEXT NOT NULL,
     version INTEGER NOT NULL DEFAULT 1,
     method TEXT NOT NULL DEFAULT 'range_rate',
@@ -178,6 +183,23 @@ CREATE TABLE IF NOT EXISTS proposals (
     evidence TEXT NOT NULL DEFAULT '[]',
     expires_at TEXT,
     status TEXT NOT NULL DEFAULT '{ACTIVE}',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ai_explanations (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    entity_type TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    model TEXT NOT NULL,
+    endpoint_host TEXT NOT NULL,
+    prompt_version TEXT NOT NULL,
+    input_hash TEXT NOT NULL,
+    output_json TEXT,
+    usage_json TEXT,
+    status TEXT NOT NULL,
+    error TEXT,
+    latency_ms INTEGER,
     created_at TEXT NOT NULL
 );
 
@@ -248,6 +270,8 @@ CREATE TABLE IF NOT EXISTS audit_log (
 CREATE INDEX IF NOT EXISTS idx_events_workspace ON events(workspace_id, id);
 CREATE INDEX IF NOT EXISTS idx_catalog_workspace ON catalog_versions(workspace_id, generated_at);
 CREATE INDEX IF NOT EXISTS idx_proposals_workspace ON proposals(workspace_id, catalog_version_id);
+CREATE INDEX IF NOT EXISTS idx_ai_explanations_key
+ON ai_explanations(workspace_id, entity_type, entity_id, prompt_version, input_hash, created_at);
 CREATE INDEX IF NOT EXISTS idx_notifications_workspace ON notifications(workspace_id, id);
 CREATE INDEX IF NOT EXISTS idx_schedule_workspace ON schedule_versions(workspace_id, created_at);
 """
@@ -271,8 +295,17 @@ def init_db(path: Path | str) -> None:
         for flag in ("must_change_password", "awaiting_assignment"):
             if flag not in columns:
                 connection.execute(f"ALTER TABLE users ADD COLUMN {flag} INTEGER NOT NULL DEFAULT 0")
+        proposal_columns = {row["name"] for row in connection.execute("PRAGMA table_info(proposals)")}
+        if "target_orbit_version" not in proposal_columns:
+            connection.execute("ALTER TABLE proposals ADD COLUMN target_orbit_version TEXT")
+        if "target_snapshot_id" not in proposal_columns:
+            connection.execute("ALTER TABLE proposals ADD COLUMN target_snapshot_id INTEGER")
+        if "target_input_hash" not in proposal_columns:
+            connection.execute("ALTER TABLE proposals ADD COLUMN target_input_hash TEXT")
+        if "record_id" not in proposal_columns:
+            connection.execute("ALTER TABLE proposals ADD COLUMN record_id TEXT")
         connection.execute(
-            "INSERT INTO meta(key, value) VALUES('schema_version', '5') "
+            "INSERT INTO meta(key, value) VALUES('schema_version', '10') "
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
         )
 
@@ -873,23 +906,31 @@ def list_catalogs(connection: sqlite3.Connection, workspace_id: str, limit: int 
 def insert_proposals(connection: sqlite3.Connection, proposals: list[dict[str, Any]]) -> None:
     for proposal in proposals:
         connection.execute(
-            "INSERT INTO proposals(id, workspace_id, catalog_version_id, event_id, target_id, opportunity_id, "
-            "version, method, duration_s, setup_seconds, setup_scope, start_utc, end_utc, "
-            "g_nats, g_status, g_dim, u_value, ranking_mode, "
-            "feasibility_status, quality, cost, components, assumptions, evidence, expires_at, status, created_at) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "INSERT INTO proposals(id, workspace_id, catalog_version_id, event_id, target_id, "
+            "target_orbit_version, target_snapshot_id, target_input_hash, record_id, opportunity_id, version, "
+            "method, duration_s, setup_seconds, setup_scope, start_utc, end_utc, g_nats, g_status, g_dim, u_value, "
+            "ranking_mode, feasibility_status, quality, cost, components, assumptions, evidence, expires_at, "
+            "status, created_at) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(id) DO UPDATE SET status = excluded.status, g_nats = excluded.g_nats, "
             "g_status = excluded.g_status, u_value = excluded.u_value, ranking_mode = excluded.ranking_mode, "
             "feasibility_status = excluded.feasibility_status, quality = excluded.quality, "
             "cost = excluded.cost, components = excluded.components, assumptions = excluded.assumptions, "
             "evidence = excluded.evidence, expires_at = excluded.expires_at, "
-            "setup_seconds = excluded.setup_seconds, setup_scope = excluded.setup_scope",
+            "setup_seconds = excluded.setup_seconds, setup_scope = excluded.setup_scope, "
+            "target_orbit_version = excluded.target_orbit_version, "
+            "target_snapshot_id = excluded.target_snapshot_id, "
+            "target_input_hash = excluded.target_input_hash",
             (
                 proposal["id"],
                 proposal["workspace_id"],
                 proposal["catalog_version_id"],
                 proposal["event_id"],
                 proposal["target_id"],
+                proposal.get("target_orbit_version"),
+                proposal.get("target_snapshot_id"),
+                proposal.get("target_input_hash"),
+                proposal.get("record_id"),
                 proposal["opportunity_id"],
                 proposal["version"],
                 proposal["method"],
@@ -963,6 +1004,132 @@ def list_proposals(
         params.append(limit)
     rows = connection.execute(sql, params).fetchall()
     return [_proposal_row(row) for row in rows]
+
+
+EXPLANATION_READY = "ready"
+EXPLANATION_FAILED = "failed"
+EXPLANATION_FIELDS = ("summary", "fills", "uncertainties", "tradeoffs", "boundary")
+
+
+def save_explanation(
+    connection: sqlite3.Connection,
+    *,
+    workspace_id: str,
+    entity_type: str,
+    entity_id: str,
+    model: str,
+    endpoint_host: str,
+    prompt_version: str,
+    input_hash: str,
+    status: str,
+    output: dict[str, Any] | None,
+    usage: dict[str, Any] | None,
+    error: str,
+    latency_ms: int,
+) -> dict[str, Any]:
+    """写入一条解释记录，返回读取后的记录。
+
+    ready 必须同时带输出与用量，failed 必须带错误原因且不带输出；两种状态不
+    允许混用，也不靠补默认值绕过。本函数不提交事务，由调用方的 session 统一处理。
+    """
+    if status == EXPLANATION_READY:
+        if not isinstance(output, dict) or not isinstance(usage, dict) or error:
+            raise ValueError("ready 解释需要输出与用量，且错误为空")
+    elif status == EXPLANATION_FAILED:
+        if not error or output is not None or usage is not None:
+            raise ValueError("failed 解释需要错误原因，且输出与用量为空")
+    else:
+        raise ValueError(f"未知解释状态 {status!r}")
+    created_at = utcnow_iso()
+    record_id = stable_id(
+        "expl", workspace_id, entity_type, entity_id, input_hash, status,
+        created_at, secrets.token_hex(8),
+    )
+    connection.execute(
+        "INSERT INTO ai_explanations(id, workspace_id, entity_type, entity_id, model, endpoint_host, "
+        "prompt_version, input_hash, output_json, usage_json, status, error, latency_ms, created_at) "
+        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            record_id,
+            workspace_id,
+            entity_type,
+            entity_id,
+            model,
+            endpoint_host,
+            prompt_version,
+            input_hash,
+            json_dumps(output) if output is not None else None,
+            json_dumps(usage) if usage is not None else None,
+            status,
+            error,
+            latency_ms,
+            created_at,
+        ),
+    )
+    row = connection.execute("SELECT * FROM ai_explanations WHERE id = ?", (record_id,)).fetchone()
+    return _explanation_row(row)
+
+
+def _explanation_row(row: sqlite3.Row) -> dict[str, Any]:
+    data = dict(row)
+    status = data["status"]
+    if status == EXPLANATION_READY:
+        if data["output_json"] is None or data["usage_json"] is None:
+            raise StoredRecordError(f"解释 {data['id']} 的 ready 记录缺少 output_json 或 usage_json")
+        data["output_json"] = _stored_json(data, "解释", "output_json", dict)
+        data["usage_json"] = _stored_json(data, "解释", "usage_json", dict)
+        invalid = [field for field in EXPLANATION_FIELDS
+                   if not isinstance(data["output_json"].get(field), str)]
+        if invalid:
+            raise StoredRecordError(f"解释 {data['id']} 的输出缺少字段或类型错误：{'、'.join(invalid)}")
+        if data["error"]:
+            raise StoredRecordError(f"解释 {data['id']} 的 ready 记录不应带 error")
+    elif status == EXPLANATION_FAILED:
+        if not data["error"]:
+            raise StoredRecordError(f"解释 {data['id']} 的 failed 记录缺少 error")
+        if data["output_json"] is not None or data["usage_json"] is not None:
+            raise StoredRecordError(f"解释 {data['id']} 的 failed 记录不应带 output_json 或 usage_json")
+    else:
+        raise StoredRecordError(f"解释 {data['id']} 的状态 {status!r} 无效")
+    return data
+
+
+def explanation_for_key(
+    connection: sqlite3.Connection,
+    workspace_id: str,
+    entity_type: str,
+    entity_id: str,
+    prompt_version: str,
+    input_hash: str,
+) -> dict[str, Any]:
+    """读取当前缓存键下最近一次成功与最近一次尝试。
+
+    返回 ``{"success": ..., "attempt": ...}``，两者各自可能为 None。attempt 是
+    页面判断「本次失败」的唯一来源；success 用于失败后继续展示上次解释。
+    """
+    rows = connection.execute(
+        "SELECT * FROM ai_explanations WHERE workspace_id = ? AND entity_type = ? AND entity_id = ? "
+        "AND prompt_version = ? AND input_hash = ? ORDER BY created_at DESC, rowid DESC",
+        (workspace_id, entity_type, entity_id, prompt_version, input_hash),
+    ).fetchall()
+    parsed = [_explanation_row(row) for row in rows]
+    success = next((item for item in parsed if item["status"] == EXPLANATION_READY), None)
+    return {"success": success, "attempt": parsed[0] if parsed else None}
+
+
+def latest_explanation(
+    connection: sqlite3.Connection,
+    workspace_id: str,
+    entity_type: str,
+    entity_id: str,
+) -> dict[str, Any] | None:
+    """返回任意缓存键下最近一次 ready 解释，供页面判断历史解释。"""
+    row = connection.execute(
+        "SELECT * FROM ai_explanations WHERE workspace_id = ? AND entity_type = ? AND entity_id = ? "
+        "AND status = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+        (workspace_id, entity_type, entity_id, EXPLANATION_READY),
+    ).fetchone()
+    return _explanation_row(row) if row is not None else None
 
 
 def insert_notification(

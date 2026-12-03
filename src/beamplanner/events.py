@@ -214,6 +214,7 @@ def _save_assessment(
     for proposal in proposals:
         if trace := event_window_evidence(proposal):
             trace["source_snapshot_id"] = snapshot_id
+        proposal["target_snapshot_id"] = snapshot_id
     grouped = rank_proposals(proposals)
     preferred = next((track[0] for track in (grouped[UTILITY], grouped[FEASIBILITY_URGENCY]) if track), None)
     if preferred is not None:

@@ -5,6 +5,7 @@ import urllib.error
 import urllib.request
 from typing import Any
 
+from . import __version__
 from .storage import insert_snapshot
 from .utils import iso, json_dumps, sha256_text, utcnow
 
@@ -16,7 +17,7 @@ def fetch_json(url: str) -> tuple[dict[str, Any], str, int]:
     request = urllib.request.Request(
         url,
         headers={
-            "User-Agent": "beamplanner/0.2 (+https://github.com/lewgeon/BeamPlanner)",
+            "User-Agent": f"beamplanner/{__version__} (+https://github.com/lewgeon/BeamPlanner)",
             "Accept": "application/json",
         },
     )

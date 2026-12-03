@@ -4,6 +4,7 @@ import hmac
 import json
 import secrets
 import sys
+import time
 import traceback
 import urllib.parse
 from datetime import date, datetime, timedelta
@@ -13,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from beamplanner_status import ACTIVE, ALREADY_SCHEDULED, DISABLED, DUPLICATE, IDEMPOTENT, PUBLISHED, READY, REJECTED
-from beamplanner import __version__
+from beamplanner import __version__, ai
 from beamplanner.auth import (
     SESSION_TTL_SECONDS,
     create_session,
@@ -29,16 +30,19 @@ from beamplanner.config import EquipmentProfileError, Settings
 from beamplanner.events import ingest_fixture_events
 from beamplanner.live_event import event_window_evidence
 from beamplanner.models import FEASIBILITY_LABELS, MODE_LABELS, RANKING_LABELS
-from beamplanner.proposals import rank_proposals
+from beamplanner.proposals import rank_proposals, target_input_fingerprint
 from beamplanner.schedule import (
     SCHEDULE_VALIDATOR, apply_schedule_diff, confirm_preview, has_scheduled_proposal, preview_proposal,
     preview_timing, proposal_schedule_status, proposal_timing, reject_proposal, schedule_item_timing, validate_items,
 )
 from beamplanner.storage import (
     EquipmentProfileReadError,
+    EXPLANATION_FAILED,
+    EXPLANATION_READY,
     LegacyCatalogError,
     StoredRecordError,
     catalog_refresh_parent,
+    explanation_for_key,
     get_catalog,
     get_event,
     get_preview,
@@ -48,6 +52,7 @@ from beamplanner.storage import (
     insert_catalog,
     insert_proposals,
     is_member,
+    latest_explanation,
     latest_profile,
     latest_profile_for_edit,
     latest_schedule,
@@ -60,6 +65,7 @@ from beamplanner.storage import (
     list_workspaces,
     mark_notifications_read,
     notification_cursor,
+    save_explanation,
     session,
     unread_notifications,
 )
@@ -287,7 +293,7 @@ def _event_detail_context(connection: Any, workspace_id: str, event: dict[str, A
 
 class BeamHandler(BaseHTTPRequestHandler):
     settings: Settings
-    server_version = "Beamplanner/0.2"
+    server_version = f"Beamplanner/{__version__}"
 
     def log_message(self, format: str, *args: Any) -> None:
         sys.stderr.write("%s - %s\n" % (self.address_string(), format % args))
@@ -749,6 +755,9 @@ class BeamHandler(BaseHTTPRequestHandler):
         if action == "onboarding":
             self._handle_onboarding(user, form)
             return
+        if action == "explain_proposal":
+            self._handle_explain_proposal(user, form)
+            return
         if parsed.path == "/actions/equipment_create":
             self._handle_equipment_create(user, form)
             return
@@ -979,6 +988,99 @@ class BeamHandler(BaseHTTPRequestHandler):
         }[result["status"]]
         return "schedule", f"{message}。", "info"
 
+    def _handle_explain_proposal(self, user: dict[str, Any], form: dict[str, str]) -> None:
+        workspace_id = (form.get("workspace") or "").strip()
+        proposal_id = (form.get("proposal_id") or "").strip()
+        if not workspace_id or not proposal_id:
+            self._send_html('<h1>缺少方案参数</h1><a href="/">返回平台</a>', status=400)
+            return
+        query: dict[str, Any] = {
+            "workspace": workspace_id,
+            "tab": "proposal",
+            "proposal": proposal_id,
+            **proposal_return_fields(form),
+        }
+        if not self.settings.llm_enabled:
+            query.update(msg="未配置模型服务，请设置 BEAM_LLM_ENDPOINT / BEAM_LLM_API_KEY / BEAM_LLM_MODEL。",
+                         msg_level="warn")
+            self._redirect("/?" + urllib.parse.urlencode(query))
+            return
+        try:
+            with session(self.settings.db_path, read_snapshot=True) as connection:
+                if not _can_open_workspace(connection, user, workspace_id):
+                    self._send_html('<h1>操作未获授权</h1><a href="/">返回平台</a>', status=403)
+                    return
+                proposal = get_proposal(connection, workspace_id, proposal_id)
+                target = get_target(connection, proposal["target_id"]) if proposal else None
+                if proposal is None or target is None:
+                    self._send_html('<h1>方案不可用</h1><a href="/">返回平台</a>', status=404)
+                    return
+                row = connection.execute(
+                    "SELECT record_id FROM proposals WHERE workspace_id = ? AND id = ?",
+                    (workspace_id, proposal_id),
+                ).fetchone()
+                expected_record_id = row["record_id"] if row is not None else None
+                if self._target_state(connection, proposal, target) != "current":
+                    query.update(msg="该方案计算后目标轨道已更新，请重新生成方案后再解释。", msg_level="warn")
+                    self._redirect("/?" + urllib.parse.urlencode(query))
+                    return
+                state = self._explanation_context(connection, workspace_id, proposal, target)
+        except ValueError as exc:
+            self._send_html(f"<h1>{esc(str(exc))}</h1>", status=422)
+            return
+        attempt = state["attempt"]
+        if attempt is not None and attempt["status"] == EXPLANATION_READY and form.get("regenerate") != "1":
+            query.update(msg="已载入已保存的解释。", msg_level="info")
+            self._redirect("/?" + urllib.parse.urlencode(query))
+            return
+        started = time.monotonic()
+        try:
+            result = ai.explain(self.settings, state["facts"])
+        except ai.ModelError as exc:
+            status, output, usage, error = EXPLANATION_FAILED, None, None, str(exc)
+            latency_ms = int((time.monotonic() - started) * 1000)
+        else:
+            status, output, usage, error = EXPLANATION_READY, result["output"], result["usage"], ""
+            latency_ms = result["latency_ms"]
+        try:
+            with session(self.settings.db_path) as connection:
+                self._begin_authorized_write(connection, user["id"], "member", workspace_id)
+                row = connection.execute(
+                    "SELECT record_id FROM proposals WHERE workspace_id = ? AND id = ?",
+                    (workspace_id, proposal_id),
+                ).fetchone()
+                if row is None or expected_record_id is None or row["record_id"] != expected_record_id:
+                    query.update(msg="方案已更新或已清空，请重新生成解释。", msg_level="warn")
+                    self._redirect("/?" + urllib.parse.urlencode(query))
+                    return
+                save_explanation(
+                    connection,
+                    workspace_id=workspace_id,
+                    entity_type="proposal",
+                    entity_id=proposal_id,
+                    model=self.settings.llm_model,
+                    endpoint_host=ai.endpoint_host(self.settings),
+                    prompt_version=ai.PROMPT_VERSION,
+                    input_hash=state["hash"],
+                    status=status,
+                    output=output,
+                    usage=usage,
+                    error=error,
+                    latency_ms=latency_ms,
+                )
+        except PermissionError as exc:
+            self._send_html(f'<h1>操作未获授权</h1><p>{esc(str(exc))}</p>', status=403)
+            return
+        except Exception:
+            traceback.print_exc()
+            self._send_html('<h1>解释记录保存失败</h1><p>请查看服务端日志后重试。</p>', status=500)
+            return
+        if status == EXPLANATION_FAILED:
+            query.update(msg=f"解释生成失败：{error}", msg_level="error")
+        else:
+            query.update(msg="已生成科学解释。", msg_level="info")
+        self._redirect("/?" + urllib.parse.urlencode(query))
+
     def _fallback(self, action: str) -> str:
         if action in {"survey", "generate_day_proposals"}:
             return "catalog"
@@ -1127,14 +1229,94 @@ class BeamHandler(BaseHTTPRequestHandler):
                        **_catalog_filters(version, source))
         opening.update(_catalog_schedule_context(connection, workspace, {**opening, "proposals": []}))
 
+    def _proposal_profile_version(self, connection: Any, workspace_id: str,
+                                  proposal: dict[str, Any]) -> str | None:
+        """取方案计算时的设备版本：事件方案看证据，目录方案看目录版本。"""
+        if proposal.get("event_id"):
+            for item in proposal.get("evidence") or []:
+                if isinstance(item, dict) and item.get("profile_version"):
+                    return str(item["profile_version"])
+            return None
+        catalog_id = proposal.get("catalog_version_id")
+        if not catalog_id:
+            return None
+        try:
+            catalog = get_catalog(connection, workspace_id, catalog_id)
+        except LegacyCatalogError:
+            return None
+        return str(catalog["profile_version"]) if catalog and catalog.get("profile_version") else None
+
+    def _snapshot_sha(self, connection: Any, snapshot_id: int | None) -> str | None:
+        if snapshot_id is None:
+            return None
+        row = connection.execute("SELECT sha256 FROM source_snapshots WHERE id = ?", (snapshot_id,)).fetchone()
+        return row["sha256"] if row is not None else None
+
+    def _target_state(self, connection: Any, proposal: dict[str, Any],
+                      target: dict[str, Any] | None) -> str:
+        """current / stale / unknown：比较方案实际使用的目标修订（版本与快照内容哈希）。
+
+        快照行 ID 只标识一次接收记录，同一内容被不同工作区重复接收会得到不同行 ID；
+        因此这里比较快照内容哈希，行 ID 不同但内容相同仍判 current。
+        """
+        stored_version = proposal.get("target_orbit_version")
+        current_version = target.get("orbit_version") if target is not None else None
+        if stored_version is None:
+            return "unknown"
+        if current_version is None or str(stored_version) != str(current_version):
+            return "stale"
+        stored_hash = proposal.get("target_input_hash")
+        if stored_hash is not None and target is not None:
+            return "current" if target_input_fingerprint(target) == stored_hash else "stale"
+        stored_snapshot = proposal.get("target_snapshot_id")
+        current_snapshot = target.get("source_snapshot_id") if target is not None else None
+        if stored_snapshot is None and current_snapshot is None:
+            return "current"
+        if stored_snapshot is None or current_snapshot is None:
+            return "stale"
+        stored_sha = self._snapshot_sha(connection, stored_snapshot)
+        current_sha = self._snapshot_sha(connection, current_snapshot)
+        if stored_sha is None or current_sha is None:
+            return "current" if stored_snapshot == current_snapshot else "stale"
+        return "current" if stored_sha == current_sha else "stale"
+
+    def _explanation_context(self, connection: Any, workspace_id: str, proposal: dict[str, Any],
+                             target: dict[str, Any]) -> dict[str, Any]:
+        day = parse_iso(proposal["start_utc"]).date()
+        rows = list_proposals(
+            connection, workspace_id,
+            catalog_version_id=proposal.get("catalog_version_id"),
+            event_id=proposal.get("event_id"),
+            target_id=proposal["target_id"],
+            observing_day=day,
+        )
+        rows = [row for row in rows if row.get("status") == ACTIVE]
+        current_profile = self._proposal_profile_version(connection, workspace_id, proposal)
+        if current_profile is not None:
+            rows = [row for row in rows
+                    if self._proposal_profile_version(connection, workspace_id, row) == current_profile]
+        facts = ai.build_facts(proposal, target, ai.trim_alternatives(rows, proposal["id"]))
+        key_hash = ai.input_hash(self.settings, facts)
+        state = explanation_for_key(
+            connection, workspace_id, "proposal", proposal["id"], ai.PROMPT_VERSION, key_hash,
+        )
+        return {
+            "facts": facts,
+            "hash": key_hash,
+            "success": state["success"],
+            "attempt": state["attempt"],
+            "history": latest_explanation(connection, workspace_id, "proposal", proposal["id"]),
+        }
+
     def _proposal_details(self, connection: Any, workspace_id: str, proposal: dict[str, Any],
                           version: dict[str, Any] | None) -> dict[str, Any]:
         deadline, time_error = proposal_timing(proposal, now=utcnow())
         current = latest_schedule(connection, workspace_id)
         items = current["items"] if current else []
+        target = get_target(connection, proposal["target_id"])
         details = {
             "proposal": proposal,
-            "proposal_target": get_target(connection, proposal["target_id"]),
+            "proposal_target": target,
             "proposal_schedule": current,
             "proposal_agenda": [(schedule_item_timing(item)[1], item) for item in items],
             "proposal_scheduled": current is not None and has_scheduled_proposal(current, proposal["id"]),
@@ -1157,6 +1339,29 @@ class BeamHandler(BaseHTTPRequestHandler):
                 details["proposal"] = {**proposal, "evidence": [item for item in proposal["evidence"] if item is not trace]}
                 details["proposal_event_trace"] = trace
                 details["proposal_quality_distance_au"] = trace["window"]["min_range_au"]
+        details["explanation_configured"] = self.settings.llm_enabled
+        details["proposal_target_state"] = self._target_state(connection, proposal, target)
+        details["proposal_target_stored"] = proposal.get("target_orbit_version")
+        details["proposal_target_current"] = target.get("orbit_version") if target is not None else None
+        if proposal["catalog_version_id"] is None:
+            event_row = connection.execute(
+                "SELECT id FROM events WHERE workspace_id = ? AND target_id = ? "
+                "ORDER BY event_version DESC, (event_type='orbit_update') DESC, rowid DESC LIMIT 1",
+                (workspace_id, proposal["target_id"]),
+            ).fetchone()
+            details["proposal_target_event_id"] = event_row["id"] if event_row else None
+        if target is not None:
+            try:
+                explanation = self._explanation_context(connection, workspace_id, proposal, target)
+            except ValueError as exc:
+                details["explanation_error"] = str(exc)
+            else:
+                details.update(
+                    explanation=explanation["success"],
+                    explanation_attempt=explanation["attempt"],
+                    explanation_history=explanation["history"],
+                    explanation_hash=explanation["hash"],
+                )
         return details
 
 

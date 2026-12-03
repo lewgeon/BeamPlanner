@@ -72,6 +72,8 @@ def build_day_proposals(catalog: dict[str, Any], profile: dict[str, Any],
     proposals = []
     physical = prepare_physical(target["physical"])
     policy = prepare_policy(profile.get("policy"))
+    revision = catalog["coverage"]["target_revisions"].get(target["id"])
+    target_snapshot_id = revision[1] if revision else target.get("source_snapshot_id")
     for source in catalog["opportunities"]:
         if source["target_id"] != target["id"]:
             continue
@@ -96,6 +98,7 @@ def build_day_proposals(catalog: dict[str, Any], profile: dict[str, Any],
             if proposal:
                 proposal["id"] = stable_id("prop", catalog["id"], day.isoformat(), source_id, duration)
                 proposal["opportunity_id"] = source_id
+                proposal["target_snapshot_id"] = target_snapshot_id
                 proposal["evidence"].append(trace)
                 proposals.append(proposal)
     return proposals
