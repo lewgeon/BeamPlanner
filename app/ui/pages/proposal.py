@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
-from beamplanner_status import KNOWN, PROFILE_CHANGED, SUPERSEDED, UNKNOWN
+from beamplanner_status import KNOWN, PROFILE_CHANGED, RESCHEDULED, SUPERSEDED, UNKNOWN, WITHDRAWN
 from ...planning_request import proposal_return_fields
 from ..components import button, csrf_field, empty_state, field_list, form, hidden_fields, page_head, rules, status_badge, table
 from ..format import esc, fmt_num, fmt_text, fmt_utc, fmt_utc_interval, label_of, mapping_value, parse_iso_utc, sequence_value, target_label
@@ -131,10 +131,11 @@ def _quality(proposal: Mapping[str, Any], distance_au: float | None) -> str:
         assumptions.append(cost_note)
     return (
         '<section class="op-sheet"><div class="op-section-head"><h2>预测质量与成本</h2></div>'
-        '<p class="op-note">预测信噪比按整个计算窗口的最近距离和方案积分时长估算。</p>'
+        '<p class="op-note">预测信噪比按积分中点站心距离和方案积分时长估算。</p>'
         + field_list((
             ("预测质量", status_badge(str(quality.get("status") or UNKNOWN), kind="quality")),
             ("计算窗口最近距离 / AU", fmt_num(distance_au, 6)),
+            ("积分中点站心距离 / AU", fmt_num(quality.get("snr_range_au"), 6)),
             ("预测信噪比", f'{fmt_num(quality.get("snr_db"), 2)} dB'),
             ("信噪比门限", f'{fmt_num(quality.get("min_snr_db"), 1)} dB'),
             ("整机功率假设", f'{fmt_num(cost.get("power_kw"), 1)} kW'),
@@ -146,6 +147,26 @@ def _quality(proposal: Mapping[str, Any], distance_au: float | None) -> str:
         + (f'<p class="op-note">缺失参数：{esc("、".join(str(item) for item in missing))}</p>' if missing else "")
         + '</details></section>'
     )
+
+
+def _source_note(ctx: Mapping[str, Any]) -> str:
+    refs = mapping_value(ctx.get("proposal_source_refs"))
+    if not refs:
+        return ""
+    fetched = refs.get("sbdb_fetched_at") or refs.get("cad_fetched_at")
+    sha = str(refs.get("sbdb_sha256") or refs.get("cad_sha256") or "")[:12]
+    links = []
+    if refs.get("cad_url"):
+        links.append(f'<a href="{esc(refs["cad_url"])}">CAD 响应</a>')
+    if refs.get("sbdb_url"):
+        links.append(f'<a href="{esc(refs["sbdb_url"])}">SBDB 响应</a>')
+    detail = f"抓取 {fmt_utc(fetched)} UTC"
+    if sha:
+        detail += f" · sha256 {esc(sha)}…"
+    if links:
+        detail += " · " + " / ".join(links)
+    return ('<p class="op-note">来源数据：JPL CAD/SBDB；本站计算：窗口、G/U、成本。</p>'
+            f'<p class="op-note">{detail}</p>')
 
 
 _EXPLANATION_TITLES = (
@@ -269,7 +290,7 @@ def _explanation(ctx: Mapping[str, Any], workspace: str, *, in_panel: bool = Fal
 def _decision(ctx: Mapping[str, Any], proposal: Mapping[str, Any], workspace: str) -> str:
     scheduled = bool(ctx.get("proposal_scheduled"))
     status = proposal.get("status")
-    outdated = status in {SUPERSEDED, PROFILE_CHANGED}
+    outdated = status in {SUPERSEDED, PROFILE_CHANGED, RESCHEDULED, WITHDRAWN}
     time_error = ctx.get("proposal_time_error")
     schedule_state, schedule_reason = ctx.get("proposal_schedule_status", ("", ""))
     if scheduled:
@@ -278,6 +299,10 @@ def _decision(ctx: Mapping[str, Any], proposal: Mapping[str, Any], workspace: st
         help_text = "该方案已被轨道更新替代。请前往新目标中心选取最新方案。"
     elif status == PROFILE_CHANGED:
         help_text = "设备参数已更新，该方案保留作历史参考。请使用当前配置重新规划。"
+    elif status == RESCHEDULED:
+        help_text = "日程已变更，该候选已被新时段候选替代，请重新规划。"
+    elif status == WITHDRAWN:
+        help_text = "新日程已占满该候选的观测窗口，该候选不能继续提交。"
     elif time_error:
         help_text = time_error
     elif schedule_state in {"blocked", "adjustment"}:
@@ -318,7 +343,8 @@ def render(ctx: Mapping[str, Any], *, in_panel: bool = False) -> str:
     method = label_of(labels, "mode", proposal.get("method")) or "观测方式未知"
     name = target_label(target.get("name"), proposal.get("target_id"))
     title = page_head(kicker="", title=name, lede=f"{method} · 观测方案")
-    analysis = _gain(proposal) + _quality(proposal, ctx.get("proposal_quality_distance_au"))
+    analysis = (_gain(proposal) + _quality(proposal, ctx.get("proposal_quality_distance_au"))
+                + _source_note(ctx))
     explanation = _explanation(ctx, workspace)
     setup, end = ctx.get("proposal_setup_start"), proposal.get("end_utc")
     agenda = (proposal_agenda(ctx.get("proposal_agenda", ()), bool(ctx.get("proposal_schedule")), proposal["id"],

@@ -4,7 +4,7 @@ from typing import Any
 
 from beamplanner.catalog import build_catalog
 from beamplanner.demo import seed_targets
-from beamplanner.events import ingest_fixture_events
+
 from beamplanner.schedule import seed_schedule
 from beamplanner.storage import insert_catalog, list_targets
 from beamplanner.utils import parse_iso
@@ -16,7 +16,6 @@ LIVE_READY = False
 
 def full(
     connection,
-    settings,
     workspace_id: str,
     profile: dict[str, Any],
     *,
@@ -25,17 +24,6 @@ def full(
 ) -> None:
     seed_targets(connection, target_count)
     seed_schedule(connection, workspace_id, profile)
-
-    fixture = settings.fixture_dir / "events.json"
-    if fixture.is_file():
-        ingest_fixture_events(
-            connection,
-            workspace_id=workspace_id,
-            profile=profile,
-            path=fixture,
-            backfill=True,
-            actor="demo/full",
-        )
 
     survey = profile["survey"]
     limit = int(survey["max_targets"])

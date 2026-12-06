@@ -1,16 +1,23 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import math
 from typing import Any
 
-from .ephemeris import coarse_windows, refine_window
+
+from .ephemeris import coarse_windows, refine_window, refine_windows
 from .models import Window
-from .proposals import setup_plan
+from .proposals import integration_start, setup_plan
+from beamplanner_status import KIND_TASK
+from .schedule import (
+    non_removable_schedule_items, proposal_schedule_status, schedule_item_timing,
+)
 from .utils import iso, utcnow
 
 EVENT_DURATIONS_S = (300, 900, 1800)
+REAL_FIRST_DAYS = 14
+REAL_MAX_DAYS = 60
 EVENT_WINDOW_EVIDENCE = "event_window"
 _ORBIT_KEYS = ("a_au", "e", "i_deg", "raan_deg", "argp_deg", "mean_anomaly_deg")
 
@@ -67,27 +74,189 @@ def _orbit_issue(target: dict[str, Any]) -> str:
     return ""
 
 
-def select_event_window(target: dict[str, Any], profile: dict[str, Any],
-                        search: EventSearch) -> tuple[Window | None, str]:
-    if issue := _orbit_issue(target):
+def select_event_window(
+    target: dict[str, Any],
+    profile: dict[str, Any],
+    search: EventSearch,
+    *,
+    distance_first: bool = False,
+    schedule_items: list[dict[str, Any]] | None = None,
+    now: datetime | None = None,
+    nearest_first: bool = True,
+) -> tuple[Window | None, str]:
+    """按几何顺序返回第一个能放下最短积分且避开已发布日程的细化窗口。"""
+    issue = _orbit_issue(target)
+    if issue:
         return None, issue
     windows = coarse_windows(target, profile, search.start, search.end, search.coarse_step_s)
     if not windows:
         return None, "搜索区间内无可见窗口，请核对本站最低仰角与最大测距。"
+    schedule_items = [] if schedule_items is None else schedule_items
+    now = utcnow() if now is None else now
     setup_seconds, scope = setup_plan(profile, target)
     shortest = EVENT_DURATIONS_S[0]
     required = shortest + (setup_seconds if scope == "window" else 0)
     continuous = profile["constraints"]["max_continuous_seconds"]
+
+    def order(window: Window) -> tuple[float, float, datetime]:
+        if distance_first:
+            return (window.min_range_au, -window.max_elevation_deg, window.start)
+        return (-window.max_elevation_deg, window.min_range_au, window.start)
+
     first = None
-    for coarse in sorted(windows, key=lambda w: (-w.max_elevation_deg, w.min_range_au, w.start)):
+    for coarse in sorted(windows, key=order):
         window = refine_window(coarse, target, profile, search.start, search.end, search.refine_step_s)
         if first is None:
             first = window
         if continuous < shortest:
             break
-        if (window.end - window.start).total_seconds() >= required:
-            return window, ""
-    return first, "准备时间、窗口长度或连续观测上限无法容纳候选时长。"
+        if (window.end - window.start).total_seconds() < required:
+            continue
+        if integration_start(window, target, profile, shortest, schedule_items, now=now,
+                             nearest_first=nearest_first) is None:
+            continue
+        return window, ""
+    return first, "准备时间、窗口长度、连续观测上限或已发布日程无法容纳候选时长。"
+
+
+def _event_segment_fits(window: Window, target: dict[str, Any], profile: dict[str, Any],
+                        duration_s: int) -> bool:
+    if duration_s > profile["constraints"]["max_continuous_seconds"]:
+        return False
+    setup_seconds, scope = setup_plan(profile, target)
+    required = duration_s + (setup_seconds if scope == "window" else 0)
+    return (window.end - window.start).total_seconds() >= required
+
+
+def _preparation_blocked_starts(items: list[dict[str, Any]], setup_seconds: int,
+                                duration_s: int,
+                                max_duration: int) -> list[tuple[datetime, datetime]]:
+    """返回普通任务只挡住准备阶段的起点区间，积分重叠时仍允许预览移除。"""
+    blocks = []
+    for item in items:
+        if item.get("locked") or item.get("kind") != KIND_TASK:
+            continue
+        integration, occupied, _ = schedule_item_timing(item)
+        if (integration[1] - integration[0]).total_seconds() > max_duration:
+            continue
+        if occupied[0] < integration[0]:
+            blocks.append((
+                occupied[0] - timedelta(seconds=duration_s),
+                integration[0] - timedelta(seconds=duration_s) + timedelta(microseconds=1),
+            ))
+
+        blocks.append((
+            integration[1] - timedelta(microseconds=1),
+            integration[1] + timedelta(seconds=setup_seconds),
+        ))
+    return blocks
+
+
+def _ordered_event_segments(search: EventSearch, target: dict[str, Any],
+                            profile: dict[str, Any]) -> list[Window]:
+    segments = []
+    for coarse in coarse_windows(target, profile, search.start, search.end, search.coarse_step_s):
+        segments.extend(refine_windows(
+            coarse, target, profile, search.start, search.end, search.refine_step_s,
+        ))
+    return sorted(segments, key=lambda window: (
+        window.min_range_au, -window.max_elevation_deg, window.start,
+    ))
+
+
+def select_event_window_from_search(
+    target: dict[str, Any],
+    profile: dict[str, Any],
+    search: EventSearch,
+    *,
+    schedule_items: list[dict[str, Any]],
+    now: datetime,
+    duration_s: int = EVENT_DURATIONS_S[0],
+    allow_adjustable: bool = True,
+) -> tuple[Window | None, datetime | None, str, bool]:
+    """在给定搜索范围内按全部细化区段的站心距离选窗。
+
+    先找无冲突时段；allow_adjustable 为真且所有无冲突时段都排不下时，再用
+    proposal_schedule_status 的预览规则判断能否移除可调整任务。返回
+    (窗口, 已选积分起点, 失败原因, 是否需要预览移除)。
+    """
+    segments = _ordered_event_segments(search, target, profile)
+    if not segments:
+        return None, None, "搜索区间内无可见窗口，请核对本站最低仰角与最大测距。", False
+    setup_seconds, _ = setup_plan(profile, target)
+    max_duration = profile["constraints"]["max_continuous_seconds"]
+    non_removable = non_removable_schedule_items(schedule_items, max_duration)
+    prep_blocks = tuple(_preparation_blocked_starts(
+        schedule_items, setup_seconds, duration_s, max_duration))
+    for segment in segments:
+        if not _event_segment_fits(segment, target, profile, duration_s):
+            continue
+        clear = integration_start(segment, target, profile, duration_s, schedule_items, now=now)
+        if clear is not None:
+            return segment, clear[0], "", False
+        if not allow_adjustable or non_removable == schedule_items:
+            continue
+        fallback = integration_start(
+            segment, target, profile, duration_s, non_removable,
+            now=now, extra_blocked=prep_blocks,
+        )
+        if fallback is None:
+            continue
+        chosen = fallback[0]
+        proposal_like = {
+            "id": "event-candidate",
+            "start_utc": chosen.isoformat(),
+            "end_utc": (chosen + timedelta(seconds=duration_s)).isoformat(),
+            "setup_seconds": setup_seconds,
+        }
+        status, _ = proposal_schedule_status(proposal_like, schedule_items, max_duration)
+        if status == "adjustment":
+            return segment, chosen, "", True
+        if status == "clear":
+            return segment, chosen, "", False
+    note = "准备时间、窗口长度、连续观测上限或已发布日程无法容纳候选时长。"
+    return segments[0], None, note, False
+
+
+def select_real_event_window(
+    target: dict[str, Any],
+    profile: dict[str, Any],
+    anchor: datetime,
+    *,
+    first_days: int,
+    max_days: int,
+    coarse_step_s: int,
+    refine_step_s: int,
+    schedule_items: list[dict[str, Any]],
+    now: datetime,
+    duration_s: int = EVENT_DURATIONS_S[0],
+) -> tuple[EventSearch, Window | None, datetime | None, str, bool]:
+    """从 CAD 锚点先搜近窗，确认近窗确实排不下再扩大到搜索上限。
+
+    先完成全部轮次的无冲突搜索，只有都排不下时才回退到最近的可调整时段。
+    """
+    if first_days <= 0 or max_days < first_days:
+        raise ValueError("真实事件择窗需要正的近期范围，且搜索上限不小于近期范围")
+    spans = (first_days,) if max_days == first_days else (first_days, max_days)
+    last_search = None
+    last_window = None
+    last_start = None
+    last_note = "搜索区间内无可见窗口，请核对本站最低仰角与最大测距。"
+    for allow_adjustable in (False, True):
+        for days in spans:
+            search = EventSearch(anchor - timedelta(days=days), anchor + timedelta(days=days),
+                                 coarse_step_s, refine_step_s)
+            last_search = search
+            window, start, note, requires_preview = select_event_window_from_search(
+                target, profile, search, schedule_items=schedule_items, now=now,
+                duration_s=duration_s, allow_adjustable=allow_adjustable,
+            )
+            if window is not None and not note:
+                return search, window, start, "", requires_preview
+            last_window = window
+            last_start = start
+            last_note = note
+    return last_search, last_window, last_start, last_note, False
 
 
 def event_window_evidence(proposal: dict[str, Any]) -> dict[str, Any] | None:
@@ -96,17 +265,22 @@ def event_window_evidence(proposal: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def build_event_from_target(target: dict[str, Any], start: str, end: str, *,
-                            coarse_step_s: int, refine_step_s: int) -> dict[str, Any]:
-    """组装命令行合成事件，本站窗口由事件入库流程计算。"""
+                            coarse_step_s: int, refine_step_s: int,
+                            source: str = "virtual-demo",
+                            license_text: str = "团队合成虚拟目标",
+                            notes: str = "合成二体星历演示目标",
+                            data_nature: str = "simulation",
+                            is_synthetic: bool = True) -> dict[str, Any]:
+    """组装事件，本站窗口由事件入库流程计算；真实来源通过参数覆盖标记。"""
     if not target.get("id"):
         raise ValueError("目标缺少 id")
     now = iso(utcnow())
     return {
-        "key": f"virtual-{target['id']}",
+        "key": f"virtual-{target['id']}" if is_synthetic else f"jpl-{target['id']}",
         "event_type": "new_discovery",
         "event_version": 1,
-        "source": "virtual-demo",
-        "target": {"source": "synthetic", **target, "is_synthetic": True},
+        "source": source,
+        "target": {"source": "synthetic", **target, "is_synthetic": True} if is_synthetic else {**target},
         "search": {
             "start_utc": start,
             "end_utc": end,
@@ -116,7 +290,7 @@ def build_event_from_target(target: dict[str, Any], start: str, end: str, *,
         "discovered_at": now,
         "published_at": now,
         "fetched_at": now,
-        "license": "团队合成虚拟目标",
-        "notes": "合成二体星历演示目标",
-        "data_nature": "simulation",
+        "license": license_text,
+        "notes": notes,
+        "data_nature": data_nature,
     }

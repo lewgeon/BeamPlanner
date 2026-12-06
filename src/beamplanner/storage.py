@@ -1361,6 +1361,15 @@ def find_schedule_by_idempotency(
     return _schedule_row(row) if row else None
 
 
+def update_proposal_status(
+    connection: sqlite3.Connection, workspace_id: str, proposal_ids: list[str], status: str
+) -> None:
+    connection.executemany(
+        "UPDATE proposals SET status = ? WHERE workspace_id = ? AND id = ?",
+        [(status, workspace_id, proposal_id) for proposal_id in proposal_ids],
+    )
+
+
 def update_preview_status(
     connection: sqlite3.Connection, workspace_id: str, preview_id: str, status: str
 ) -> None:

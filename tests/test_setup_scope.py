@@ -40,6 +40,7 @@ def _window(seconds: int = 600) -> Window:
         max_elevation_deg=45.0,
         min_range_au=0.1,
         coarse_step_s=60,
+        min_range_at=start,
     )
 
 
@@ -55,6 +56,7 @@ def _proposal(profile: dict, target: dict, seconds: int = 600, workspace: str = 
         duration_s=300,
         catalog_version_id=None,
         now=window.start - timedelta(days=1),
+        schedule_items=[],
     )
 
 
@@ -130,7 +132,7 @@ class EventWindowTests(unittest.TestCase):
     def test_later_window_can_fit_when_highest_window_is_too_short(self) -> None:
         short = _window(299)
         start = short.end + timedelta(hours=1)
-        long = Window(start, start + timedelta(seconds=300), 40, 0.1, 60)
+        long = Window(start, start + timedelta(seconds=300), 40, 0.1, 60, min_range_at=start)
         search = EventSearch(short.start, long.end, 60, 30)
         with patch("beamplanner.live_event.coarse_windows", return_value=[long, short]), patch(
             "beamplanner.live_event.refine_window", side_effect=lambda window, *_: window,

@@ -58,10 +58,10 @@ class EventReassessmentTests(unittest.TestCase):
         )
 
     def test_search_event_and_device_edit_compute_outside_write_lock(self):
-        def independent_write(*args):
+        def independent_write(*args, **kwargs):
             with sqlite3.connect(self.db, timeout=0) as second:
                 second.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('probe', 'writable')")
-            return select_event_window(*args)
+            return select_event_window(*args, **kwargs)
 
         event = self.computed_event()
         event["search"]["start_utc"] = "2027-01-29T08:00:00+08:00"
@@ -159,12 +159,12 @@ class EventReassessmentTests(unittest.TestCase):
             profile = latest_profile(con, self.workspace)
             ingest_event(con, workspace_id=self.workspace, profile=profile, event=self.computed_event())
 
-        def add_event(target, equipment, search):
+        def add_event(target, equipment, search, **kwargs):
             if target["id"] == "tgt-demo-xa1":
                 with session(self.db) as second:
                     ingest_event(second, workspace_id=self.workspace, profile=profile,
                                  event=self.fixtures["evt-2027-tc3-live"])
-            return select_event_window(target, equipment, search)
+            return select_event_window(target, equipment, search, **kwargs)
 
         with session(self.db) as con, patch("beamplanner.events.select_event_window", side_effect=add_event):
             with self.assertRaisesRegex(ValueError, "计算期间事件已更新"):

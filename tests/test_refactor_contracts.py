@@ -59,10 +59,12 @@ class RefactorContractTests(unittest.TestCase):
         self.start = datetime(2027, 1, 1, tzinfo=timezone.utc)
 
     def build(self, profile):
-        window = Window(self.start, self.start + timedelta(hours=1), 40.0, 0.1, 60)
+        window = Window(self.start, self.start + timedelta(hours=1), 40.0, 0.1, 60,
+                        min_range_at=self.start)
         return build_proposal(workspace_id="station", profile=profile, target=self.target,
                               physical=prepare_physical(self.target["physical"]), policy=prepare_policy(profile["policy"]),
-                              window=window, duration_s=300, catalog_version_id=None, now=self.start)
+                              window=window, duration_s=300, catalog_version_id=None, now=self.start,
+                              schedule_items=[])
 
     def test_target_labels_agree_on_missing_names_and_preserve_literal_names(self):
         for name, expected in ((None, "未命名目标"), ("  ", "未命名目标"), ("tgt-a", "未命名目标"),

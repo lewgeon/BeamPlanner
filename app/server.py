@@ -13,7 +13,18 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from beamplanner_status import ACTIVE, ALREADY_SCHEDULED, DISABLED, DUPLICATE, IDEMPOTENT, PUBLISHED, READY, REJECTED
+from beamplanner_status import (
+    ACTIVE,
+    ALREADY_SCHEDULED,
+    DISABLED,
+    DUPLICATE,
+    IDEMPOTENT,
+    PUBLISHED,
+    READY,
+    REJECTED,
+    RESCHEDULED,
+    WITHDRAWN,
+)
 from beamplanner import __version__, ai
 from beamplanner.auth import (
     SESSION_TTL_SECONDS,
@@ -24,10 +35,10 @@ from beamplanner.auth import (
 )
 from beamplanner.catalog import (
     build_catalog, build_day_proposals, catalog_target_coverage, catalog_target_is_current, catalog_window_trace,
-    rank_day_proposals,
+    day_refined_windows, rank_day_proposals,
 )
 from beamplanner.config import EquipmentProfileError, Settings
-from beamplanner.events import ingest_fixture_events
+from beamplanner.events import ingest_fixture_events, reconcile_event_proposals
 from beamplanner.live_event import event_window_evidence
 from beamplanner.models import FEASIBILITY_LABELS, MODE_LABELS, RANKING_LABELS
 from beamplanner.proposals import rank_proposals, target_input_fingerprint
@@ -68,6 +79,7 @@ from beamplanner.storage import (
     save_explanation,
     session,
     unread_notifications,
+    update_proposal_status,
 )
 from beamplanner.utils import parse_iso, utcnow
 
@@ -241,19 +253,94 @@ def _catalog_filters(catalog: dict[str, Any] | None, query: dict[str, list[str]]
 
 
 def _day_proposals(connection: Any, catalog: dict[str, Any], target: str, day: date) -> list[dict[str, Any]]:
-    return [proposal for proposal in list_proposals(connection, catalog["workspace_id"], catalog["id"],
-                                                     target_id=target, observing_day=day)
-            if (trace := catalog_window_trace(proposal)) and trace.get("day") == day.isoformat()]
+    """返回当天仍在有效期内的目录候选；已替换或撤回的方案只留历史。"""
+    active = []
+    for proposal in list_proposals(connection, catalog["workspace_id"], catalog["id"],
+                                   target_id=target, observing_day=day):
+        if proposal["status"] != ACTIVE:
+            continue
+        trace = catalog_window_trace(proposal)
+        if trace is not None and trace.get("day") == day.isoformat():
+            active.append(proposal)
+    return active
+
+
+def _reconcile_day_proposals(
+    connection: Any,
+    workspace_id: str,
+    catalog: dict[str, Any],
+    profile: dict[str, Any],
+    target: dict[str, Any],
+    day: date,
+    *,
+    now: datetime,
+) -> tuple[int, int, int]:
+    """按最新日程重算当天候选，并标记被替换或撤回的旧候选。"""
+    schedule = latest_schedule(connection, workspace_id)
+    schedule_items = schedule["items"] if schedule is not None else []
+    published = {item.get("proposal_id") for item in schedule_items if item.get("proposal_id")}
+    saved = _day_proposals(connection, catalog, target["id"], day)
+    exclude = set()
+    for proposal in saved:
+        trace = catalog_window_trace(proposal)
+        if proposal["id"] in published and trace is not None:
+            exclude.add((trace["refined_window"]["window_id"], proposal["duration_s"]))
+    proposals = build_day_proposals(
+        catalog, profile, target, day, now=now, schedule=schedule, exclude=exclude,
+    )
+    insert_proposals(connection, proposals)
+    current = {}
+    for proposal in proposals:
+        trace = catalog_window_trace(proposal)
+        current[(trace["refined_window"]["window_id"], proposal["duration_s"])] = proposal["id"]
+    replaced = []
+    withdrawn = []
+    for proposal in saved:
+        if proposal["id"] in published:
+            continue
+        trace = catalog_window_trace(proposal)
+        if trace is None:
+            continue
+        pair = (trace["refined_window"]["window_id"], proposal["duration_s"])
+        current_id = current.get(pair)
+        if current_id is None:
+            withdrawn.append(proposal["id"])
+        elif current_id != proposal["id"]:
+            replaced.append(proposal["id"])
+    update_proposal_status(connection, workspace_id, replaced, RESCHEDULED)
+    update_proposal_status(connection, workspace_id, withdrawn, WITHDRAWN)
+    return len(proposals), len(replaced), len(withdrawn)
 
 
 def _catalog_results_context(connection: Any, catalog: dict[str, Any] | None,
                              query: dict[str, list[str]]) -> dict[str, Any]:
     filters = _catalog_filters(catalog, query)
     proposals = []
+    day_windows = {}
+    if catalog is not None and filters["day"] is not None:
+        profile = latest_profile(connection, catalog["workspace_id"])
+        current_profile = (
+            profile is not None
+            and profile["identity"]["id"] == catalog["equipment_profile_id"]
+            and profile["identity"]["version"] == catalog["profile_version"]
+        )
+        if current_profile:
+            target_ids = [filters["target"]] if filters["target"] else list(filters["catalog_targets"])
+            for target_id in target_ids:
+                info = filters["catalog_targets"].get(target_id)
+                if info is None or filters["day"] not in info["dates"]:
+                    continue
+                target = get_target(connection, target_id)
+                if target is None or not catalog_target_is_current(catalog, target):
+                    continue
+                day_windows[target_id] = [
+                    {**window.as_dict(), "target_id": target_id, "opportunity_id": source_id}
+                    for source_id, window in day_refined_windows(catalog, profile, target, filters["day"])
+                ]
     if filters["target"] and filters["day"] in filters["catalog_targets"][filters["target"]]["dates"]:
         plans = _day_proposals(connection, catalog, filters["target"], filters["day"])
         proposals = rank_day_proposals(plans, catalog)
-    return {**filters, "proposals": proposals}
+    return {**filters, "proposals": proposals, "catalog_day_windows": day_windows}
 
 
 def _catalog_schedule_context(connection: Any, workspace: str, ctx: dict[str, Any], *, planning_only: bool = False) -> dict:
@@ -887,14 +974,39 @@ class BeamHandler(BaseHTTPRequestHandler):
             target = get_target(connection, target_id)
             if not target or not catalog_target_is_current(catalog, target):
                 raise ValueError("目标档案已变更，请生成新目录后再规划。")
-            saved = _day_proposals(connection, catalog, target_id, day)
-            if saved:
-                return "catalog", f"已载入当天的 {len(saved)} 个候选方案。", "info"
-            proposals = build_day_proposals(catalog, profile, target, day, now=now)
-            insert_proposals(connection, proposals)
-            if proposals:
-                return "catalog", f"已生成当天的 {len(proposals)} 个候选方案。", "info"
+            count, replaced, withdrawn = _reconcile_day_proposals(
+                connection, workspace_id, catalog, profile, target, day, now=now,
+            )
+            if count:
+                message = f"已按最新日程生成当天的 {count} 个候选方案"
+                if replaced:
+                    message += f"，替换 {replaced} 个"
+                if withdrawn:
+                    message += f"，撤回 {withdrawn} 个"
+                return "catalog", message + "。", "info"
             return "catalog", "当天没有可生成候选方案的时段。请核对计算窗口、设备准备和积分时长。", "warn"
+
+        if action == "reconcile_event_proposals":
+            profile = latest_profile(connection, workspace_id)
+            event_id = (form.get("event") or "").strip()
+            if not profile:
+                raise ValueError("设备配置不存在")
+            if not event_id:
+                raise ValueError("缺少事件标识")
+
+            created, replaced, withdrawn, note = reconcile_event_proposals(
+                connection=connection, workspace_id=workspace_id,
+                event_id=event_id, profile=profile, now=now,
+            )
+            self._last_event_id = event_id
+            message = f"已按最新日程重算真实事件候选：生成 {created} 个"
+            if replaced:
+                message += f"，替换 {replaced} 个"
+            if withdrawn:
+                message += f"，撤回 {withdrawn} 个"
+            if note:
+                message += f"。{note}"
+            return "events", message + "。", "info" if created else "warn"
 
         if action == "inject_event":
             profile = latest_profile(connection, workspace_id)
@@ -1339,6 +1451,13 @@ class BeamHandler(BaseHTTPRequestHandler):
                 details["proposal"] = {**proposal, "evidence": [item for item in proposal["evidence"] if item is not trace]}
                 details["proposal_event_trace"] = trace
                 details["proposal_quality_distance_au"] = trace["window"]["min_range_au"]
+        if proposal["event_id"] is not None:
+            source_event = get_event(connection, workspace_id, proposal["event_id"])
+            source_payload = (source_event or {}).get("payload")
+            if isinstance(source_payload, dict):
+                details["proposal_source"] = source_payload.get("source")
+                details["proposal_source_refs"] = source_payload.get("source_refs")
+                details["proposal_data_nature"] = source_payload.get("data_nature")
         details["explanation_configured"] = self.settings.llm_enabled
         details["proposal_target_state"] = self._target_state(connection, proposal, target)
         details["proposal_target_stored"] = proposal.get("target_orbit_version")

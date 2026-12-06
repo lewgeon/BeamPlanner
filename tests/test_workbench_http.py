@@ -51,7 +51,8 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
 
     def _ingest_schedule_case(self, db, profile, event, start, end):
         search = {**event["search"], "start_utc": start, "end_utc": end}
-        window = Window(parse_iso(start), parse_iso(end), 45.0, 0.1, search["coarse_step_s"])
+        window = Window(parse_iso(start), parse_iso(end), 45.0, 0.1, search["coarse_step_s"],
+                        min_range_at=parse_iso(start))
         with patch("beamplanner.events.select_event_window", return_value=(window, "")):
             return ingest_event(db, workspace_id=self.workspace, profile=profile, backfill=True,
                                 event={**event, "search": search})
@@ -314,7 +315,7 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
                 self.assertEqual(fields["所需设备占用（UTC）"], f"{day} {preparation}–{finish}")
                 self.assertEqual(fields["计算窗口最近距离 / AU"], distance)
 
-    def test_proposal_quality_uses_window_distance_when_nearest_sample_is_after_integration(self):
+    def test_proposal_quality_uses_midpoint_distance_near_nearest_sample(self):
         target = synthetic_target(2)
         with session(self.temp.settings.db_path) as db:
             catalog = latest_catalog(db, self.workspace)
@@ -325,22 +326,25 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
         with session(self.temp.settings.db_path) as db:
             candidate = next(p for p in list_proposals(db, self.workspace, catalog["id"], target_id=target["id"],
                                                        observing_day=date(2027, 8, 15))
-                             if p["duration_s"] == 300 and p["start_utc"] == "2027-08-15T00:00:00+00:00")
+                             if p["duration_s"] == 300 and p["start_utc"] == "2027-08-15T03:43:00+00:00")
         window = catalog_window_trace(candidate)["refined_window"]
-        origin = parse_iso(window["start_utc"])
-        minutes = int((parse_iso(window["end_utc"]) - origin).total_seconds() / 60)
-        samples = [origin + timedelta(minutes=i) for i in range(minutes)]
-        nearest = min(samples, key=lambda instant: visibility(instant, target, profile)["range_au"])
+        nearest = parse_iso(window["min_range_at_utc"])
         self.assertEqual(nearest.isoformat(), "2027-08-15T03:47:00+00:00")
-        self.assertGreater(nearest, parse_iso(candidate["end_utc"]))
+        self.assertGreaterEqual(nearest, parse_iso(candidate["start_utc"]))
+        self.assertLessEqual(nearest, parse_iso(candidate["end_utc"]))
         self.assertAlmostEqual(visibility(nearest, target, profile)["range_au"], window["min_range_au"], places=6)
+        start_at, end_at = parse_iso(candidate["start_utc"]), parse_iso(candidate["end_utc"])
+        midpoint = start_at + (end_at - start_at) / 2
+        self.assertAlmostEqual(candidate["quality"]["snr_range_au"],
+                               visibility(midpoint, target, profile)["range_au"], places=6)
         status, _, page = self.request("/?" + urlencode({"tab": "proposal", "proposal": candidate["id"]}))
         self.assertEqual(status, 200)
         fields = {row.children[0].deep_text(): row.children[1].deep_text() for row in _Doc(page).by_class("fields__row")}
-        self.assertEqual(fields["积分观测（UTC）"], "2027-08-15 00:00:00–00:05:00 · 300 s")
-        self.assertEqual(fields["所需设备占用（UTC）"], "2027-08-14 23:52:00–2027-08-15 00:05:00")
+        self.assertEqual(fields["积分观测（UTC）"], "2027-08-15 03:43:00–03:48:00 · 300 s")
+        self.assertEqual(fields["所需设备占用（UTC）"], "2027-08-15 03:35:00–03:48:00")
         self.assertEqual(fields["计算窗口最近距离 / AU"], "0.504559")
-        self.assertIn("预测信噪比按整个计算窗口的最近距离和方案积分时长估算", page)
+        self.assertEqual(fields["积分中点站心距离 / AU"], "0.504559")
+        self.assertIn("预测信噪比按积分中点站心距离和方案积分时长估算", page)
 
     def test_event_proposal_preserves_fractional_times_when_setup_is_zero(self):
         editor = next(form for form in _Doc(self.request("/?tab=equipment&edit=1")[2]).tags("form")
@@ -1258,3 +1262,38 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
             self.assertEqual([i["id"] for i in published["items"] if i.get("locked")],
                              [i["id"] for i in baseline["items"] if i.get("locked")])
             self.assertTrue(any(i.get("proposal_id") == candidate["id"] for i in published["items"]))
+    def test_reconcile_event_proposals_through_post_form(self):
+        with session(self.temp.settings.db_path) as db:
+            profile = latest_profile(db, self.workspace)
+            event = build_event_from_target(
+                synthetic_target(2),
+                "2027-01-28T00:00:00+00:00",
+                "2027-01-31T00:00:00+00:00",
+                coarse_step_s=3600,
+                refine_step_s=60,
+                source="jpl_cad+sbdb",
+                data_nature="jpl_cad+sbdb",
+                is_synthetic=False,
+            )
+            event["search"]["cad_anchor"] = {
+                "tdb_jd": 0.0,
+                "utc": "2027-01-29T21:00:00+00:00",
+                "distance_au": 0.2,
+            }
+            event["search"]["cad_search"] = {"first_days": 14, "max_days": 14}
+            event["source_refs"] = {"cad_sha256": "http-cad", "sbdb_sha256": "http-sbdb"}
+            result = ingest_event(
+                db, workspace_id=self.workspace, profile=profile, event=event,
+                backfill=True, actor="ui/test",
+            )
+            db.commit()
+        self.assertGreater(result["proposals"], 0)
+        status, _, _ = self.request("/actions/reconcile_event_proposals", {
+            "workspace": self.workspace,
+            "event": result["event_id"],
+            "csrf": self.csrf_at("/"),
+        })
+        self.assertEqual(status, 303)
+        with session(self.temp.settings.db_path) as db:
+            proposals = list_proposals(db, self.workspace, event_id=result["event_id"])
+            self.assertTrue(any(item["status"] == "active" for item in proposals))

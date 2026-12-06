@@ -102,7 +102,7 @@ def main() -> int:
             if args.command == "full":
                 scenarios.full(
                     connection,
-                    settings,
+
                     args.workspace,
                     skeleton["profile"],
                     target_count=args.targets,

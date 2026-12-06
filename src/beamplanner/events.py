@@ -16,25 +16,41 @@ from beamplanner_status import (
     INSUFFICIENT,
     KNOWN,
     NON_GAUSSIAN,
+    RESCHEDULED,
     SUPERSEDED,
     UNKNOWN,
     UTILITY,
+    WITHDRAWN,
 )
 from .models import target_label, target_name
-from .live_event import EVENT_DURATIONS_S, EVENT_WINDOW_EVIDENCE, event_window_evidence, parse_event_search, parse_event_timestamp, select_event_window
+from .live_event import (
+    EVENT_DURATIONS_S,
+    EVENT_WINDOW_EVIDENCE,
+    event_window_evidence,
+    parse_event_search,
+    parse_event_timestamp,
+    select_event_window,
+    select_event_window_from_search,
+    select_real_event_window,
+)
 from .proposals import build_proposal, rank_proposals
 from .quality import prepare_physical
+
 from .utility import prepare_policy
 from .storage import (
     audit,
     find_event,
+    get_event,
     insert_event,
     insert_notification,
     insert_proposals,
     insert_snapshot,
     latest_profile_for_edit,
+    latest_schedule,
+    list_proposals,
     require_canonical_event_keys,
     update_event,
+    update_proposal_status,
     upsert_target,
 )
 from .utils import json_dumps, json_loads, sha256_text, stable_id, utcnow
@@ -147,57 +163,170 @@ def _event_target(event: dict[str, Any]) -> dict[str, Any] | None:
     return target
 
 
+def _cad_search_days(search_payload: dict[str, Any], search: Any) -> tuple[int, int]:
+    meta = search_payload.get("cad_search")
+    if meta is not None:
+        if (not isinstance(meta, dict) or type(meta.get("first_days")) is not int
+                or type(meta.get("max_days")) is not int
+                or not 0 < meta["first_days"] <= meta["max_days"]):
+            raise ValueError(
+                "事件 search.cad_search 需要 first_days、max_days 正整数且 first_days 不大于 max_days"
+            )
+        return meta["first_days"], meta["max_days"]
+    span = (search.end - search.start).days
+    if span <= 0 or span % 2:
+        raise ValueError("真实事件搜索区间需要至少两天并在接近时刻两侧对称，请重新导入")
+    days = span // 2
+    return days, days
+
+
+def _event_geometry(window: Any) -> dict[str, Any]:
+    return {
+        **window.as_dict(),
+        "min_range_au": window.min_range_au,
+        "max_elevation_deg": window.max_elevation_deg,
+    }
+
+
 def _event_proposals(*, workspace_id: str, profile: dict[str, Any], event: dict[str, Any],
-                     event_id: str, target: dict[str, Any] | None, now: datetime) -> _Assessment:
+                     event_id: str, target: dict[str, Any] | None, now: datetime,
+                     schedule: dict[str, Any] | None) -> _Assessment:
     search = parse_event_search(event["search"]) if "search" in event else None
     if search is not None:
-        event["search"] = {**event["search"], "start_utc": search.start.isoformat(), "end_utc": search.end.isoformat()}
+        event["search"] = {
+            **event["search"], "start_utc": search.start.isoformat(), "end_utc": search.end.isoformat(),
+        }
     if target is None:
         return _Assessment([], "缺少目标资料。")
     if search is None:
         return _Assessment([], "事件未记录本站搜索区间，请补充资料。")
-    window, note = select_event_window(target, profile, search)
-    geometry = None if window is None else {
-        **window.as_dict(), "min_range_au": window.min_range_au,
-        "max_elevation_deg": window.max_elevation_deg,
-    }
-    if note:
-        return _Assessment([], note, geometry)
-    methods = profile["constraints"].get("supported_methods")
-    if methods is None or window.method not in methods:
-        return _Assessment([], "设备未配置测距/测速方式。", geometry)
-    physical = prepare_physical(target["physical"])
-    if not physical.usable_for_event:
-        return _Assessment([], "缺少有效的直径或反照率，不能估计观测质量。", geometry)
-    policy = prepare_policy(profile.get("policy"))
-    proposals = []
+    schedule_items = schedule["items"] if schedule is not None else []
     identity = profile["identity"]
+    methods = profile["constraints"].get("supported_methods")
+    physical = prepare_physical(target["physical"])
+    policy = prepare_policy(profile.get("policy"))
+    real_event = event.get("source") == "jpl_cad+sbdb"
+
+    if not real_event:
+        window, note = select_event_window(
+            target, profile, search, distance_first=False,
+            schedule_items=[], now=now, nearest_first=False,
+        )
+        geometry = None if window is None else _event_geometry(window)
+        if note:
+            return _Assessment([], note, geometry)
+        if methods is None or window.method not in methods:
+            return _Assessment([], "设备未配置测距/测速方式。", geometry)
+        if not physical.usable_for_event:
+            return _Assessment([], "缺少有效的直径或反照率，不能估计观测质量。", geometry)
+        proposals = []
+        for duration in EVENT_DURATIONS_S:
+            proposal = build_proposal(
+                workspace_id=workspace_id, profile=profile, target=target, window=window,
+                duration_s=duration, catalog_version_id=None, event_id=event_id,
+                physical=physical, policy=policy, now=now, schedule_items=[],
+                nearest_first=False,
+            )
+            if proposal is None:
+                continue
+            readings = (proposal["quality"]["snr_db"], proposal["g_nats"], proposal["u_value"])
+            if any(not math.isfinite(v) for v in readings if v is not None):
+                raise ArithmeticError("本站方案质量或收益估计产生非有限数值")
+            proposal["id"] = stable_id("prop", proposal["id"], identity["id"], identity["version"])
+            proposal["evidence"].append({
+                "kind": EVENT_WINDOW_EVIDENCE, "window": geometry,
+                "equipment_profile_id": identity["id"], "profile_version": identity["version"],
+                "orbit_version": target["orbit_version"], "model": "simulation_two_body",
+            })
+            proposals.append(proposal)
+        if not proposals:
+            return _Assessment([], "准备时间、窗口长度或连续观测上限无法容纳候选时长。", geometry)
+        weak = next((p["quality"] for p in proposals if p["quality"]["status"] == INSUFFICIENT), None)
+        if weak is not None:
+            note = (f"部分积分时长的预测信噪比低于 {weak['min_snr_db']:g} dB 门限，"
+                    "相关方案按名义可行性供人工评估。")
+        else:
+            note = "按当前设备配置计算本站窗口。"
+        return _Assessment(proposals, note, geometry)
+
+    if not physical.usable_for_event:
+        return _Assessment([], "缺少有效的直径或反照率，不能估计观测质量。", None)
+    search_payload = event.get("search") if isinstance(event.get("search"), dict) else {}
+    anchor = search_payload.get("cad_anchor")
+    anchor_at = None
+    first_days = max_days = 0
+    if isinstance(anchor, dict) and anchor.get("utc"):
+        anchor_at = parse_event_timestamp(anchor["utc"], "search.cad_anchor.utc")
+        first_days, max_days = _cad_search_days(search_payload, search)
+    proposals = []
+    searches = []
+    primary_geometry = None
+    failure_note = ""
+    preview_required = False
     for duration in EVENT_DURATIONS_S:
+        if anchor_at is not None:
+            search_d, window_d, start_d, note_d, requires_d = select_real_event_window(
+                target, profile, anchor_at,
+                first_days=first_days, max_days=max_days,
+                coarse_step_s=search.coarse_step_s, refine_step_s=search.refine_step_s,
+                schedule_items=schedule_items, now=now, duration_s=duration,
+            )
+        else:
+            window_d, start_d, note_d, requires_d = select_event_window_from_search(
+                target, profile, search, schedule_items=schedule_items, now=now,
+                duration_s=duration,
+            )
+            search_d = search
+        if window_d is None or note_d:
+            failure_note = note_d or failure_note
+            continue
+        if methods is None or window_d.method not in methods:
+            return _Assessment([], "设备未配置测距/测速方式。", primary_geometry)
+        geometry_d = _event_geometry(window_d)
+        searches.append(search_d)
+        if primary_geometry is None:
+            primary_geometry = geometry_d
+        if requires_d:
+            preview_required = True
         proposal = build_proposal(
-            workspace_id=workspace_id, profile=profile, target=target, window=window,
+            workspace_id=workspace_id, profile=profile, target=target, window=window_d,
             duration_s=duration, catalog_version_id=None, event_id=event_id,
-            physical=physical, policy=policy, now=now,
+            physical=physical, policy=policy, now=now, schedule_items=schedule_items,
+            nearest_first=True, start=start_d,
         )
         if proposal is None:
+            failure_note = failure_note or "准备时间、窗口长度或连续观测上限无法容纳候选时长。"
             continue
         readings = (proposal["quality"]["snr_db"], proposal["g_nats"], proposal["u_value"])
         if any(not math.isfinite(v) for v in readings if v is not None):
             raise ArithmeticError("本站方案质量或收益估计产生非有限数值")
-        proposal["id"] = stable_id("prop", proposal["id"], identity["id"], identity["version"])
+        proposal["id"] = stable_id(
+            "prop", proposal["id"], identity["id"], identity["version"], proposal["start_utc"],
+        )
         proposal["evidence"].append({
-            "kind": EVENT_WINDOW_EVIDENCE, "window": geometry,
+            "kind": EVENT_WINDOW_EVIDENCE, "window": geometry_d,
             "equipment_profile_id": identity["id"], "profile_version": identity["version"],
             "orbit_version": target["orbit_version"], "model": "simulation_two_body",
         })
         proposals.append(proposal)
+    if searches:
+        earliest = min(item.start for item in searches)
+        latest = max(item.end for item in searches)
+        event["search"] = {
+            **event["search"], "start_utc": earliest.isoformat(), "end_utc": latest.isoformat(),
+        }
     if not proposals:
-        return _Assessment([], "准备时间、窗口长度或连续观测上限无法容纳候选时长。", geometry)
+        note = failure_note or "准备时间、窗口长度或连续观测上限无法容纳候选时长。"
+        return _Assessment([], note, primary_geometry)
     weak = next((p["quality"] for p in proposals if p["quality"]["status"] == INSUFFICIENT), None)
     if weak is not None:
-        note = f"部分积分时长的预测信噪比低于 {weak['min_snr_db']:g} dB 门限，相关方案按名义可行性供人工评估。"
+        note = (f"部分积分时长的预测信噪比低于 {weak['min_snr_db']:g} dB 门限，"
+                "相关方案按名义可行性供人工评估。")
     else:
         note = "按当前设备配置计算本站窗口。"
-    return _Assessment(proposals, note, geometry)
+    if preview_required:
+        note = "部分积分时段可调整任务占用，生成预览时会列出移除。"
+    return _Assessment(proposals, note, primary_geometry)
 
 
 def _save_assessment(
@@ -229,6 +358,93 @@ def _save_assessment(
         "assessment_window": assessment.window,
     })
     return len(proposals), {**state, "assessment_note": note}, preferred
+
+
+def _proposal_window_pair(proposal: dict[str, Any]) -> tuple[str, int] | None:
+    trace = event_window_evidence(proposal)
+    if trace is None:
+        return None
+    return trace["window"]["start_utc"], proposal["duration_s"]
+
+
+def reconcile_event_proposals(
+    *,
+    connection: Any,
+    workspace_id: str,
+    event_id: str,
+    profile: dict[str, Any],
+    now: datetime | None = None,
+) -> tuple[int, int, int, str]:
+    """按最新日程重算真实事件候选，替换或撤回已不再可行的旧候选。"""
+    event = get_event(connection, workspace_id, event_id)
+    if event is None:
+        raise ValueError("事件不存在或不属于当前工作区")
+    payload = event.get("payload")
+    if not isinstance(payload, dict) or payload.get("source") != "jpl_cad+sbdb":
+        raise ValueError("仅真实 CAD/SBDB 事件支持按最新日程重算候选")
+    target = payload.get("target")
+    snapshot_id = payload.get("source_snapshot_id")
+    if not isinstance(target, dict):
+        raise ValueError("事件缺少目标资料")
+    if type(snapshot_id) is not int or not 0 < snapshot_id < 2**63:
+        raise ValueError("事件缺少有效的原始快照关联")
+    schedule = latest_schedule(connection, workspace_id)
+    assessment = _event_proposals(
+        workspace_id=workspace_id, profile=profile, event=payload, event_id=event_id,
+        target=target, now=now or utcnow(), schedule=schedule,
+    )
+    saved = [
+        proposal for proposal in list_proposals(connection, workspace_id, event_id=event_id)
+        if proposal.get("status") == ACTIVE
+    ]
+    published = {
+        item.get("proposal_id") for item in (schedule["items"] if schedule else [])
+        if item.get("proposal_id")
+    }
+    published_pairs = set()
+    for proposal in saved:
+        item_pair = _proposal_window_pair(proposal)
+        if item_pair is not None and proposal["id"] in published:
+            published_pairs.add(item_pair)
+    proposals = []
+    for proposal in assessment.proposals:
+        item_pair = _proposal_window_pair(proposal)
+        if item_pair is None or item_pair not in published_pairs:
+            proposals.append(proposal)
+    old_ids = {proposal["id"] for proposal in saved}
+    proposals_to_save = list(proposals)
+    saved_ids = {proposal["id"] for proposal in proposals_to_save}
+    for proposal in saved:
+        if proposal["id"] in published and proposal["id"] not in saved_ids:
+            proposals_to_save.append(proposal)
+    _save_assessment(
+        connection, workspace_id, profile, event_id, payload, target, snapshot_id,
+        _Assessment(proposals_to_save, assessment.note, assessment.window),
+    )
+    new_by_pair = {}
+    new_by_duration = {}
+    for proposal in proposals:
+        item_pair = _proposal_window_pair(proposal)
+        if item_pair is not None:
+            new_by_pair[item_pair] = proposal
+        new_by_duration[proposal["duration_s"]] = proposal
+    replaced = []
+    withdrawn = []
+    for proposal in saved:
+        if proposal["id"] in published:
+            continue
+        item_pair = _proposal_window_pair(proposal)
+        if item_pair is None:
+            continue
+        new_proposal = new_by_pair.get(item_pair) or new_by_duration.get(proposal["duration_s"])
+        if new_proposal is None:
+            withdrawn.append(proposal["id"])
+        elif new_proposal["id"] != proposal["id"]:
+            replaced.append(proposal["id"])
+    update_proposal_status(connection, workspace_id, replaced, RESCHEDULED)
+    update_proposal_status(connection, workspace_id, withdrawn, WITHDRAWN)
+    created = len([proposal for proposal in proposals if proposal["id"] not in old_ids])
+    return created, len(replaced), len(withdrawn), assessment.note
 
 
 def _snapshot_event(payload: str | None) -> dict[str, Any]:
@@ -285,10 +501,11 @@ def prepare_workspace_reassessment(connection: Any, workspace_id: str,
             )
         }
         now = utcnow()
+        schedule = latest_schedule(connection, workspace_id)
         for row, snapshot_id in pending:
             event_id, event, target, snapshot_id = _prepare_snapshot_assessment(row, snapshot_id, snapshots)
             assessment = _event_proposals(workspace_id=workspace_id, profile=profile, event=event,
-                                         event_id=event_id, target=target, now=now)
+                                         event_id=event_id, target=target, now=now, schedule=schedule)
             assessments.append((event_id, event, target, snapshot_id, assessment))
     return WorkspaceReassessment(rows, superseded, assessments)
 
@@ -360,7 +577,7 @@ def ingest_event(
     实质就是调用 _ingest_event()，只不过多了一层保障 _begin_ingest()。
     """
 
-    prepared = _prepare_event(workspace_id, profile, event)
+    prepared = _prepare_event(workspace_id, profile, event, schedule=latest_schedule(connection, workspace_id))
     _begin_ingest(connection, workspace_id, profile, [prepared])
     return _ingest_event(connection, workspace_id, profile, prepared, backfill, actor)
 
@@ -384,7 +601,8 @@ def _begin_ingest(connection: Any, workspace_id: str, profile: dict[str, Any],
         raise ValueError("计算期间设备配置已更新，请重新评估事件")
 
 
-def _prepare_event(workspace_id: str, profile: dict[str, Any], event: dict[str, Any]) -> _PreparedEvent:
+def _prepare_event(workspace_id: str, profile: dict[str, Any], event: dict[str, Any],
+                   *, schedule: dict[str, Any] | None) -> _PreparedEvent:
     raw = event
     event = _normalize_event(event)
     target = _event_target(event)
@@ -399,7 +617,7 @@ def _prepare_event(workspace_id: str, profile: dict[str, Any], event: dict[str, 
     key = _dedupe_key(event)
     event_id = "evt-" + stable_id("evt", workspace_id, key).split("-", 1)[1]
     assessment = _event_proposals(workspace_id=workspace_id, profile=profile, event=event,
-                                  event_id=event_id, target=target, now=now)
+                                  event_id=event_id, target=target, now=now, schedule=schedule)
     return _PreparedEvent(raw, event, target, key, event_id, assessment)
 
 
@@ -415,6 +633,28 @@ def _ingest_event(
     event, target, event_id, dedupe_key = prepared.event, prepared.target, prepared.id, prepared.key
     existing = find_event(connection, workspace_id, dedupe_key)
     if existing:
+        previous = json_loads(existing.get("payload"), None)
+        previous_event = previous if isinstance(previous, dict) else {}
+        if event.get("source") == "jpl_cad+sbdb":
+            previous_search = previous_event.get("search")
+            previous_refs = previous_event.get("source_refs")
+            current_search = event.get("search")
+            current_refs = event.get("source_refs")
+            previous_input = (
+                previous_search.get("cad_anchor") if isinstance(previous_search, dict) else None,
+                previous_refs.get("cad_sha256") if isinstance(previous_refs, dict) else None,
+                previous_refs.get("sbdb_sha256") if isinstance(previous_refs, dict) else None,
+            )
+            current_input = (
+                current_search.get("cad_anchor") if isinstance(current_search, dict) else None,
+                current_refs.get("cad_sha256") if isinstance(current_refs, dict) else None,
+                current_refs.get("sbdb_sha256") if isinstance(current_refs, dict) else None,
+            )
+            if previous_input != current_input:
+                raise ValueError(
+                    f"事件 {existing['id']} 已用不同 CAD 或 SBDB 快照导入；本轮只支持固定快照重放，"
+                    "请提高事件版本或重建业务数据"
+                )
         return {"status": DUPLICATE, "event_id": existing["id"], "notifications": 0, "proposals": 0}
 
     # 2. 查同目标的最新事件，判断这条是否更旧（版本小，或同版本但不是轨道更新）。
@@ -533,7 +773,9 @@ def ingest_fixture_events(
     ]
     created = []
     if events:
-        prepared = [_prepare_event(workspace_id, profile, event) for event in events]
+        schedule = latest_schedule(connection, workspace_id)
+        prepared = [_prepare_event(workspace_id, profile, event, schedule=schedule) for event in events]
+
         _begin_ingest(connection, workspace_id, profile, prepared, authorize_write)
         created = [_ingest_event(connection, workspace_id, profile, item, backfill, actor) for item in prepared]
     return {

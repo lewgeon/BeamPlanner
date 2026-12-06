@@ -236,6 +236,24 @@ def _target_browser(ctx: Mapping[str, Any], params: Mapping[str, Any], span: tup
     dates = targets[target]["dates"]
     selected = sorted((item for item in windows if item["target_id"] == target),
                       key=lambda item: parse_iso_utc(item["start_utc"]))
+    chart_windows = selected
+    day = ctx.get("day")
+    day_windows = ctx.get("catalog_day_windows", {}).get(target)
+    if day is not None and day_windows is not None:
+        day_start = datetime.combine(day, datetime.min.time(), timezone.utc)
+        day_end = day_start + timedelta(days=1)
+        chart_windows = []
+        for item in selected:
+            start = parse_iso_utc(item["start_utc"])
+            end = parse_iso_utc(item["end_utc"])
+            if end <= day_start or start >= day_end:
+                chart_windows.append(item)
+                continue
+            if start < day_start:
+                chart_windows.append({**item, "end_utc": day_start.isoformat()})
+            if end > day_end:
+                chart_windows.append({**item, "start_utc": day_end.isoformat()})
+        chart_windows += day_windows
     duration = (span[1] - span[0]).days + 1
     scheduled: Counter = Counter()
     for (start, end), _, entry in ctx.get("catalog_agenda", ()):
@@ -262,7 +280,7 @@ def _target_browser(ctx: Mapping[str, Any], params: Mapping[str, Any], span: tup
     return (
         f'<div class="cat-target-layout">{sidebar}<section class="cat-panel"><h2>{esc(names[target])}</h2>'
         f'<div class="cat-target-coverage">{_coverage_summary(dates, duration)}{no_window}</div>'
-        + _chart(params, span, months, selected, dates, scheduled) + listing + '</section></div>'
+        + _chart(params, span, months, chart_windows, dates, scheduled) + listing + '</section></div>'
     )
 
 
@@ -281,7 +299,11 @@ def _date_browser(ctx: Mapping[str, Any], params: Mapping[str, Any], span: tuple
     if day is None:
         return picker
     targets = ctx["catalog_targets"]
-    visible = {key for key, info in targets.items() if day in info["dates"]}
+    day_windows = ctx.get("catalog_day_windows", {})
+    visible = {
+        key for key, info in targets.items()
+        if day in info["dates"] and (key not in day_windows or bool(day_windows[key]))
+    }
     by_target: dict[str, list] = defaultdict(list)
     for window in windows:
         if window["target_id"] in visible:
@@ -290,7 +312,7 @@ def _date_browser(ctx: Mapping[str, Any], params: Mapping[str, Any], span: tuple
     for key in sorted(visible, key=lambda key: (str(targets[key]["name"]).casefold(), key)):
         name = target_label(targets[key]["name"], key)
         bars = []
-        for start, end in sorted(_segments(by_target[key], day, day)[day]):
+        for start, end in sorted(_segments(day_windows.get(key, by_target[key]), day, day)[day]):
             bars.append(
                 f'<span class="cat-daily-time" style="--at:{start / 86400:.8%}">{_clock(start)}</span>'
                 f'<span class="cat-daily-time" style="--at:{end / 86400:.8%}">{_clock(end)}</span>'

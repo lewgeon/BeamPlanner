@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping, Sequence
 
-from beamplanner_status import ACTIVE, PROFILE_CHANGED, SUPERSEDED
+from beamplanner_status import ACTIVE, PROFILE_CHANGED, RESCHEDULED, SUPERSEDED, WITHDRAWN
 from ..components import (
     button, csrf_field, empty_state, form, hidden_fields, page_head, status_badge, table,
 )
@@ -56,7 +56,8 @@ def _proposal_table(proposals: Sequence[Mapping[str, Any]], workspace: str, even
     rows = []
     for item in proposals:
         href = page_url(workspace, "proposal", proposal=item.get("id"), from_tab="events", from_event=event_id)
-        past_status = {SUPERSEDED: "轨道已更新", PROFILE_CHANGED: "设备参数已更新"}.get(item.get("status"))
+        past_status = {SUPERSEDED: "轨道已更新", PROFILE_CHANGED: "设备参数已更新",
+                      RESCHEDULED: "日程已变更", WITHDRAWN: "窗口已占满"}.get(item.get("status"))
         state = f'<small>{past_status}</small>' if past_status else ""
         if item.get("ranking_mode") and item["ranking_mode"] != event_rank:
             state += f'<small>{esc(label_of(labels, "ranking", item["ranking_mode"]))}</small>'
@@ -131,6 +132,7 @@ def render_inspector(ctx: Mapping[str, Any]) -> str:
     rank = label_of(labels, "ranking", event_rank)
     payload = mapping_value(selected.get("payload"))
     target = mapping_value(payload.get("target"))
+    source_refs = mapping_value(payload.get("source_refs"))
     synthetic = bool(target.get("is_synthetic")) or payload.get("data_nature") == "simulation"
     meta = [
         ("发现时间（UTC）", fmt_utc(payload.get("discovered_at"))),
@@ -140,19 +142,45 @@ def render_inspector(ctx: Mapping[str, Any]) -> str:
         ("轨道版本", fmt_text(target.get("orbit_version"))),
         ("排序依据", fmt_text(rank)),
     ]
+    if source_refs:
+        meta.extend([
+            ("来源抓取（UTC）", fmt_utc(source_refs.get("sbdb_fetched_at") or source_refs.get("cad_fetched_at")
+                                       or selected.get("fetched_at"))),
+            ("来源 sha256", f'{(source_refs.get("sbdb_sha256") or source_refs.get("cad_sha256") or "")[:12]}…'),
+        ])
     metadata = "".join(f"<div><dt>{name}</dt><dd>{value}</dd></div>" for name, value in meta)
+    source_html = ""
+    if source_refs:
+        links = []
+        if source_refs.get("cad_url"):
+            links.append(f'<a href="{esc(source_refs["cad_url"])}">CAD</a>')
+        if source_refs.get("sbdb_url"):
+            links.append(f'<a href="{esc(source_refs["sbdb_url"])}">SBDB</a>')
+        source_html = ('<p class="op-note">来源数据：JPL CAD/SBDB；本站窗口、G/U、成本为本地计算。</p>'
+                       + (f'<p class="op-note">{" / ".join(links)}</p>' if links else ""))
     archive_html = ""
     if archived:
         archive_html = (
             f'<details class="op-details"><summary>历史方案 · {len(archived)}</summary>'
             + _proposal_table(archived, workspace, event_id, event_rank, labels) + '</details>'
         )
+    reconcile = ""
+    if payload.get("source") == "jpl_cad+sbdb":
+        reconcile = form(
+            "/actions/reconcile_event_proposals",
+            csrf_field(ctx.get("csrf") or "")
+            + hidden_fields({"workspace": workspace, "event": event_id})
+            + button("按最新日程重算候选", variant="secondary", size="sm"),
+            cls="op-actions",
+        )
     return (
         '<section class="op-inspector" id="sec-selected" aria-labelledby="selected-title">'
         f'<p class="op-type">{esc(_event_type(selected))}{" · 合成数据" if synthetic else ""}</p>'
         f'<div class="op-inspector-title"><h2 id="selected-title">{esc(_target_name(selected))}</h2></div>'
         f'<dl class="op-event-meta">{metadata}</dl>'
+        + source_html
         + _station_assessment(selected, payload, bool(candidates), labels)
+        + reconcile
         + f'<h3>候选观测方案 <small>{len(candidates)}</small></h3>'
         + _proposal_table(candidates, workspace, event_id, event_rank, labels)
         + archive_html
