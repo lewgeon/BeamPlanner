@@ -14,6 +14,8 @@ from .utils import parse_iso
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 EQUIPMENT_SCHEMA_VERSION = 3
+TARGET_SOURCES = ("demo", "real")
+DEFAULT_TARGET_SOURCE = "demo"
 
 
 def _read_dotenv(path: Path) -> None:
@@ -80,6 +82,7 @@ class Settings:
     trusted_proxy: str = ""
     account_contact: str = ""
     recovery_contact: str = ""
+    target_source: str = DEFAULT_TARGET_SOURCE
 
     @property
     def llm_enabled(self) -> bool:
@@ -93,6 +96,9 @@ class Settings:
 def load_settings() -> Settings:
     _read_dotenv(PROJECT_ROOT / ".env")
     proxy = _env("BEAM_TRUSTED_PROXY")
+    target_source = os.environ.get("BEAM_TARGET_SOURCE", DEFAULT_TARGET_SOURCE).strip()
+    if target_source not in TARGET_SOURCES:
+        raise ValueError("BEAM_TARGET_SOURCE 需要填写 demo 或 real")
     return Settings(
         host=_env("BEAM_HOST", "127.0.0.1"),
         port=int(_env("BEAM_PORT", "8000")),
@@ -113,6 +119,7 @@ def load_settings() -> Settings:
         trusted_proxy=str(ip_address(proxy)) if proxy else "",
         account_contact=_contact_email("BEAM_ACCOUNT_CONTACT"),
         recovery_contact=_contact_email("BEAM_RECOVERY_CONTACT"),
+        target_source=target_source,
     )
 
 

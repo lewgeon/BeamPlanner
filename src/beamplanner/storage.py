@@ -114,6 +114,27 @@ CREATE TABLE IF NOT EXISTS source_snapshots (
     notes TEXT
 );
 
+CREATE TABLE IF NOT EXISTS global_source_snapshots (
+    id INTEGER PRIMARY KEY,
+    source TEXT NOT NULL,
+    url TEXT NOT NULL,
+    fetched_at TEXT NOT NULL,
+    http_status INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    license TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    UNIQUE (source, url, sha256)
+);
+
+CREATE TABLE IF NOT EXISTS target_library_details (
+    target_id TEXT PRIMARY KEY REFERENCES targets(id),
+    designation TEXT NOT NULL UNIQUE,
+    cad_snapshot_id INTEGER NOT NULL REFERENCES global_source_snapshots(id),
+    sbdb_snapshot_id INTEGER REFERENCES global_source_snapshots(id),
+    sbdb_target TEXT,
+    approach TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS events (
     id TEXT PRIMARY KEY,
     workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
@@ -305,7 +326,7 @@ def init_db(path: Path | str) -> None:
         if "record_id" not in proposal_columns:
             connection.execute("ALTER TABLE proposals ADD COLUMN record_id TEXT")
         connection.execute(
-            "INSERT INTO meta(key, value) VALUES('schema_version', '10') "
+            "INSERT INTO meta(key, value) VALUES('schema_version', '11') "
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
         )
 
@@ -657,12 +678,18 @@ def get_target(connection: sqlite3.Connection, target_id: str) -> dict[str, Any]
     return _target_from_row(row)
 
 
-def list_targets(connection: sqlite3.Connection, limit: int | None = None) -> list[dict[str, Any]]:
-    sql = "SELECT * FROM targets ORDER BY canonical_id"
-    if limit is None:
-        rows = connection.execute(sql).fetchall()
-    else:
-        rows = connection.execute(sql + " LIMIT ?", (limit,)).fetchall()
+def list_targets(connection: sqlite3.Connection, limit: int | None = None, *,
+                 target_source: str | None = None) -> list[dict[str, Any]]:
+    sql = "SELECT * FROM targets"
+    parameters: list[int] = []
+    if target_source is not None:
+        sql += " WHERE is_synthetic = ?"
+        parameters.append(int(target_source == "demo"))
+    sql += " ORDER BY canonical_id"
+    if limit is not None:
+        sql += " LIMIT ?"
+        parameters.append(limit)
+    rows = connection.execute(sql, parameters)
     return [_target_from_row(row) for row in rows]
 
 
@@ -892,6 +919,26 @@ def latest_catalog(connection: sqlite3.Connection, workspace_id: str) -> dict[st
         (workspace_id,),
     ).fetchone()
     return _catalog_row(row) if row else None
+
+
+def latest_catalog_for_source(connection: sqlite3.Connection, workspace_id: str, source: str) -> dict[str, Any] | None:
+    stored_source = "CASE WHEN json_valid(coverage) THEN json_extract(coverage, '$.target_source') END"
+    row = connection.execute(
+        f"SELECT * FROM catalog_versions WHERE workspace_id=? AND ({stored_source}=? "
+        f"OR (?='demo' AND {stored_source} IS NULL)) ORDER BY generated_at DESC, rowid DESC LIMIT 1",
+        (workspace_id, source, source),
+    ).fetchone()
+    return _catalog_row(row) if row is not None else None
+
+
+def latest_real_catalog(connection: sqlite3.Connection, workspace_id: str,
+                        profile: dict[str, Any]) -> dict[str, Any] | None:
+    row = connection.execute(
+        "SELECT * FROM catalog_versions WHERE workspace_id=? AND equipment_profile_id=? AND profile_version=? "
+        "AND json_extract(coverage, '$.target_source')='real' ORDER BY generated_at DESC, rowid DESC LIMIT 1",
+        (workspace_id, profile["identity"]["id"], profile["identity"]["version"]),
+    ).fetchone()
+    return _catalog_row(row) if row is not None else None
 
 
 def list_catalogs(connection: sqlite3.Connection, workspace_id: str, limit: int = 20) -> list[dict[str, Any]]:

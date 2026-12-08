@@ -5,11 +5,11 @@ import uuid
 from datetime import date, datetime, time as clock_time, timedelta, timezone
 from typing import Any
 
-from beamplanner_status import KNOWN, PUBLISHED
+from beamplanner_status import INSUFFICIENT, KNOWN, PUBLISHED, QUALIFIED
 from .ephemeris import coarse_windows_for_targets, refine_windows
 from .models import Window
-from .proposals import build_proposal, target_input_fingerprint
-from .quality import prepare_physical
+from .proposals import build_proposal, integration_fits, integration_start, setup_plan, target_input_fingerprint
+from .quality import assess_radar, prepare_physical
 from .utility import prepare_policy
 from .utils import iso, json_dumps, parse_iso, sha256_text, stable_id, utcnow
 
@@ -17,6 +17,8 @@ from .utils import iso, json_dumps, parse_iso, sha256_text, stable_id, utcnow
 CATALOG_WINDOW_EVIDENCE = "catalog_window"
 REFERENCE_DURATION_S = 900
 DURATIONS_S = (300, REFERENCE_DURATION_S, 1800)
+REAL_MODEL_LABEL = "基于真实轨道数据的模型估算"
+RCS_PROXY_LABEL = "SNR 使用截面积 × 光学几何反照率作为雷达散射截面代理。"
 
 
 def _catalog_id(workspace_id: str, generated_at: datetime) -> str:
@@ -111,12 +113,14 @@ def build_day_proposals(
     proposals = []
     physical = prepare_physical(target["physical"])
     policy = prepare_policy(profile.get("policy"))
-    revision = catalog["coverage"]["target_revisions"].get(target["id"])
-    target_snapshot_id = revision[1] if revision else target.get("source_snapshot_id")
+    source_refs = catalog["coverage"].get("target_sources", {}).get(target["id"])
+    real_catalog = catalog["coverage"].get("target_source") == "real"
     for source_id, window in day_refined_windows(catalog, profile, target, day):
         trace = _catalog_window_trace(source_id, window)
         trace["day"] = day.isoformat()
         trace["schedule_version_id"] = schedule_version_id
+        if source_refs is not None:
+            trace["source_refs"] = source_refs
         window_id = trace["refined_window"]["window_id"]
         for duration in DURATIONS_S:
             if (window_id, duration) in exclude:
@@ -126,11 +130,13 @@ def build_day_proposals(
                 physical=physical, policy=policy, duration_s=duration, catalog_version_id=catalog["id"],
                 now=now, schedule_items=schedule_items,
             )
-            if proposal:
+            if proposal and (not real_catalog or proposal["quality"]["status"] == QUALIFIED):
                 proposal["id"] = stable_id(
                     "prop", catalog["id"], day.isoformat(), window_id, duration, proposal["start_utc"])
                 proposal["opportunity_id"] = source_id
-                proposal["target_snapshot_id"] = target_snapshot_id
+                proposal["target_snapshot_id"] = (None if source_refs is not None else target.get("source_snapshot_id"))
+                if real_catalog:
+                    proposal["quality"]["assumptions"].append(RCS_PROXY_LABEL)
                 proposal["evidence"].append(trace)
                 proposals.append(proposal)
     return proposals
@@ -147,6 +153,45 @@ def _target_revision(target: dict[str, Any]) -> list[str | None]:
 
 def catalog_target_is_current(catalog: dict[str, Any], target: dict[str, Any]) -> bool:
     return catalog["coverage"]["target_revisions"].get(target["id"]) == _target_revision(target)
+
+
+def _reference_assessment(catalog: dict[str, Any], profile: dict[str, Any],
+                          target: dict[str, Any], dates: set[date]) -> dict[str, Any]:
+    if not dates:
+        return {"status": "no_geometry", "reason": "no_window", "days": {}}
+    physical = prepare_physical(target["physical"])
+    setup_s, setup_scope = setup_plan(profile, target)
+    preparation = setup_s if setup_scope == "window" else 0
+    days: dict[str, list[int]] = {}
+    saw_window = False
+    checked_quality = False
+    for day in sorted(dates):
+        qualified = set()
+        for _, window in day_refined_windows(catalog, profile, target, day):
+            saw_window = True
+            if not physical.usable_for_event:
+                return {"status": "geometry_only", "reason": "missing_physical", "days": {}}
+            for duration in DURATIONS_S:
+                if not integration_fits(window, profile, duration, preparation):
+                    continue
+                selected = integration_start(window, target, profile, duration, [],
+                                             now=window.start - timedelta(seconds=setup_s))
+                if selected is None:
+                    continue
+                quality, _ = assess_radar(range_au=selected[1], duration_s=duration,
+                                          radar=profile["radar"], physical=physical)
+                checked_quality |= quality["status"] in {QUALIFIED, INSUFFICIENT}
+                if quality["status"] == QUALIFIED:
+                    qualified.add(duration)
+        if qualified:
+            days[day.isoformat()] = sorted(qualified)
+    if days:
+        return {"status": "qualified", "reason": "", "days": days}
+    if not saw_window:
+        return {"status": "no_geometry", "reason": "no_window", "days": {}}
+    if checked_quality:
+        return {"status": "quality_failed", "reason": "below_snr", "days": {}}
+    return {"status": "geometry_only", "reason": "window_too_short", "days": {}}
 
 
 def rank_day_proposals(proposals: list[dict[str, Any]], catalog: dict[str, Any]) -> list[dict[str, Any]]:
@@ -211,6 +256,8 @@ def build_catalog(
     change_reason: str,
     coarse_step_s: int,
     refine_step_s: int,
+    target_source: str | None = None,
+    target_sources: dict[str, dict[str, int]] | None = None,
 ) -> dict[str, Any]:
     started = time.perf_counter()
     policy = prepare_policy(profile.get("policy"))
@@ -281,6 +328,20 @@ def build_catalog(
         "status": PUBLISHED,
     }
 
+    if target_source is not None:
+        catalog["coverage"]["target_source"] = target_source
+    if target_source == "real":
+        catalog["coverage"]["target_sources"] = target_sources
+        opportunities_by_target: dict[str, list[dict[str, Any]]] = {}
+        for opportunity in opportunities:
+            opportunities_by_target.setdefault(opportunity["target_id"], []).append(opportunity)
+        dates_by_target = catalog_target_coverage(catalog)
+        catalog["coverage"]["target_assessments"] = {
+            target["id"]: _reference_assessment(
+                {**catalog, "opportunities": opportunities_by_target.get(target["id"], [])}, profile, target,
+                dates_by_target[target["id"]]["dates"] if target["id"] in dates_by_target else set(),
+            ) for target in targets
+        }
     catalog["coverage"]["elapsed_ms"] = int((time.perf_counter() - started) * 1000)
     diff = diff_catalogs(parent, catalog)
     catalog["coverage"]["diff_counts"] = {key: len(value) for key, value in diff.items()}

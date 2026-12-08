@@ -14,6 +14,7 @@ from ..format import MISSING, esc, fmt_num, fmt_text, fmt_utc, mapping_value, pa
 from ..nav import page_url
 from ..planning import panel, query_url, with_background
 from .schedule import proposal_agenda
+from .target_library import render as render_target_library
 
 _PROPOSAL_HEADERS = tuple((label, "left") for label in (
     "观测时段（UTC）", "时长 / s", "日程", "预测质量", "G / nats", "效用 U", "窗口排序依据",
@@ -204,6 +205,16 @@ def _plan_button(target: str, day: date, text: str, label: str) -> str:
             f' value="{esc(f"{day}:{target}")}" aria-label="{esc(label)}">{text}</button>')
 
 
+def _planning_allowed(ctx: Mapping[str, Any], target: str, day: date) -> bool:
+    if ctx.get("catalog_planning_error"):
+        return False
+    coverage = ctx["catalog"]["coverage"]
+    if coverage.get("target_source") != "real":
+        return True
+    assessment = coverage["target_assessments"].get(target)
+    return assessment is not None and day.isoformat() in assessment["days"]
+
+
 def _target_browser(ctx: Mapping[str, Any], params: Mapping[str, Any], span: tuple[date, date],
                     months: Sequence[date], windows: Sequence[Mapping[str, Any]]) -> str:
     targets = ctx["catalog_targets"]
@@ -266,7 +277,8 @@ def _target_browser(ctx: Mapping[str, Any], params: Mapping[str, Any], span: tup
     for item in selected:
         covered = _segments([item], *span)
         actions = "<br>".join(_plan_button(target, day, "规划该日" if len(covered) == 1 else f"规划 {day:%m-%d}",
-                                           f"规划 {day} 的 {names[target]}") for day in covered)
+                                           f"规划 {day} 的 {names[target]}") for day in covered
+                              if _planning_allowed(ctx, target, day))
         rows.append(f'<tr>{td(_window_period(item), mono=True)}<td>{actions}</td></tr>')
     listing = table((("粗筛窗口（UTC）", "left"), ("方案", "right")), "".join(rows))
     listing = f'<div class="workbench-readout cat-window-table">{listing}</div>'
@@ -318,7 +330,7 @@ def _date_browser(ctx: Mapping[str, Any], params: Mapping[str, Any], span: tuple
                 f'<span class="cat-daily-time" style="--at:{end / 86400:.8%}">{_clock(end)}</span>'
                 f'<span class="cat-daily-segment" style="--from:{start / 86400:.8%};--span:{(end - start) / 86400:.8%}" aria-hidden="true"></span>'
             )
-        plan = _plan_button(key, day, "规划该目标 →", f"规划 {name}")
+        plan = _plan_button(key, day, "规划该目标 →", f"规划 {name}") if _planning_allowed(ctx, key, day) else ""
         rows.append(f'<div class="cat-timeline-row"><strong>{esc(name)}</strong><div class="cat-daily-axis">'
                     '<div class="cat-daily-track" aria-hidden="true"></div>' + "".join(bars) + f'</div>{plan}</div>')
     ticks = "".join(f'<span>{value:02d}:00</span>' for value in (0, 6, 12, 18, 24))
@@ -510,7 +522,8 @@ def _results(ctx: Mapping[str, Any], proposals: list, windows: list, params: dic
         clear = (f'<a class="cat-clear" href="{_catalog_link(params, q=None, month=None, day=None, target=None)}#catalog-results">'
                  f'清除筛选{(" · " + esc(suffix)) if suffix else ""}</a>')
     selected = ctx.get("catalog_targets", {}).get(target)
-    can_generate = day and selected and ctx["day"] in selected["dates"] and not proposals
+    can_generate = (day and selected and ctx["day"] in selected["dates"] and not proposals
+                    and _planning_allowed(ctx, target, ctx["day"]))
     generate = ""
     if can_generate:
         generate = form("/actions/generate_day_proposals", csrf_field(ctx.get("csrf") or "")
@@ -538,6 +551,8 @@ def _results(ctx: Mapping[str, Any], proposals: list, windows: list, params: dic
             empty_title = "尚无当天候选方案"
             if can_generate:
                 empty_hint = "可按所选日期的可见窗口生成候选方案。"
+            elif day and selected and ctx["day"] in selected["dates"]:
+                empty_hint = ctx.get("catalog_planning_error") or "所选日期没有达到质量门限的参考候选。"
             elif day:
                 empty_hint = "所选日期没有可见窗口。请选择其他日期。"
             else:
@@ -684,11 +699,13 @@ def render_day_plan(ctx: Mapping[str, Any]) -> str:
                  '日程按当前已发布任务判断。需调整的方案仍可生成预览。</p></details>')
     elif ctx.get("msg") and ctx.get("msg_level") != "info":
         body = empty_state("没有可用候选方案", "")
-    elif day in ctx["catalog_targets"][target]["dates"]:
+    elif day in ctx["catalog_targets"][target]["dates"] and _planning_allowed(ctx, target, day):
         body = form("/actions/generate_day_proposals", csrf_field(ctx["csrf"])
                     + hidden_fields({"workspace": workspace, "catalog": version, "target": target,
                                      "day": day, "mode": mode, "chart_month": month, "q": q})
                     + button("生成当天候选方案"))
+    elif day in ctx["catalog_targets"][target]["dates"]:
+        body = empty_state("当天无法规划", ctx.get("catalog_planning_error") or "没有达到质量门限的参考候选。")
     else:
         body = empty_state("所选日期没有可见窗口", "返回目录选择其他日期。")
     if day in ctx["catalog_targets"][target]["dates"]:
@@ -715,6 +732,8 @@ def render(ctx: Mapping[str, Any]) -> str:
     Returns:
         页面主体的 HTML 片段。
     """
+    if "library" in ctx:
+        return render_target_library(ctx)
     if day_plan(ctx):
         by_date = ctx["mode"] == "day"
         background = render({**ctx, "view": "", "target": "" if by_date else ctx["target"],
@@ -727,7 +746,8 @@ def render(ctx: Mapping[str, Any]) -> str:
     generate = form("/actions/survey", csrf_field(ctx.get("csrf") or "") + hidden_fields({"workspace": workspace})
                     + button("生成新目录" if catalog else "生成年度目录", disabled=not bool(profile)))
     version_link = '<a class="btn btn--secondary" href="#catalog-versions">目录版本</a>' if catalog else ""
-    head = page_head(kicker="", title="年度机会目录", actions=version_link + generate)
+    library_link = f'<a class="btn btn--secondary" href="{page_url(workspace, "catalog", library=1)}">全部目标</a>'
+    head = page_head(kicker="", title="年度机会目录", actions=library_link + version_link + generate)
     if not catalog:
         action = f'<a class="btn btn--secondary" href="{page_url(workspace, "equipment")}">查看设备能力</a>'
         hint = "使用上方按钮按当前设备配置计算观测机会。" if profile else "请先配置设备能力，再生成年度目录。"
@@ -742,6 +762,8 @@ def render(ctx: Mapping[str, Any]) -> str:
             f'<p class="notice">此目录按历史设备配置 {esc(saved_version)} 生成。'
             f'请生成新目录，使用当前配置 {esc(current_version)} 规划观测。</p>'
         )
+    elif ctx.get("catalog_planning_error"):
+        snapshot_note = f'<p class="notice">{esc(ctx["catalog_planning_error"])}</p>'
     windows = catalog["opportunities"]
     proposals = list(ctx.get("proposals") or [])
     span = _calendar_span(catalog["coverage"])

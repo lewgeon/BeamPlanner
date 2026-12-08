@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -110,7 +111,7 @@ def main() -> int:
                 )
             common.print_status(settings, connection, args.workspace)
             common.print_owner(skeleton, args.username)
-    except (OSError, ValueError, KeyError) as exc:
+    except (OSError, ValueError, KeyError, sqlite3.Error) as exc:
         print(f"演示场景失败：{exc}")
         return 1
     return 0

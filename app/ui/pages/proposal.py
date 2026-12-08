@@ -11,6 +11,7 @@ from ..format import esc, fmt_num, fmt_text, fmt_utc, fmt_utc_interval, label_of
 from ..nav import page_url
 from ..planning import proposal_source
 from .schedule import proposal_agenda
+from .target_library import source_records
 
 
 def _origin(ctx: Mapping[str, Any], proposal: Mapping[str, Any], workspace: str) -> str:
@@ -150,6 +151,9 @@ def _quality(proposal: Mapping[str, Any], distance_au: float | None) -> str:
 
 
 def _source_note(ctx: Mapping[str, Any]) -> str:
+    if "proposal_library_sources" in ctx:
+        return (f'<details class="op-details"><summary>来源快照</summary><p>{esc(ctx["proposal_library_model"])}</p>'
+                + source_records(ctx["proposal_library_sources"], ctx["workspace"]["id"]) + '</details>')
     refs = mapping_value(ctx.get("proposal_source_refs"))
     if not refs:
         return ""

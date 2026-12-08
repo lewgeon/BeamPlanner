@@ -57,6 +57,11 @@ def _quality_status_to_feasibility(status: str) -> str:
     return UNKNOWN
 
 
+def integration_fits(window: Window, profile: dict[str, Any], duration_s: int, preparation_in_window: int) -> bool:
+    return (duration_s <= profile["constraints"]["max_continuous_seconds"]
+            and (window.end - window.start).total_seconds() >= duration_s + preparation_in_window)
+
+
 def _fingerprint_number(value: Any) -> float | None:
     try:
         number = float(value)
@@ -209,11 +214,9 @@ def build_proposal(
         方案字典；时长超过连续上限、窗口容纳不下或窗口内没有可用时段时返回 None。
     """
     # 1. 先排除排不下的时长和窗口。
-    if duration_s > profile["constraints"]["max_continuous_seconds"]:
-        return None
     setup_s, setup_scope = setup_plan(profile, target)
     preparation_in_window = setup_s if setup_scope == "window" else 0
-    if (window.end - window.start).total_seconds() < duration_s + preparation_in_window:
+    if not integration_fits(window, profile, duration_s, preparation_in_window):
         return None
     # 2. 使用已通过检查的起点，或在本窗口内选积分时段。
     if start is None:

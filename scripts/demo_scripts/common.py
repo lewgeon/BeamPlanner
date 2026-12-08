@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import secrets
+import sqlite3
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from typing import Any
 
@@ -48,9 +50,22 @@ def settings_for(db: str, equipment: str | None) -> Settings:
     )
 
 
+@contextmanager
 def open_demo(settings: Settings):
+    if settings.db_path.is_file():
+        with closing(sqlite3.connect(settings.db_path.resolve().as_uri() + "?mode=ro", uri=True)) as reader:
+            tables = {name for (name,) in reader.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            has_library = "meta" in tables and reader.execute(
+                "SELECT 1 FROM meta WHERE key='target_library_state'"
+            ).fetchone() is not None
+            has_real_targets = "targets" in tables and reader.execute(
+                "SELECT 1 FROM targets WHERE is_synthetic=0 LIMIT 1"
+            ).fetchone() is not None
+            if has_library or has_real_targets:
+                raise ValueError("此数据库含真实目标，请指定独立的演示库")
     init_db(settings.db_path)
-    return session(settings.db_path)
+    with session(settings.db_path) as connection:
+        yield connection
 
 
 def prepared_workspace(connection, workspace_id: str, username: str) -> tuple[dict[str, Any], dict[str, Any]]:

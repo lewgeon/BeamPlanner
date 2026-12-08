@@ -34,7 +34,8 @@ from beamplanner.auth import (
     validate_login_username,
 )
 from beamplanner.catalog import (
-    build_catalog, build_day_proposals, catalog_target_coverage, catalog_target_is_current, catalog_window_trace,
+    REAL_MODEL_LABEL, RCS_PROXY_LABEL, build_catalog, build_day_proposals, catalog_target_coverage,
+    catalog_target_is_current, catalog_window_trace,
     day_refined_windows, rank_day_proposals,
 )
 from beamplanner.config import EquipmentProfileError, Settings
@@ -63,6 +64,7 @@ from beamplanner.storage import (
     insert_catalog,
     insert_proposals,
     is_member,
+    latest_catalog_for_source,
     latest_explanation,
     latest_profile,
     latest_profile_for_edit,
@@ -72,7 +74,6 @@ from beamplanner.storage import (
     list_notifications,
     list_proposals,
     list_schedule_history,
-    list_targets,
     list_workspaces,
     mark_notifications_read,
     notification_cursor,
@@ -81,6 +82,7 @@ from beamplanner.storage import (
     unread_notifications,
     update_proposal_status,
 )
+from beamplanner.target_library import snapshot_sources
 from beamplanner.utils import parse_iso, utcnow
 
 from .admin import (
@@ -103,6 +105,10 @@ from .ui.components import button, csrf_field, form, hidden_fields
 from .ui.nav import DEFAULT_TAB
 from .equipment_edit import save_equipment_edit
 from .equipment_fields import EquipmentFormError
+from .target_library import (
+    LibraryQueryError, catalog_mismatch, catalog_target, library_context, proposal_target, require_catalog_proposal,
+    require_catalog_target, require_current_catalog, survey_targets,
+)
 from .ui.pages.catalog import render_browser_fragment, render_results
 from .ui.tokens import resolve_theme
 from .ui.pages.events import render_inbox, render_inspector
@@ -125,7 +131,7 @@ STATIC_TYPES = {
 _CSRF_SECRET = secrets.token_bytes(32)
 MAX_BODY = 1_048_576
 WORKBENCH_VIEW_FIELDS = {
-    "catalog": ("catalog", *CATALOG_FILTERS),
+    "catalog": ("catalog", *CATALOG_FILTERS, "library", "library_target", "library_status", "library_q", "library_page"),
     "schedule": ("version", "preview", "agenda_year", "agenda_day", "agenda_layout", *PROPOSAL_RETURN_FIELDS),
     "events": ("event",),
     "proposal": ("proposal", "preview", *PROPOSAL_RETURN_FIELDS),
@@ -313,12 +319,13 @@ def _reconcile_day_proposals(
 
 
 def _catalog_results_context(connection: Any, catalog: dict[str, Any] | None,
-                             query: dict[str, list[str]]) -> dict[str, Any]:
+                             query: dict[str, list[str]], target_source: str = "demo") -> dict[str, Any]:
     filters = _catalog_filters(catalog, query)
     proposals = []
     day_windows = {}
+    profile = latest_profile(connection, catalog["workspace_id"]) if catalog is not None else None
+    planning_error = catalog_mismatch(catalog, profile, target_source) if catalog is not None else ""
     if catalog is not None and filters["day"] is not None:
-        profile = latest_profile(connection, catalog["workspace_id"])
         current_profile = (
             profile is not None
             and profile["identity"]["id"] == catalog["equipment_profile_id"]
@@ -330,7 +337,7 @@ def _catalog_results_context(connection: Any, catalog: dict[str, Any] | None,
                 info = filters["catalog_targets"].get(target_id)
                 if info is None or filters["day"] not in info["dates"]:
                     continue
-                target = get_target(connection, target_id)
+                target = catalog_target(connection, target_id, catalog)
                 if target is None or not catalog_target_is_current(catalog, target):
                     continue
                 day_windows[target_id] = [
@@ -340,7 +347,8 @@ def _catalog_results_context(connection: Any, catalog: dict[str, Any] | None,
     if filters["target"] and filters["day"] in filters["catalog_targets"][filters["target"]]["dates"]:
         plans = _day_proposals(connection, catalog, filters["target"], filters["day"])
         proposals = rank_day_proposals(plans, catalog)
-    return {**filters, "proposals": proposals, "catalog_day_windows": day_windows}
+    return {**filters, "proposals": proposals, "catalog_day_windows": day_windows,
+            "catalog_planning_error": planning_error}
 
 
 def _catalog_schedule_context(connection: Any, workspace: str, ctx: dict[str, Any], *, planning_only: bool = False) -> dict:
@@ -749,6 +757,8 @@ class BeamHandler(BaseHTTPRequestHandler):
                                 f'<a href="{esc(repair_url)}">打开设备配置</a>', status=422)
             except StoredRecordError as exc:
                 self._send_html(f"<h1>{esc(str(exc))}</h1>", status=422)
+            except LibraryQueryError as exc:
+                self._send_html(f"<h1>{esc(str(exc))}</h1>", status=400)
             except Exception:
                 traceback.print_exc()
                 self._send_html("<h1>页面渲染失败</h1><p>请查看服务端日志。</p>", status=500)
@@ -779,6 +789,9 @@ class BeamHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/api/notifications":
             self._api_notifications(query)
+            return
+        if parsed.path == "/api/target-snapshot":
+            self._target_snapshot(query)
             return
         if parsed.path in {"/api/operations/events", "/api/operations/schedule"}:
             try:
@@ -931,16 +944,19 @@ class BeamHandler(BaseHTTPRequestHandler):
                 raise ValueError("设备配置不存在")
             catalog = catalog_refresh_parent(connection, workspace_id)
             survey = profile["survey"]
+            targets, target_sources = survey_targets(connection, self.settings.target_source, survey["max_targets"])
             built = build_catalog(
                 workspace_id=workspace_id,
                 profile=profile,
-                targets=list_targets(connection, int(survey["max_targets"])),
+                targets=targets,
                 start=parse_iso(survey["annual_start"]),
                 end=parse_iso(survey["annual_end"]),
                 parent=catalog,
                 change_reason="用户手动刷新年度目录",
                 coarse_step_s=int(survey["coarse_step_s"]),
                 refine_step_s=int(survey["refine_step_s"]),
+                target_source=self.settings.target_source,
+                target_sources=target_sources,
             )
             self._begin_authorized_write(connection, actor, "member", workspace_id)
             if latest_profile(connection, workspace_id)["identity"]["version"] != profile["identity"]["version"]:
@@ -961,19 +977,15 @@ class BeamHandler(BaseHTTPRequestHandler):
             catalog = get_catalog(connection, workspace_id, form.get("catalog", ""))
             if catalog is None:
                 raise ValueError("指定的年度目录不可用。")
+            profile = latest_profile(connection, workspace_id)
+            require_current_catalog(catalog, profile, self.settings.target_source)
             selected = catalog_target_coverage(catalog).get(target_id)
             if selected is None:
                 raise ValueError("请选择目录中的目标")
             if day not in selected["dates"]:
                 raise ValueError("所选日期没有可见窗口。")
-            profile = latest_profile(connection, workspace_id)
-            if not profile or (profile["identity"]["id"], profile["identity"]["version"]) != (
-                catalog["equipment_profile_id"], catalog["profile_version"],
-            ):
-                raise ValueError("设备配置已更新，请生成新目录后再规划。")
-            target = get_target(connection, target_id)
-            if not target or not catalog_target_is_current(catalog, target):
-                raise ValueError("目标档案已变更，请生成新目录后再规划。")
+            target = catalog_target(connection, target_id, catalog)
+            require_catalog_target(catalog, target, self.settings.target_source, day)
             count, replaced, withdrawn = _reconcile_day_proposals(
                 connection, workspace_id, catalog, profile, target, day, now=now,
             )
@@ -984,7 +996,10 @@ class BeamHandler(BaseHTTPRequestHandler):
                 if withdrawn:
                     message += f"，撤回 {withdrawn} 个"
                 return "catalog", message + "。", "info"
-            return "catalog", "当天没有可生成候选方案的时段。请核对计算窗口、设备准备和积分时长。", "warn"
+            message = ("按当前日程未能生成达标候选，请查看设备占用或选择其他日期。"
+                       if self.settings.target_source == "real"
+                       else "当天没有可生成候选方案的时段。请核对计算窗口、设备准备和积分时长。")
+            return "catalog", message, "warn"
 
         if action == "reconcile_event_proposals":
             profile = latest_profile(connection, workspace_id)
@@ -1038,6 +1053,7 @@ class BeamHandler(BaseHTTPRequestHandler):
                 raise ValueError("方案不存在或不属于当前工作区")
             base = latest_schedule(connection, workspace_id)
             profile = latest_profile(connection, workspace_id)
+            require_catalog_proposal(connection, workspace_id, profile, self.settings.target_source, proposal)
             preview = preview_proposal(
                 connection,
                 workspace_id=workspace_id,
@@ -1057,6 +1073,10 @@ class BeamHandler(BaseHTTPRequestHandler):
 
         if action == "confirm":
             profile = latest_profile(connection, workspace_id)
+            saved_preview = get_preview(connection, workspace_id, form.get("preview_id", ""))
+            if saved_preview is not None:
+                pending = get_proposal(connection, workspace_id, saved_preview["proposal_id"])
+                require_catalog_proposal(connection, workspace_id, profile, self.settings.target_source, pending)
             result = confirm_preview(
                 connection,
                 workspace_id=workspace_id,
@@ -1123,7 +1143,7 @@ class BeamHandler(BaseHTTPRequestHandler):
                     self._send_html('<h1>操作未获授权</h1><a href="/">返回平台</a>', status=403)
                     return
                 proposal = get_proposal(connection, workspace_id, proposal_id)
-                target = get_target(connection, proposal["target_id"]) if proposal else None
+                target = proposal_target(connection, proposal) if proposal else None
                 if proposal is None or target is None:
                     self._send_html('<h1>方案不可用</h1><a href="/">返回平台</a>', status=404)
                     return
@@ -1253,6 +1273,10 @@ class BeamHandler(BaseHTTPRequestHandler):
             ctx["notification_cursor"] = notification_cursor(connection, workspace_id)
 
         if tab == "catalog":
+            if not planning_fragment and query.get("library") == ["1"]:
+                profile = latest_profile(connection, workspace_id)
+                ctx["library"] = library_context(connection, workspace_id, profile, self.settings.target_source, query)
+                return ctx
             requested = query.get("catalog", [""])[0]
             catalog = get_catalog(connection, workspace_id, requested) if requested else None
             if planning_fragment:
@@ -1263,10 +1287,10 @@ class BeamHandler(BaseHTTPRequestHandler):
                                                         if window["target_id"] == target]}
             else:
                 catalogs = list_catalogs(connection, workspace_id)
-                if catalog is None and catalogs:
-                    catalog = get_catalog(connection, workspace_id, catalogs[0]["id"])
+                if catalog is None:
+                    catalog = latest_catalog_for_source(connection, workspace_id, self.settings.target_source)
                 ctx.update(profile=latest_profile(connection, workspace_id), catalogs=catalogs)
-            ctx.update(catalog=catalog, **_catalog_results_context(connection, catalog, query))
+            ctx.update(catalog=catalog, **_catalog_results_context(connection, catalog, query, self.settings.target_source))
             if catalog:
                 ctx.update(_catalog_schedule_context(connection, workspace_id, ctx, planning_only=planning_fragment))
             if requested and (catalog is None or catalog["id"] != requested):
@@ -1337,7 +1361,9 @@ class BeamHandler(BaseHTTPRequestHandler):
             source["day"] = [trace["day"]]
         else:
             source["target"] = [proposal["target_id"]]
-        opening.update(catalogs=list_catalogs(connection, workspace), profile=latest_profile(connection, workspace),
+        profile = latest_profile(connection, workspace)
+        opening.update(catalogs=list_catalogs(connection, workspace), profile=profile,
+                       catalog_planning_error=catalog_mismatch(version, profile, self.settings.target_source),
                        **_catalog_filters(version, source))
         opening.update(_catalog_schedule_context(connection, workspace, {**opening, "proposals": []}))
 
@@ -1425,7 +1451,7 @@ class BeamHandler(BaseHTTPRequestHandler):
         deadline, time_error = proposal_timing(proposal, now=utcnow())
         current = latest_schedule(connection, workspace_id)
         items = current["items"] if current else []
-        target = get_target(connection, proposal["target_id"])
+        target = proposal_target(connection, proposal)
         details = {
             "proposal": proposal,
             "proposal_target": target,
@@ -1442,6 +1468,10 @@ class BeamHandler(BaseHTTPRequestHandler):
         if proposal["catalog_version_id"] is not None:
             details["proposal"], trace = _proposal_with_catalog_windows(proposal, version)
             details["proposal_catalog_windows"] = trace
+            saved_trace = catalog_window_trace(proposal)
+            if saved_trace is not None and "source_refs" in saved_trace:
+                details["proposal_library_sources"] = snapshot_sources(connection, saved_trace["source_refs"])
+                details["proposal_library_model"] = f"{REAL_MODEL_LABEL}。{RCS_PROXY_LABEL}"
             if trace:
                 calculation = trace["refined"] or trace["coarse"]
                 if calculation:
@@ -1484,6 +1514,23 @@ class BeamHandler(BaseHTTPRequestHandler):
         return details
 
 
+    def _target_snapshot(self, query: dict[str, list[str]]) -> None:
+        workspace = query.get("workspace", [""])[0]
+        with session(self.settings.db_path, read_snapshot=True) as connection:
+            user = self._current_user(connection)
+            if user is None:
+                self._send_json({"error": "unauthorized"}, status=401)
+                return
+            if not _can_open_workspace(connection, user, workspace):
+                self._send_json({"error": "forbidden"}, status=403)
+                return
+            row = connection.execute("SELECT payload FROM global_source_snapshots WHERE id=?",
+                                     (query.get("id", [""])[0],)).fetchone()
+        if row is None:
+            self._send_json({"error": "快照不存在"}, status=404)
+        else:
+            self._send_bytes(row["payload"].encode("utf-8"), "application/json; charset=utf-8")
+
     def _api_catalog_results(self, query: dict[str, list[str]]) -> None:
         """Read results for the requested workspace and catalogue version."""
         workspace_id = query.get("workspace", [""])[0]
@@ -1503,7 +1550,7 @@ class BeamHandler(BaseHTTPRequestHandler):
             if not catalog:
                 self._send_json({"error": "目录版本不可用"}, status=404)
                 return
-            ctx = _catalog_results_context(connection, catalog, query)
+            ctx = _catalog_results_context(connection, catalog, query, self.settings.target_source)
             ctx.update(_catalog_schedule_context(connection, workspace_id, ctx))
         view = render_browser_fragment if query.get("region", [""])[0] == "browser" else render_results
         self._send_html(view({

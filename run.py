@@ -16,7 +16,10 @@ def main() -> None:
     parser.add_argument("--host", default=None)
     parser.add_argument("--port", type=int, default=None)
     args = parser.parse_args()
-    settings = load_settings()
+    try:
+        settings = load_settings()
+    except ValueError as exc:
+        parser.error(str(exc))
 
     from app.server import serve
 
