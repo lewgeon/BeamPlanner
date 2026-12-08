@@ -10,6 +10,7 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from beamplanner.demo import DEMO_DB_PATH, DEMO_WORKSPACE_ID  # noqa: E402
+from beamplanner.storage import session  # noqa: E402
 from demo_scripts import common, inject, scenarios  # noqa: E402
 
 
@@ -33,7 +34,7 @@ def _parser() -> argparse.ArgumentParser:
     full.add_argument("--targets", type=int, default=100)
     full.add_argument("--per-month", type=int, default=8, choices=range(2, 21), metavar="2-20")
     sub.add_parser("live", parents=[shared], help="实时数据（不可用）")
-    inject_parser = sub.add_parser("inject", parents=[shared], help="可重复注入不同目标")
+    inject_parser = sub.add_parser("inject", parents=[shared], help="向 empty 或 full 准备的场景注入目标")
     inject_parser.add_argument("--target", default="demo-xa1")
     inject_parser.add_argument("--start", default=None)
     inject_parser.add_argument("--end", default=None)
@@ -63,35 +64,37 @@ def main() -> int:
         print(f"拒绝执行：{exc}")
         return 1
 
-    if args.command == "status":
-        if not settings.db_path.exists():
-            print(f"数据库不存在：{settings.db_path}")
-            return 0
-        from beamplanner.storage import session
-
-        with session(settings.db_path) as connection:
-            common.print_status(settings, connection, args.workspace)
-        return 0
-
     if args.command == "live":
         print("当前演示库不支持实时数据。")
         return 1
 
+    if args.command == "inject" and not settings.db_path.is_file():
+        print("演示库尚未准备。请先用 empty 或 full 建立场景。")
+        return 1
+
     try:
+        if args.command == "status":
+            if not settings.db_path.exists():
+                print(f"数据库不存在：{settings.db_path}")
+                return 0
+            with session(settings.db_path) as connection:
+                common.print_status(settings, connection, args.workspace)
+            return 0
+
         with common.open_demo(settings) as connection:
             if args.command == "inject":
-                skeleton = _skeleton(connection, settings, args)
+                workspace, profile = common.prepared_workspace(connection, args.workspace, args.username)
                 payload = inject.inject(
                     connection,
                     args.workspace,
-                    skeleton["profile"],
+                    profile,
                     args.target,
                     start=args.start,
                     end=args.end,
                     coarse_step=args.coarse_step,
                     refine_step=args.refine_step,
                 )
-                inject.print_result(settings, args.workspace, skeleton["workspace"]["name"], payload)
+                inject.print_result(settings, args.workspace, workspace["name"], payload)
                 return 0
 
             common.reset_business_data(connection, args.workspace, keep_audit=args.keep_audit)
@@ -99,7 +102,7 @@ def main() -> int:
             if args.command == "full":
                 scenarios.full(
                     connection,
-                    settings,
+
                     args.workspace,
                     skeleton["profile"],
                     target_count=args.targets,

@@ -18,7 +18,6 @@ from .storage import (
     add_workspace_member,
     create_workspace,
     insert_catalog,
-    insert_proposals,
     latest_catalog,
     list_targets,
     save_profile,
@@ -158,7 +157,7 @@ def seed_workspace(
         limit = int(survey["max_targets"])
         if target_count > 0:
             limit = min(limit, target_count)
-        catalog, proposal_rows = build_catalog(
+        catalog = build_catalog(
             workspace_id=workspace_id,
             profile=profile,
             targets=list_targets(connection, limit),
@@ -168,10 +167,8 @@ def seed_workspace(
             change_reason="首次年度目录（合成工作区）",
             coarse_step_s=int(survey["coarse_step_s"]),
             refine_step_s=int(survey["refine_step_s"]),
-            max_proposals=int(survey["max_proposals"]),
         )
         insert_catalog(connection, catalog)
-        insert_proposals(connection, proposal_rows)
     proposals = 0
     if catalog is not None:
         proposals = connection.execute(

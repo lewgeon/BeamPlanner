@@ -3,30 +3,29 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from beamplanner_status import UNKNOWN
+from beamplanner_status import ACTIVE, UNKNOWN
 from beamplanner.config import project_path
 from beamplanner.demo import synthetic_target
 from beamplanner.events import ingest_event
 from beamplanner.live_event import build_event_from_target
 from beamplanner.models import target_label
 from beamplanner.proposals import rank_proposals
-from beamplanner.storage import list_proposals
-from beamplanner.utils import parse_iso
+from beamplanner.storage import get_event, list_proposals
 
-_BUILTIN_TARGETS: dict[str, tuple[int, str, list[str]]] = {
-    "demo-xa1": (2, "2027 XA1", ["XA1"]),
-    "demo-qb2": (11, "2027 QB2", ["QB2"]),
+_BUILTIN_TARGETS: dict[str, tuple[int, str, list[str], str, str]] = {
+    "demo-xa1": (2, "2027 XA1", ["XA1"], "2027-01-29T00:00:00Z", "2027-01-31T00:00:00Z"),
+    "demo-qb2": (11, "2027 QB2", ["QB2"], "2027-03-14T00:00:00Z", "2027-03-16T00:00:00Z"),
 }
 
 
 def _builtin_target(name: str) -> dict[str, Any]:
-    index, canonical, aliases = _BUILTIN_TARGETS[name]
+    index, display_name, aliases, _, _ = _BUILTIN_TARGETS[name]
     target = dict(synthetic_target(index))
     target.update(
         {
             "id": f"tgt-demo-{name.removeprefix('demo-')}",
-            "canonical_id": canonical,
-            "name": canonical,
+            "canonical_id": f"SIM-{name.removeprefix('demo-').upper()}",
+            "name": display_name,
             "aliases": aliases,
             "source": "synthetic",
             "is_synthetic": True,
@@ -65,13 +64,14 @@ def inject(
 ) -> dict[str, Any]:
     label, target = _load_target(target_value)
     survey = profile["survey"]
-    start_at = parse_iso(survey["annual_start"] if start is None else start)
-    end_at = parse_iso(survey["annual_end"] if end is None else end)
+    if start is None and end is None and target_value in _BUILTIN_TARGETS:
+        *_, start, end = _BUILTIN_TARGETS[target_value]
+    if start is None or end is None:
+        raise ValueError("请同时提供搜索区间 --start 和 --end")
     event = build_event_from_target(
         target,
-        profile,
-        start_at,
-        end_at,
+        start,
+        end,
         coarse_step_s=int(survey["coarse_step_s"] if coarse_step is None else coarse_step),
         refine_step_s=int(survey["refine_step_s"] if refine_step is None else refine_step),
     )
@@ -82,12 +82,13 @@ def inject(
         event=event,
         actor="demo/inject",
     )
-    proposals = list_proposals(connection, workspace_id, event_id=result["event_id"])
+    proposals = [proposal for proposal in list_proposals(connection, workspace_id, event_id=result["event_id"])
+                 if proposal["status"] == ACTIVE]
     grouped = rank_proposals(proposals)
     best = next((items[0] for items in grouped.values() if items), None)
     return {
         "label": label,
-        "event": event,
+        "assessment": get_event(connection, workspace_id, result["event_id"])["payload"],
         "result": result,
         "proposals": proposals,
         "best": best,
@@ -95,10 +96,10 @@ def inject(
 
 
 def print_result(settings, workspace_id: str, workspace_name: str, payload: dict[str, Any]) -> None:
-    event = payload["event"]
     result = payload["result"]
     best = payload["best"]
-    window = event["nominal_window"]
+    assessment = payload["assessment"]
+    window = assessment.get("assessment_window")
     print(f"数据库：{settings.db_path}")
     print(f"工作区：{workspace_id}（{workspace_name}）")
     print(f"目标：{payload['label']}（合成）")
@@ -106,9 +107,12 @@ def print_result(settings, workspace_id: str, workspace_name: str, payload: dict
     print(f"event_id={result['event_id']}")
     print(f"proposal_id={best['id'] if best else 'none'}")
     print(f"proposals={len(payload['proposals'])}")
-    print(f"window={window['start_utc']} ~ {window['end_utc']}")
-    print(f"max_elevation_deg={window['max_elevation_deg']:.3f}")
-    print(f"distance_au={window['distance_au']:.6f}")
+    if window is not None:
+        print(f"window={window['start_utc']} ~ {window['end_utc']}")
+        print(f"max_elevation_deg={window['max_elevation_deg']:.3f}")
+        print(f"distance_au={window['min_range_au']:.6f}")
+    if not payload["proposals"]:
+        print(f"评估：{assessment['assessment_note']}")
     print(f"g_nats={_format_number(best.get('g_nats')) if best else UNKNOWN}")
     print(f"u_value={_format_number(best.get('u_value')) if best else UNKNOWN}")
     print(f"notifications={result['notifications']}")

@@ -23,22 +23,22 @@ The four workspace sections appear across the top by default. On desktop, use th
 2. **Browse the annual catalogue.** The window chart marks dates with scheduled observations. Expand the published agenda in the date view to check equipment occupancy. Choose a target and UTC date, then select the plan action to generate or load candidates and compare time slots, durations, predicted quality, and schedule status. The bundled example covers 2027.
 3. **Review a proposal.** In the panel, check preparation, integration, and required equipment time. Expand the published schedule to see tasks and overlaps on the relevant UTC dates. The calculation window, quality, benefit, and cost evidence can also be expanded.
 4. **Preview and publish.** Review proposed additions, removals, and equipment conflicts in the panel. Rejecting the preview returns to the proposal and preserves the schedule. Confirming opens the observation date in the newly published schedule, creating the first version in an empty workspace.
-5. **Respond to a discovery.** Review the source's nominal window, its reference site, and the local assessment in the event inbox before choosing a proposal. Load synthetic examples from the demo section. The foreground app polls the platform every 30 seconds. Notifications link to their events, and users can enable desktop notifications in a supported browser.
+5. **Respond to a discovery.** Review the station's computed window and assessment in the event inbox before choosing a proposal. Load synthetic examples from the demo section. The foreground app polls the platform every 30 seconds. Notifications link to their events, and users can enable desktop notifications in a supported browser.
 
 ## Data and services
 
-The demo uses SQLite, synthetic two-body ephemerides and a synthetic schedule. A catalogue snapshot saves all coarse windows found during its scan. Fixture event windows use the DEMO-1 site as their reference. Equipment edits trigger a new assessment of current events. Other sites need their own event ephemerides, and the inbox shows the reason when such data are missing. G represents local Gaussian range/range-rate information gain. Energy and monetary estimates rely on the demo equipment power assumptions.
+The demo uses SQLite, synthetic two-body ephemerides and a synthetic schedule. A catalogue snapshot saves all coarse windows found during its scan. Event windows are calculated from the event's orbital snapshot and the current station configuration. Equipment edits trigger a new assessment, and the inbox reports missing orbital data or a search with no visible windows. G represents local Gaussian range/range-rate information gain. Energy and monetary estimates rely on the demo equipment power assumptions. Model-generated scientific explanations are wired into the proposal page; configure `BEAM_LLM_ENDPOINT / BEAM_LLM_API_KEY / BEAM_LLM_MODEL` to enable them, otherwise the page shows configuration guidance only.
 
 ## Development
 
 ```powershell
-python scripts/seed_demo.py --db data/demo.db --targets 8
+python scripts/demo_scenario.py full --db data/demo.db --targets 8
 $env:BEAM_DB_PATH = "data/demo.db"
 python run.py
 python -m unittest discover -s tests -v
 ```
 
-`prepare_demo_workspace.py` prepares an empty workspace, while `seed_demo.py` prepares a populated demo database; both print the demo credentials on first run. To reuse an existing demo database, set `BEAM_DB_PATH` and start the service. The [user manual](docs/用户使用手册.md) covers account names, workspace handovers, deactivation and host-assisted password recovery.
+`demo_scenario.py empty` prepares an empty workspace. `demo_scenario.py full` prepares a database with synthetic targets and a schedule. Both print the demo credentials on first run. To replay the current demo, create a separate database with `--db tmp/replay.db`, inject events into that database and launch the service with `BEAM_DB_PATH` set to it. The [user manual](docs/用户使用手册.md) covers account names, workspace handovers, deactivation and host-assisted password recovery.
 
 See the [architecture](docs/架构与对象.md) and [data assumptions](docs/数据与假设.md).
 

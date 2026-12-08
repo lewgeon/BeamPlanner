@@ -475,6 +475,7 @@ async function checkCoverageForm(page) {
 
 async function checkPrototypeViews(page) {
   await page.goto(base.href);
+  await page.getByRole("navigation", {name:"选择目标"}).getByRole("link", {name:/Eros/}).click();
   await page.getByRole("heading", {name:"Eros", exact:true}).waitFor();
   assert.equal(await page.locator(".cat-window-list").count(), 0);
   assert.ok(await page.locator(".cat-window-table tbody tr").count() > 15);
@@ -644,11 +645,9 @@ async function checkEventWindow(page, noJs) {
   assert.equal(await page.evaluate(() => window.initialEventList === document.querySelector(".op-mailbox")), true);
 
   async function checkSections(view) {
-    const source = view.getByRole("region", {name: "来源名义窗口"});
-    assert.match(await source.textContent(), /2027-03-12 18:00:00–22:00:00/);
-    assert.match(await source.textContent(), /纬度 40.0 °，经度 116.0 °，海拔 100.0 m/);
     const assessment = view.getByRole("region", {name: "本站评估"});
-    assert.match(await assessment.textContent(), /参考站址与当前站址一致/);
+    assert.match(await assessment.textContent(), /本站窗口（UTC）2027-03-12 18:00:00–22:00:00/);
+    assert.match(await assessment.textContent(), /最大仰角58.4°/);
     assert.match(await assessment.textContent(), /已生成候选方案/);
   }
 
@@ -670,7 +669,7 @@ async function checkEventWindow(page, noJs) {
   assert.equal(await page.getByText("仅名义/假设下可能适配", {exact: true}).count(), 0);
   assert.match(await periods.textContent(), /设备准备（UTC）2027-03-12 17:52:00–18:00:00/);
   assert.match(await periods.textContent(), /所需设备占用（UTC）2027-03-12 17:52:00–18:05:00/);
-  assert.match(await periods.textContent(), /事件来源名义窗口（UTC）2027-03-12 18:00:00–22:00:00/);
+  assert.match(await periods.textContent(), /方案计算窗口（UTC）2027-03-12 18:00:00–22:00:00/);
   const timeFits = await periods.evaluate(node => node.scrollWidth <= node.clientWidth);
   assert.equal(timeFits, true);
   await page.setViewportSize({width: 1440, height: 900});

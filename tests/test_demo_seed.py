@@ -79,11 +79,12 @@ class SeedWithoutEventFixtureTests(unittest.TestCase):
             args = dict(workspace_id=self.workspace, user_id=self.user_id)
             first = seed_workspace(connection, settings, **args, target_count=8)
             self.assertGreater(first["opportunities"], 0)
-            self.assertGreater(first["proposals"], 0)
+            self.assertEqual(first["proposals"], 0)
             self.assertEqual(first["backfill_events_added"], 2)
             catalog = latest_catalog(connection, self.workspace)
             expected_catalog_proposals = list_proposals(connection, self.workspace, catalog["id"])
-            self.assertGreater(len(list_proposals(connection, self.workspace)), len(expected_catalog_proposals))
+            self.assertEqual(expected_catalog_proposals, [])
+            self.assertGreater(len(list_proposals(connection, self.workspace)), 0)
             for with_catalog in (True, False):
                 with self.subTest(with_catalog=with_catalog):
                     result = seed_workspace(connection, settings, **args, target_count=1, with_catalog=with_catalog)

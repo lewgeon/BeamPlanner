@@ -143,7 +143,7 @@ def validate_equipment(profile: object) -> None:
         raise EquipmentProfileError("请填写年度目录配置（survey）")
     for key, label in (
         ("coarse_step_s", "粗筛步长"), ("refine_step_s", "细化步长"),
-        ("max_targets", "目标配额"), ("max_proposals", "方案配额"),
+        ("max_targets", "目标配额"),
     ):
         value = survey.get(key)
         if type(value) is not int or value <= 0:

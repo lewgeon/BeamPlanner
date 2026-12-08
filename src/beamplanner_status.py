@@ -10,6 +10,8 @@ CONFIRMED = "confirmed"
 REJECTED = "rejected"
 SUPERSEDED = "superseded"
 PROFILE_CHANGED = "profile_changed"
+RESCHEDULED = "rescheduled"
+WITHDRAWN = "withdrawn"
 
 # 评估与排序
 UTILITY = "utility"
@@ -20,6 +22,7 @@ NOMINAL = "nominal"
 UNKNOWN = "unknown"
 INSUFFICIENT = "insufficient"
 KNOWN = "known"
+NON_GAUSSIAN = "non_gaussian"
 UNSUPPORTED = "unsupported"
 
 # 操作结果

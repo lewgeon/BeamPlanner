@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
-from beamplanner_status import KNOWN, PROFILE_CHANGED, SUPERSEDED, UNKNOWN
+from beamplanner_status import KNOWN, PROFILE_CHANGED, RESCHEDULED, SUPERSEDED, UNKNOWN, WITHDRAWN
 from ...planning_request import proposal_return_fields
 from ..components import button, csrf_field, empty_state, field_list, form, hidden_fields, page_head, rules, status_badge, table
 from ..format import esc, fmt_num, fmt_text, fmt_utc, fmt_utc_interval, label_of, mapping_value, parse_iso_utc, sequence_value, target_label
@@ -28,17 +28,18 @@ def _origin(ctx: Mapping[str, Any], proposal: Mapping[str, Any], workspace: str)
 
 
 def _catalog_windows(trace: Mapping[str, Any] | None) -> str:
+    coarse = trace["coarse"] if trace is not None else None
+    coarse_field = ("目录粗筛窗口（UTC）", fmt_utc_interval(coarse["start_utc"], coarse["end_utc"]) if coarse else "未记录")
     if trace is None:
-        return '<p class="op-note">该目录方案未保存计算窗口证据。</p>'
+        return field_list((coarse_field,), columns=1) + '<p class="op-note">该目录方案未保存计算窗口证据。</p>'
 
-    coarse = trace["coarse"]
     calculation = trace["refined"]
     if calculation:
         calculated = fmt_utc_interval(calculation["start_utc"], calculation["end_utc"])
     else:
-        calculated = "采用目录粗筛窗口" if coarse else "未找到计算窗口"
+        calculated = "采用目录粗筛窗口" if coarse else "未记录"
     return field_list((
-        ("目录粗筛窗口（UTC）", fmt_utc_interval(coarse["start_utc"], coarse["end_utc"]) if coarse else "未找到关联窗口"),
+        coarse_field,
         ("方案计算窗口（UTC）", calculated),
     ), columns=1)
 
@@ -60,12 +61,20 @@ def _window(ctx: Mapping[str, Any], proposal: Mapping[str, Any], target: Mapping
     if proposal.get("catalog_version_id"):
         windows = _catalog_windows(ctx.get("proposal_catalog_windows"))
     elif proposal.get("event_id"):
-        event_window = ctx.get("proposal_event_window")
-        windows = field_list((
-            ("事件来源名义窗口（UTC）", fmt_utc_interval(event_window["start_utc"], event_window["end_utc"])
-             if event_window else "未找到关联窗口"),
-            ("方案计算窗口（UTC）", "采用事件来源名义窗口" if event_window else "未找到计算窗口"),
-        ), columns=1)
+        trace = ctx.get("proposal_event_trace")
+        if trace:
+            window = trace["window"]
+            windows = field_list((
+                ("方案计算窗口（UTC）", fmt_utc_interval(window["start_utc"], window["end_utc"])),
+                ("计算所用轨道版本", fmt_text(trace["orbit_version"])),
+                ("计算所用设备版本", fmt_text(trace["profile_version"])),
+            ), columns=1)
+        else:
+            windows = field_list((
+                ("方案计算窗口（UTC）", "未记录"),
+                ("计算所用轨道版本", "未记录"),
+                ("计算所用设备版本", "未记录"),
+            ), columns=1)
     return (
         '<section class="op-window"><div class="op-section-head"><h2>方案时段</h2></div>'
         '<div class="op-intervals">'
@@ -122,10 +131,11 @@ def _quality(proposal: Mapping[str, Any], distance_au: float | None) -> str:
         assumptions.append(cost_note)
     return (
         '<section class="op-sheet"><div class="op-section-head"><h2>预测质量与成本</h2></div>'
-        '<p class="op-note">预测信噪比按整个计算窗口的最近距离和方案积分时长估算。</p>'
+        '<p class="op-note">预测信噪比按积分中点站心距离和方案积分时长估算。</p>'
         + field_list((
             ("预测质量", status_badge(str(quality.get("status") or UNKNOWN), kind="quality")),
             ("计算窗口最近距离 / AU", fmt_num(distance_au, 6)),
+            ("积分中点站心距离 / AU", fmt_num(quality.get("snr_range_au"), 6)),
             ("预测信噪比", f'{fmt_num(quality.get("snr_db"), 2)} dB'),
             ("信噪比门限", f'{fmt_num(quality.get("min_snr_db"), 1)} dB'),
             ("整机功率假设", f'{fmt_num(cost.get("power_kw"), 1)} kW'),
@@ -139,10 +149,148 @@ def _quality(proposal: Mapping[str, Any], distance_au: float | None) -> str:
     )
 
 
+def _source_note(ctx: Mapping[str, Any]) -> str:
+    refs = mapping_value(ctx.get("proposal_source_refs"))
+    if not refs:
+        return ""
+    fetched = refs.get("sbdb_fetched_at") or refs.get("cad_fetched_at")
+    sha = str(refs.get("sbdb_sha256") or refs.get("cad_sha256") or "")[:12]
+    links = []
+    if refs.get("cad_url"):
+        links.append(f'<a href="{esc(refs["cad_url"])}">CAD 响应</a>')
+    if refs.get("sbdb_url"):
+        links.append(f'<a href="{esc(refs["sbdb_url"])}">SBDB 响应</a>')
+    detail = f"抓取 {fmt_utc(fetched)} UTC"
+    if sha:
+        detail += f" · sha256 {esc(sha)}…"
+    if links:
+        detail += " · " + " / ".join(links)
+    return ('<p class="op-note">来源数据：JPL CAD/SBDB；本站计算：窗口、G/U、成本。</p>'
+            f'<p class="op-note">{detail}</p>')
+
+
+_EXPLANATION_TITLES = (
+    ("summary", "结论"),
+    ("fills", "需要补充的信息"),
+    ("uncertainties", "不确定性与边界"),
+    ("tradeoffs", "方案权衡"),
+    ("boundary", "适用边界"),
+)
+
+
+def _explanation_content(output: Mapping[str, Any], *, in_panel: bool) -> str:
+    summary = f'<h3>结论</h3><p>{esc(output.get("summary") or "—")}</p>'
+    remaining = "".join(
+        f'<h3>{esc(title)}</h3><p>{esc(output.get(key) or "—")}</p>'
+        for key, title in _EXPLANATION_TITLES[1:]
+    )
+    if not in_panel:
+        return summary + remaining
+    if not any(output.get(key) for key, _ in _EXPLANATION_TITLES[1:]):
+        return summary
+    return summary + f'<details class="op-details"><summary>展开其余解释</summary>{remaining}</details>'
+
+
+def _explanation_meta(record: Mapping[str, Any]) -> str:
+    created = fmt_utc(record.get("created_at"), "%Y-%m-%d %H:%M")
+    latency = record.get("latency_ms")
+    parts = [f"模型 {record.get('model') or '未记录'}",
+             f"耗时 {latency} ms" if latency is not None else "耗时未记录"]
+    if created != "—":
+        parts.append(f"{created} UTC")
+    return f'<p class="op-note">{esc(" · ".join(parts))}</p>'
+
+
+def _explanation_failure(attempt: Mapping[str, Any]) -> str:
+    created = fmt_utc(attempt.get("created_at"), "%Y-%m-%d %H:%M")
+    suffix = f"{created} UTC" if created != "—" else "时间未记录"
+    return (f'<p class="op-note">本次生成失败：{esc(attempt.get("error") or "原因未记录")}'
+            f'（{esc(suffix)}）</p>')
+
+
+def _explanation_form(ctx: Mapping[str, Any], workspace: str, label: str, *,
+                      regenerate: bool = False) -> str:
+    proposal = mapping_value(ctx.get("proposal"))
+    fields = {"workspace": workspace, "proposal_id": proposal.get("id"), **proposal_return_fields(ctx)}
+    if regenerate:
+        fields["regenerate"] = "1"
+    return form(
+        "/actions/explain_proposal",
+        csrf_field(ctx.get("csrf") or "") + hidden_fields(fields)
+        + button(label, variant="secondary", size="sm"),
+    )
+
+
+def _target_refresh_link(ctx: Mapping[str, Any], workspace: str) -> str:
+    proposal = mapping_value(ctx.get("proposal"))
+    if proposal.get("catalog_version_id"):
+        return (f'<a class="btn btn--secondary btn--sm" href="{page_url(workspace, "catalog")}">'
+                '前往年度目录重新生成</a>')
+    event_id = ctx.get("proposal_target_event_id")
+    extra = {"event": event_id} if event_id else {}
+    return (f'<a class="btn btn--secondary btn--sm" href="{page_url(workspace, "events", **extra)}">'
+            '前往巡天事件重新生成</a>')
+
+
+def _target_refresh_note(ctx: Mapping[str, Any], workspace: str) -> str:
+    stored = ctx.get("proposal_target_stored")
+    current = ctx.get("proposal_target_current")
+    if ctx.get("proposal_target_state") == "stale" and stored and current:
+        text = f"该方案按目标轨道 {stored} 计算，目标档案已更新到 {current}。请重新生成方案后再解释。"
+    else:
+        text = "该方案未记录计算时的目标轨道版本。请重新生成方案后再解释。"
+    return f'<p class="op-note">{esc(text)}</p>' + _target_refresh_link(ctx, workspace)
+
+
+def _explanation(ctx: Mapping[str, Any], workspace: str, *, in_panel: bool = False) -> str:
+    head = ('<section class="op-sheet"><div class="op-section-head"><h2>科学解释</h2></div>'
+            '<p class="op-note">模型生成 · 不参与计算与排序</p>')
+    error = ctx.get("explanation_error")
+    if error:
+        return head + f'<p class="op-note">{esc(error)}</p>' + "</section>"
+    if not ctx.get("explanation_configured"):
+        return head + ('<p class="op-note">未配置模型服务。设置 BEAM_LLM_ENDPOINT、BEAM_LLM_API_KEY、'
+                       'BEAM_LLM_MODEL 后，可在这里生成解释。</p>') + "</section>"
+    stale = ctx.get("proposal_target_state") in {"stale", "unknown"}
+    record = mapping_value(ctx.get("explanation"))
+    attempt = mapping_value(ctx.get("explanation_attempt"))
+    history = mapping_value(ctx.get("explanation_history"))
+    if record:
+        body = _explanation_content(mapping_value(record.get("output_json")), in_panel=in_panel)
+        if attempt.get("status") == "failed":
+            body += _explanation_failure(attempt)
+        body += _explanation_meta(record)
+        if stale:
+            body += ('<p class="op-note">目标档案已更新，该解释基于旧档案；请重新生成方案。</p>'
+                     + _target_refresh_link(ctx, workspace))
+        else:
+            body += _explanation_form(ctx, workspace, "重新生成", regenerate=True)
+    elif history:
+        body = '<p class="op-note">以下解释基于旧的事实、提示词或模型服务。</p>'
+        body += _explanation_content(mapping_value(history.get("output_json")), in_panel=in_panel)
+        body += _explanation_meta(history)
+        if attempt.get("status") == "failed":
+            body += _explanation_failure(attempt)
+        if stale:
+            body += ('<p class="op-note">目标档案已更新，请重新生成方案后再解释。</p>'
+                     + _target_refresh_link(ctx, workspace))
+        else:
+            body += _explanation_form(ctx, workspace, "重试" if attempt.get("status") == "failed" else "生成当前解释")
+    elif stale:
+        body = _target_refresh_note(ctx, workspace)
+    elif attempt.get("status") == "failed":
+        body = _explanation_failure(attempt)
+        body += _explanation_form(ctx, workspace, "重试")
+    else:
+        body = '<p class="op-note">尚未生成解释。</p>'
+        body += _explanation_form(ctx, workspace, "生成科学解释")
+    return head + body + "</section>"
+
+
 def _decision(ctx: Mapping[str, Any], proposal: Mapping[str, Any], workspace: str) -> str:
     scheduled = bool(ctx.get("proposal_scheduled"))
     status = proposal.get("status")
-    outdated = status in {SUPERSEDED, PROFILE_CHANGED}
+    outdated = status in {SUPERSEDED, PROFILE_CHANGED, RESCHEDULED, WITHDRAWN}
     time_error = ctx.get("proposal_time_error")
     schedule_state, schedule_reason = ctx.get("proposal_schedule_status", ("", ""))
     if scheduled:
@@ -151,6 +299,10 @@ def _decision(ctx: Mapping[str, Any], proposal: Mapping[str, Any], workspace: st
         help_text = "该方案已被轨道更新替代。请前往新目标中心选取最新方案。"
     elif status == PROFILE_CHANGED:
         help_text = "设备参数已更新，该方案保留作历史参考。请使用当前配置重新规划。"
+    elif status == RESCHEDULED:
+        help_text = "日程已变更，该候选已被新时段候选替代，请重新规划。"
+    elif status == WITHDRAWN:
+        help_text = "新日程已占满该候选的观测窗口，该候选不能继续提交。"
     elif time_error:
         help_text = time_error
     elif schedule_state in {"blocked", "adjustment"}:
@@ -191,7 +343,9 @@ def render(ctx: Mapping[str, Any], *, in_panel: bool = False) -> str:
     method = label_of(labels, "mode", proposal.get("method")) or "观测方式未知"
     name = target_label(target.get("name"), proposal.get("target_id"))
     title = page_head(kicker="", title=name, lede=f"{method} · 观测方案")
-    analysis = _gain(proposal) + _quality(proposal, ctx.get("proposal_quality_distance_au"))
+    analysis = (_gain(proposal) + _quality(proposal, ctx.get("proposal_quality_distance_au"))
+                + _source_note(ctx))
+    explanation = _explanation(ctx, workspace)
     setup, end = ctx.get("proposal_setup_start"), proposal.get("end_utc")
     agenda = (proposal_agenda(ctx.get("proposal_agenda", ()), bool(ctx.get("proposal_schedule")), proposal["id"],
                               parse_iso_utc(setup), parse_iso_utc(end)) if setup and end else "")
@@ -199,7 +353,7 @@ def render(ctx: Mapping[str, Any], *, in_panel: bool = False) -> str:
         return (
             '<div class="ops op-proposal planning-proposal">'
             f'<p class="op-note">{esc(method)}</p>' + _window(ctx, proposal, target)
-            + agenda
+            + agenda + _explanation(ctx, workspace, in_panel=True)
             + '<details class="op-details planning-analysis"><summary>质量、收益与成本依据</summary>'
             + analysis + '</details>' + _decision(ctx, proposal, workspace) + '</div>'
         )
@@ -212,6 +366,6 @@ def render(ctx: Mapping[str, Any], *, in_panel: bool = False) -> str:
         '<div class="ops op-proposal">' + _origin(ctx, proposal, workspace)
         + f'<div class="op-decision-head">{title}<div class="op-tags">{ranking}</div></div>'
         + '<div class="op-decision-grid"><div class="op-analysis">'
-        + _window(ctx, proposal, target) + agenda + ability + analysis
+        + _window(ctx, proposal, target) + agenda + ability + analysis + explanation
         + '</div>' + _decision(ctx, proposal, workspace) + '</div></div>'
     )

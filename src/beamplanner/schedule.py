@@ -17,7 +17,9 @@ from beamplanner_status import (
     PUBLISHED,
     READY,
     REJECTED,
+    RESCHEDULED,
     SUPERSEDED,
+    WITHDRAWN,
 )
 from .models import preparation_start, target_label
 from .storage import (
@@ -115,6 +117,21 @@ def _removal_reason(item: dict[str, Any], integration: Interval, max_duration: i
     if item["kind"] == KIND_TASK and _overlap(integration, (start, end)):
         return "与候选方案冲突，确认后移除该可调整任务"
     return None
+
+
+def non_removable_schedule_items(items: list[dict[str, Any]],
+                                 max_duration: int) -> list[dict[str, Any]]:
+    """返回不能被变更预览移除、必须避开的计划项。"""
+    result = []
+    for item in items:
+        if item.get("locked") or item["kind"] not in {KIND_TASK, KIND_PROPOSAL}:
+            result.append(item)
+        elif item["kind"] == KIND_PROPOSAL:
+            integration, _, _ = schedule_item_timing(item)
+            if (integration[1] - integration[0]).total_seconds() <= max_duration:
+                result.append(item)
+    return result
+
 
 
 def proposal_schedule_status(proposal: dict[str, Any], items: list[dict[str, Any]],
@@ -249,6 +266,10 @@ def preview_proposal(
         raise ValueError("轨道已更新，请选择最新事件中的方案")
     if proposal.get("status") == PROFILE_CHANGED:
         raise ValueError("设备参数已更新，请使用当前配置重新规划")
+    if proposal.get("status") == RESCHEDULED:
+        raise ValueError("日程已变更，请使用新时段候选重新预览")
+    if proposal.get("status") == WITHDRAWN:
+        raise ValueError("该候选的观测窗口已被新日程占满，不能提交")
     now = utcnow() if now is None else now.astimezone(timezone.utc)
     _, time_error = proposal_timing(proposal, now=now)
     if time_error:
@@ -357,6 +378,10 @@ def confirm_preview(
         raise ValueError("预览中的方案已被轨道更新替代，请打开最新方案重新预览")
     if current_proposal and current_proposal.get("status") == PROFILE_CHANGED:
         raise ValueError("预览中的方案使用历史设备参数，请使用当前配置重新规划")
+    if current_proposal and current_proposal.get("status") == RESCHEDULED:
+        raise ValueError("预览中的候选已被新时段候选替代，请重新预览")
+    if current_proposal and current_proposal.get("status") == WITHDRAWN:
+        raise ValueError("预览中的候选已被新日程占满，不能继续提交")
     now = utcnow() if now is None else now.astimezone(timezone.utc)
     _, time_error = preview_timing(preview, current_proposal, now=now)
     if time_error:

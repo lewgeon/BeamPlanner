@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from ast import literal_eval
+import json
 import os
 import shutil
 import subprocess
@@ -10,11 +11,11 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 
-import tests.support  # noqa: F401
+from tests.support import TempV2
 
 from beamplanner.config import load_settings, project_path
 from beamplanner.demo import DEMO_DB_PATH, DEMO_WORKSPACE_ID
-from beamplanner.storage import init_db, list_workspaces, session
+from beamplanner.storage import init_db, latest_catalog, list_workspaces, session
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -74,8 +75,16 @@ class SeedDecouplingTests(unittest.TestCase):
         script = ROOT / "scripts" / "demo_scenario.py"
         env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
         common = [sys.executable, str(script), "empty", "--db", str(db_path)]
+        injection = [sys.executable, str(script), "inject", "--db", str(db_path), "--username", "demo-ops"]
+        unprepared = subprocess.run(injection, capture_output=True, encoding="utf-8", env=env)
+        self.assertEqual(unprepared.returncode, 1)
+        self.assertIn("先用 empty 或 full", unprepared.stdout)
+        self.assertFalse(db_path.exists())
         created = subprocess.run(common + ["--username", "demo-ops"], capture_output=True, encoding="utf-8", env=env)
         self.assertEqual(created.returncode, 0, created.stdout + created.stderr)
+        injected = subprocess.run(injection, capture_output=True, encoding="utf-8", env=env)
+        self.assertEqual(injected.returncode, 0, injected.stdout + injected.stderr)
+        self.assertIn("proposals=3", injected.stdout)
         duplicate = subprocess.run(common + ["--username", "demo-ops"], capture_output=True, encoding="utf-8", env=env)
         self.assertEqual(duplicate.returncode, 0, duplicate.stdout + duplicate.stderr)
         self.assertIn("已存在，未修改密码", duplicate.stdout)
@@ -87,6 +96,30 @@ class SeedDecouplingTests(unittest.TestCase):
         with session(db_path) as connection:
             names = [row[0] for row in connection.execute("SELECT username FROM users")]
         self.assertEqual(names, ["demo-ops"])
+
+    def test_state_commands_report_legacy_catalog_without_traceback(self):
+        temp = TempV2()
+        self.addCleanup(temp.cleanup)
+        db_path = temp.settings.db_path
+        commands = (
+            (["scripts/demo_scenario.py", "status", "--db", str(db_path)], {}),
+            (["scripts/inspect_state.py"], {"BEAM_DB_PATH": str(db_path)}),
+        )
+        with session(db_path) as connection:
+            catalog = latest_catalog(connection, temp.workspace)
+            coverage = catalog["coverage"]
+            del coverage["target_revisions"]
+            connection.execute("UPDATE catalog_versions SET coverage=? WHERE id=?", (json.dumps(coverage), catalog["id"]))
+        for command, environment in commands:
+            with self.subTest(command=command[0]):
+                env = {**os.environ, **environment, "PYTHONIOENCODING": "utf-8"}
+                result = subprocess.run([sys.executable, "-B", *command, "--workspace", temp.workspace],
+                                        cwd=ROOT, capture_output=True, encoding="utf-8", env=env)
+                self.assertEqual(result.returncode, 1)
+                output = result.stdout + result.stderr
+                self.assertIn(catalog["id"], output)
+                self.assertIn("该目录为旧格式，请重新生成年度目录", output)
+                self.assertNotIn("Traceback", output)
 
 
 if __name__ == "__main__":

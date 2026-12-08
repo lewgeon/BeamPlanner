@@ -144,7 +144,8 @@ class VisibleSegments:
     start: datetime | None = None
     max_el: float = 0.0
     min_range: float = 0.0
-    segments: list[tuple[datetime, datetime, float, float]] = field(default_factory=list)
+    min_range_at: datetime | None = None
+    segments: list[tuple[datetime, datetime, float, float, datetime | None]] = field(default_factory=list)
 
     def add(self, at: datetime, state: dict[str, Any] | None) -> None:
         if state is None or not state["visible"]:
@@ -153,13 +154,16 @@ class VisibleSegments:
             self.start = at
             self.max_el = state["altitude_deg"]
             self.min_range = state["range_au"]
+            self.min_range_at = at
         else:
             self.max_el = max(self.max_el, state["altitude_deg"])
-            self.min_range = min(self.min_range, state["range_au"])
+            if state["range_au"] < self.min_range:
+                self.min_range = state["range_au"]
+                self.min_range_at = at
 
     def close(self, at: datetime) -> None:
         if self.start is not None:
-            self.segments.append((self.start, at, self.max_el, self.min_range))
+            self.segments.append((self.start, at, self.max_el, self.min_range, self.min_range_at))
             self.start = None
 
 
@@ -219,8 +223,8 @@ def coarse_windows_for_targets(
     _scan_segments()输出为 VisibleSegments 对象，coarse_windows_for_targets() 将段转化为 Window 对象，同时过滤零长度段
     """
     return [
-        [Window(first, last, elevation, distance, step_s)
-         for first, last, elevation, distance in track.segments if last > first]
+        [Window(first, last, elevation, distance, step_s, min_range_at=min_range_at)
+         for first, last, elevation, distance, min_range_at in track.segments if last > first]
         for track in _scan_segments(targets, profile, start, end, step_s)
     ]
 
@@ -239,6 +243,42 @@ def coarse_windows(
     return coarse_windows_for_targets([target], profile, start, end, step_s)[0]
 
 
+def refine_windows(
+    window: Window,
+    target: dict[str, Any],
+    profile: dict[str, Any],
+    annual_start: datetime,
+    annual_end: datetime,
+    step_s: int = 60,
+) -> list[Window]:
+    """把粗筛窗口细化为全部连续可见区段，按开始时间排序。
+
+    在粗筛窗口前后各扩展一个粗筛步长，按 step_s 逐点判断可见性，保留所有
+    与粗筛窗口重叠的连续段。日期图和当天规划必须消费同一组区段，不能再只取
+    最长的一段。
+    """
+    search_start = max(annual_start, window.start - timedelta(seconds=window.coarse_step_s))
+    search_end = min(annual_end, window.end + timedelta(seconds=window.coarse_step_s))
+    segments = _scan_segments([target], profile, search_start, search_end, step_s)[0].segments
+    refined = [
+        Window(
+            start=seg[0],
+            end=seg[1],
+            max_elevation_deg=seg[2],
+            min_range_au=seg[3],
+            coarse_step_s=window.coarse_step_s,
+            refined_step_s=step_s,
+            method=window.method,
+            quality=window.quality,
+            min_range_at=seg[4],
+        )
+        for seg in segments
+        if seg[0] < window.end and seg[1] > window.start
+    ]
+    refined.sort(key=lambda item: item.start)
+    return refined
+
+
 def refine_window(
     window: Window,
     target: dict[str, Any],
@@ -247,41 +287,8 @@ def refine_window(
     annual_end: datetime,
     step_s: int = 60,
 ) -> Window:
-    """把粗筛窗口细化为起止时刻更准、步长更小的可见窗口。
-
-    在粗筛窗口前后各扩展一个粗筛步长的范围内，按 step_s 重新逐点判断可见性，
-    把连续可见时间合并成若干段，再选出与粗筛窗口重叠且最长的一段。扩展前后
-    边界是为了抵消粗筛按步长取整造成的起点、终点误差。
-
-    Args:
-        window: 粗筛得到的可见窗口。
-        target: 目标字典，含轨道根数。
-        profile: 设备配置，提供站址与最低仰角、最大测距。
-        annual_start: 普查区间起点，细化搜索不得早于它。
-        annual_end: 普查区间终点，细化搜索不得晚于它。
-        step_s: 细化步长（秒），默认 60。
-
-    Returns:
-        细化后的 Window：写入新的起止时刻与 refined_step_s，保留原窗口的
-        coarse_step_s、method 与 quality。若找不到相交的可见段，原样返回
-        输入窗口，不抛错。
-    """
-    search_start = max(annual_start, window.start - timedelta(seconds=window.coarse_step_s))
-    search_end = min(annual_end, window.end + timedelta(seconds=window.coarse_step_s))
-    segments = _scan_segments([target], profile, search_start, search_end, step_s)[0].segments
-    overlapping = [
-        seg for seg in segments if seg[0] < window.end and seg[1] > window.start
-    ]
-    if not overlapping:
+    """返回与粗筛窗口重叠的最长细化段；没有细化段时原样返回输入窗口。"""
+    refined = refine_windows(window, target, profile, annual_start, annual_end, step_s)
+    if not refined:
         return window
-    chosen = max(overlapping, key=lambda seg: (seg[1] - seg[0]).total_seconds())
-    return Window(
-        start=chosen[0],
-        end=chosen[1],
-        max_elevation_deg=chosen[2],
-        min_range_au=chosen[3],
-        coarse_step_s=window.coarse_step_s,
-        refined_step_s=step_s,
-        method=window.method,
-        quality=window.quality,
-    )
+    return max(refined, key=lambda item: (item.end - item.start).total_seconds())

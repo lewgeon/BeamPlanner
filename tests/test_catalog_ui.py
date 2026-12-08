@@ -30,10 +30,12 @@ class CatalogViewTests(unittest.TestCase):
             items.append({**self.windows[2], "id": f"secondary-{i}", "ranking_mode": track})
         self.catalog = {"id": "c-a", "target_count": 3, "n_visible": 2, "opportunity_count": 3,
                         "opportunities": self.windows,
-                        "coverage": {"range_start": "2028-01-15T00:00:00Z",
+                        "coverage": {"full_windows": True, "target_revisions": {},
+                                     "range_start": "2028-01-15T00:00:00Z",
                                      "range_end": "2028-03-01T00:00:00Z"}}
         self.ctx = {"catalog": self.catalog, "workspace": {"id": "w-1"}, "catalogs": [self.catalog],
-                    "proposals": items, "profile": {"identity": {"id": "eq-1"}}, "csrf": "test"}
+                    "proposals": items, "profile": {"identity": {"id": "eq-1"}}, "csrf": "test",
+                    **_catalog_filters(self.catalog, {})}
 
     def page(self, **query):
         return _Doc(render({**self.ctx, **query}))
@@ -43,7 +45,7 @@ class CatalogViewTests(unittest.TestCase):
         return doc.by_id("catalog-results")[0]
 
     def test_month_navigation_selects_leap_month_and_preserves_snapshot(self):
-        doc = self.page()
+        doc = self.page(view="windows")
         months = doc.by_class("cat-month")
         self.assertEqual([n.attrs["aria-label"] for n in months], [
             "2028 年 1 月，按月查看窗口", "2028 年 2 月，按月查看窗口"])
@@ -52,7 +54,7 @@ class CatalogViewTests(unittest.TestCase):
                                  "workspace": ["w-1"], "view": ["windows"]})
 
     def test_month_search_and_raw_window_records_ignore_legacy_track(self):
-        candidates = self.results(self.page(month="2028-02", q="beTa", track=FEASIBILITY_URGENCY))
+        candidates = self.results(self.page(month="2028-02", q="beTa", track=FEASIBILITY_URGENCY, view="proposals"))
         links = [n.attrs.get("href") or "" for n in candidates.walk() if n.tag == "a"]
         self.assertTrue(any("proposal=secondary-0" in url for url in links))
         self.assertTrue(any("proposal=secondary-1" in url for url in links))
@@ -63,12 +65,11 @@ class CatalogViewTests(unittest.TestCase):
         self.assertIn("Alpha", january.deep_text())
         self.assertNotIn("Beta", january.deep_text())
         self.assertIn("共 2 条", january.deep_text())
-        empty = self.results(self.page(month="2028-02", q="Alpha"))
+        empty = self.results(self.page(month="2028-02", q="Alpha", view="proposals"))
         self.assertIn("没有符合条件的记录", empty.deep_text())
         self.assertIn("清除筛选", empty.deep_text())
 
     def test_full_catalog_counts_actual_days_and_waits_from_the_selected_day(self):
-        self.catalog["coverage"]["full_windows"] = True
         self.windows.extend([
             window("t-a", "Alpha", "2028-02-04T10:00:00Z", "2028-02-05T00:00:00Z"),
             window("t-b", "Beta", "2028-02-01T09:00:00Z", "2028-02-01T10:00:00Z"),
@@ -104,7 +105,6 @@ class CatalogViewTests(unittest.TestCase):
         self.assertIn("未命名目标（t-b） · 2/46 日", choices)
 
     def test_day_plan_keeps_quality_outcomes_and_unavailable_values_in_one_table(self):
-        self.catalog["coverage"]["full_windows"] = True
         filters = _catalog_filters(self.catalog, {
             "target": ["t-a"], "day": ["2028-02-01"], "mode": ["target"],
             "view": ["proposals"], "track": [FEASIBILITY_URGENCY],
@@ -130,7 +130,6 @@ class CatalogViewTests(unittest.TestCase):
         ])
 
     def test_full_catalog_starts_with_target_chart_and_has_an_independent_date_query(self):
-        self.catalog["coverage"]["full_windows"] = True
         self.ctx["proposals"] = []
         initial = self.page(**_catalog_filters(self.catalog, {}))
         self.assertIn("日内窗口（UTC）", initial.text())
@@ -175,7 +174,7 @@ class CatalogViewTests(unittest.TestCase):
         self.assertIn("没有符合条件的记录", self.results(doc).deep_text())
 
     def test_detail_returns_to_filtered_page_of_selected_version(self):
-        doc = self.page(q="Alpha", month="2028-01", track=UTILITY, page="2")
+        doc = self.page(q="Alpha", month="2028-01", track=UTILITY, page="2", view="proposals")
         href = next(n.attrs["href"] for n in self.results(doc).walk()
                     if n.tag == "a" and "proposal=p-10" in n.attrs.get("href", ""))
         query = {k: v[0] for k, v in parse_qs(urlsplit(href).query).items()}
@@ -189,8 +188,8 @@ class CatalogViewTests(unittest.TestCase):
         self.assertNotIn("track", actual)
 
     def test_every_proposal_reachable_and_unknown_query_safe(self):
-        first = self.results(self.page(track="invalid", month="1999-03", page="-1"))
-        last = self.results(self.page(page="900"))
+        first = self.results(self.page(track="invalid", month="1999-03", page="-1", view="proposals"))
+        last = self.results(self.page(page="900", view="proposals"))
         ids = lambda node: {parse_qs(urlsplit(n.attrs["href"]).query)["proposal"][0]
                             for n in node.walk() if n.tag == "a" and "proposal=" in n.attrs.get("href", "")}
         self.assertEqual(ids(first), {f"p-{i:02d}" for i in range(10)})

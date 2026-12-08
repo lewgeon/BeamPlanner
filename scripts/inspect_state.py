@@ -12,6 +12,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from beamplanner_status import FEASIBILITY_URGENCY, INFORMATION_NEEDED, UTILITY  # noqa: E402
 from beamplanner.config import load_settings  # noqa: E402
 from beamplanner.storage import (  # noqa: E402
+    StoredRecordError,
     get_workspace,
     latest_catalog,
     latest_schedule,
@@ -37,7 +38,10 @@ def main() -> None:
         if get_workspace(connection, workspace) is None:
             parser.error(f"工作区 {workspace!r} 不存在")
         print("stats:", json.dumps(stats(connection, workspace), ensure_ascii=False))
-        catalog = latest_catalog(connection, workspace)
+        try:
+            catalog = latest_catalog(connection, workspace)
+        except StoredRecordError as exc:
+            parser.exit(1, f"{exc}\n")
         if catalog:
             print("catalog:", catalog["id"])
             print("coverage:", json.dumps(catalog["coverage"], ensure_ascii=False))

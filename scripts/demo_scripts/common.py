@@ -28,6 +28,7 @@ _BUSINESS_TABLES = (
     "previews",
     "decisions",
     "notifications",
+    "ai_explanations",
     "proposals",
     "events",
     "catalog_versions",
@@ -50,6 +51,19 @@ def settings_for(db: str, equipment: str | None) -> Settings:
 def open_demo(settings: Settings):
     init_db(settings.db_path)
     return session(settings.db_path)
+
+
+def prepared_workspace(connection, workspace_id: str, username: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    workspace = get_workspace(connection, workspace_id)
+    profile = latest_profile(connection, workspace_id)
+    if workspace is None or profile is None:
+        raise ValueError(f"工作区 {workspace_id} 尚未准备，请先运行 empty 或 full")
+    if not workspace["simulation"]:
+        raise ValueError(f"工作区 {workspace_id} 不是合成工作区")
+    user = get_user_by_username(connection, username)
+    if user is None or user["role"] != "member" or workspace_member_role(connection, workspace_id, user["id"]) != "owner":
+        raise ValueError(f"账号 {username} 不是工作区 {workspace_id} 的 owner")
+    return workspace, profile
 
 
 def reset_business_data(connection, workspace_id: str, *, keep_audit: bool) -> None:

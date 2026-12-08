@@ -4,7 +4,8 @@
   if (!window.HTMLDialogElement || !HTMLDialogElement.prototype.showModal || !window.fetch) return;
 
   const headers = {"X-Beam-Planning": "1"};
-  const writes = new Set(["/actions/generate_day_proposals", "/actions/preview", "/actions/reject"]);
+  const writes = new Set(["/actions/generate_day_proposals", "/actions/preview", "/actions/reject",
+    "/actions/explain_proposal"]);
   let dialog = document.querySelector(".planning-panel");
   const serverOpened = Boolean(dialog);
   let origin = null;

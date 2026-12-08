@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from beamplanner_status import (
     FEASIBILITY_URGENCY,
@@ -24,6 +24,7 @@ class Window:
     refined_step_s: int | None = None
     method: str = "range_rate"
     quality: dict[str, Any] = field(default_factory=dict)
+    min_range_at: datetime | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -31,6 +32,10 @@ class Window:
             "end_utc": self.end.isoformat(),
             "max_elevation_deg": round(self.max_elevation_deg, 3),
             "min_range_au": round(self.min_range_au, 6),
+            "min_range_at_utc": (
+                None if self.min_range_at is None
+                else self.min_range_at.astimezone(timezone.utc).isoformat()
+            ),
             "coarse_step_s": self.coarse_step_s,
             "refined_step_s": self.refined_step_s,
             "method": self.method,
