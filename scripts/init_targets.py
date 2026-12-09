@@ -12,8 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from beamplanner.config import load_settings, project_path  # noqa: E402
-from beamplanner.demo import DEMO_DB_PATH  # noqa: E402
+from beamplanner.config import StartupConfig, add_env_file_option  # noqa: E402
 from beamplanner.storage import init_db, session  # noqa: E402
 from beamplanner.target_library import ImportRequest, import_library, prepare_batch  # noqa: E402
 from beamplanner.utils import utcnow  # noqa: E402
@@ -21,8 +20,6 @@ from beamplanner.utils import utcnow  # noqa: E402
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="为真实目标库保存 CAD 快照及固定批次的 SBDB 档案")
-    parser.add_argument("--db")
-    parser.add_argument("--source", choices=("real",))
     parser.add_argument("--start", type=date.fromisoformat, help="CAD 区间的起始日期，默认当天 UTC")
     parser.add_argument("--years", type=int)
     parser.add_argument("--dist-max", type=float)
@@ -31,15 +28,13 @@ def main() -> int:
     mode.add_argument("--resume", action="store_true")
     mode.add_argument("--refresh-range", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
+    add_env_file_option(parser)
     args = parser.parse_args()
     request = ImportRequest(args.start, args.years, args.dist_max, args.evaluate_limit, args.resume, args.refresh_range)
     try:
-        settings = load_settings()
-        if args.source is None and settings.target_source != "real":
-            raise ValueError("请设置 BEAM_TARGET_SOURCE=real 或显式指定 --source real")
-        path = project_path(args.db) if args.db is not None else settings.db_path
-        if path.resolve() == project_path(DEMO_DB_PATH).resolve():
-            raise ValueError("真实目标库需要独立数据库，请通过 --db 指定真实库")
+        config = StartupConfig(args.env_file)
+        config.target_source(expected="real")
+        path = config.database(purpose="real")
         request.validate()
         started = time.perf_counter()
         today = utcnow().date()

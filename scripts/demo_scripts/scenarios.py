@@ -39,6 +39,7 @@ def full(
         change_reason="合成目标与日程",
         coarse_step_s=int(survey["coarse_step_s"]),
         refine_step_s=int(survey["refine_step_s"]),
+        target_source="demo",
     )
     insert_catalog(connection, catalog)
 

@@ -8,6 +8,7 @@ from copy import deepcopy
 from typing import Any, Callable, Mapping
 
 from beamplanner_status import ACTIVE, PROFILE_CHANGED
+from beamplanner.config import validate_equipment
 from beamplanner.storage import audit, get_workspace, is_member, latest_profile_for_edit, save_profile, write_transaction
 from beamplanner.events import prepare_workspace_reassessment, save_workspace_reassessment
 
@@ -52,6 +53,7 @@ def save_equipment_edit(connection: sqlite3.Connection, workspace_id: str, base_
         if value != current or isinstance(current, bool) or (field.integer and type(current) is not int):
             updated.setdefault(field.group, {})[field.key] = value
             changes.append(field.label)
+    validate_equipment(updated)
     prepared = None
     if changes:
         updated["identity"]["version"] = _next_version(connection, workspace_id, profile["identity"]["id"])

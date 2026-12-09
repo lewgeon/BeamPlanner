@@ -15,7 +15,7 @@ from tests.http_forms import FormClient
 from app.server import BeamHandler
 from beamplanner_status import ACTIVE, DISABLED
 from beamplanner.auth import create_user
-from beamplanner.config import load_settings
+from tests.support import fixture_settings
 from beamplanner.storage import add_workspace_member, create_workspace, init_db, list_workspaces, session
 from tests.test_onboarding import FORM
 from tests.test_ui_workbench import _Doc
@@ -25,7 +25,7 @@ class AdminHTTPTests(FormClient, unittest.TestCase):
     def setUp(self) -> None:
         self.directory = Path(tempfile.mkdtemp(prefix="beamplanner-admin-http-"))
         self.addCleanup(shutil.rmtree, self.directory, ignore_errors=True)
-        settings = replace(load_settings(), db_path=self.directory / "admin.db")
+        settings = replace(fixture_settings(), db_path=self.directory / "admin.db")
         self.db_path = settings.db_path
         init_db(settings.db_path)
         with session(settings.db_path) as connection:

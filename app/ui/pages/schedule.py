@@ -291,12 +291,14 @@ def render_preview(preview: Mapping[str, Any], ctx: Mapping[str, Any], latest: M
     readable_diff = preview["diff"] is not None
     status = preview.get("status")
     time_error = ctx.get("preview_time_error")
+    planning_error = ctx.get("proposal_planning_error")
     base_id = preview.get("base_version_id")
     stale = base_id != latest.get("id")
     proposal_status = ctx.get("preview_proposal_status")
     outdated = proposal_status in {SUPERSEDED, PROFILE_CHANGED}
     scheduled = ctx.get("preview_proposal_scheduled")
-    can_confirm = status == READY and validation.get("ok") is True and readable_diff and not (scheduled or time_error or stale or outdated)
+    can_confirm = (status == READY and validation.get("ok") is True and readable_diff
+                   and not (scheduled or planning_error or time_error or stale or outdated))
     if status == CONFIRMED:
         reason = "该预览已发布。"
     elif status == REJECTED:
@@ -307,6 +309,8 @@ def render_preview(preview: Mapping[str, Any], ctx: Mapping[str, Any], latest: M
         reason = "轨道更新已替代本次预览的观测方案。请回到新目标中心选择最新方案。"
     elif proposal_status == PROFILE_CHANGED:
         reason = "设备参数已更新，本次预览使用的是历史配置。请使用当前参数重新规划。"
+    elif planning_error:
+        reason = planning_error
     elif time_error:
         reason = time_error
     elif stale:

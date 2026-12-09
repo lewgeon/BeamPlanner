@@ -158,6 +158,7 @@ class RealEquipmentReassessmentTests(unittest.TestCase):
             coarse_step_s=3600,
             refine_step_s=60,
             source="jpl_cad+sbdb",
+            license_text="JPL SSD API 使用政策",
             data_nature="jpl_cad+sbdb",
             is_synthetic=False,
         )
@@ -168,6 +169,17 @@ class RealEquipmentReassessmentTests(unittest.TestCase):
         }
         event["source_refs"] = {**self.source_refs}
         return event
+
+    def test_real_event_retains_window_without_a_supported_measurement_method(self):
+        self.profile["constraints"]["supported_methods"] = ["imaging"]
+        with session(self.temp.settings.db_path) as connection:
+            save_profile(connection, self.temp.workspace, self.profile)
+            result = ingest_event(connection, workspace_id=self.temp.workspace,
+                                  profile=self.profile, event=self._event(), backfill=True)
+            self.assertEqual(result["proposals"], 0)
+            self.assertIn("设备未配置测距/测速方式", result["assessment_note"])
+            saved = get_event(connection, self.temp.workspace, result["event_id"])["payload"]
+            self.assertTrue(saved["assessment_window"]["start_utc"].startswith("2027-04-10"))
 
     def test_equipment_edit_reassesses_with_cad_anchor_and_invalidates_old(self):
         with session(self.temp.settings.db_path) as connection:
@@ -649,6 +661,7 @@ class EventCandidateBoundaryTests(unittest.TestCase):
                 coarse_step_s=3600,
                 refine_step_s=60,
                 source="jpl_cad+sbdb",
+                license_text="JPL SSD API 使用政策",
                 data_nature="jpl_cad+sbdb",
                 is_synthetic=False,
             )
@@ -726,6 +739,7 @@ class EventCandidateBoundaryTests(unittest.TestCase):
                 coarse_step_s=3600,
                 refine_step_s=60,
                 source="jpl_cad+sbdb",
+                license_text="JPL SSD API 使用政策",
                 data_nature="jpl_cad+sbdb",
                 is_synthetic=False,
             )
@@ -814,6 +828,7 @@ class EventCandidateBoundaryTests(unittest.TestCase):
                 coarse_step_s=3600,
                 refine_step_s=60,
                 source="jpl_cad+sbdb",
+                license_text="JPL SSD API 使用政策",
                 data_nature="jpl_cad+sbdb",
                 is_synthetic=False,
             )

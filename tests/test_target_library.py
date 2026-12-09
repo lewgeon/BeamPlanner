@@ -5,11 +5,12 @@ import os
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import unittest
-from contextlib import closing, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from dataclasses import replace
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from http.server import ThreadingHTTPServer
 from io import StringIO
 from pathlib import Path
@@ -18,22 +19,24 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from tests.http_forms import FormClient
-from tests.support import PLANNING_FIXTURE_TIME, ROOT, TempV2
+from tests.support import PLANNING_FIXTURE_TIME, ROOT, TempV2, write_config
 from tests.test_real_acceptance import _load
 from app.server import BeamHandler
 from beamplanner.catalog import build_catalog, catalog_target_coverage, catalog_window_trace
-from beamplanner.config import load_settings
+from beamplanner.config import DEMO_DB_DIR, StartupConfig
 from beamplanner.demo import synthetic_target
 from beamplanner.events import ingest_event
 from beamplanner.live_event import build_event_from_target
 from beamplanner.sources import parse_sbdb_target
 from beamplanner.storage import (
-    get_target, init_db, latest_catalog, latest_profile, latest_schedule, list_proposals, save_profile, session,
+    get_catalog, get_target, init_db, insert_catalog, latest_catalog, latest_catalog_for_source, latest_profile,
+    latest_schedule, list_events, list_proposals, save_profile, session,
 )
-from beamplanner.target_library import ImportRequest, get_library_target, import_library, library_details, prepare_batch
+from beamplanner.target_library import STATE_KEY, ImportRequest, get_library_target, import_library, library_details, prepare_batch
 from beamplanner.utils import parse_iso
 from scripts.demo_scripts.common import open_demo
 from scripts.init_targets import main as init_targets
+from scripts.ingest_real_sample import main as ingest_real_sample
 
 
 START = date(2027, 1, 1)
@@ -112,14 +115,21 @@ class ImportTests(unittest.TestCase):
         self.assertIn("dist-max=0.6", fetch.call_args.args[0])
         self.assertEqual((expanded["threshold_source"], expanded["unique_target_count"]), ("cli", 12))
         self.assertEqual(expanded["selected_target_count"], 0)
+        self.assertEqual(expanded["sbdb_ready_count"], 10)
         for detail in library_details(self.db).values():
             self.assertEqual(detail["sbdb_snapshot_id"], ready.get(detail["designation"]))
             if detail["designation"] == "2020 LV":
                 self.assertEqual(get_target(self.db, detail["target_id"])["physical"]["diameter_km"], 0.123)
         with self.assertRaisesRegex(ValueError, "独立的演示库"):
-            with open_demo(replace(load_settings(), db_path=ROOT / self.path)):
+            with open_demo(Path(self.path)):
                 self.fail("真实库不应进入演示脚本的写入口")
         self.assertEqual(len(library_details(self.db)), 12)
+
+        self.db.execute("UPDATE meta SET value=? WHERE key=?",
+                        (json.dumps({**expanded, "sbdb_ready_count": 0}), STATE_KEY))
+        reused, skipped = prepare_batch(self.db, request(distance=0.6), today=START)
+        self.assertTrue(skipped)
+        self.assertEqual(reused["sbdb_ready_count"], 10)
 
     def test_cad_failure_resumes_from_query_and_empty_query_is_complete(self):
         plan, _ = prepare_batch(self.db, request(), today=START)
@@ -210,25 +220,29 @@ class ImportTests(unittest.TestCase):
 
     def test_source_configuration_is_validated(self):
         for invalid in ("", "REAL", "fixture"):
-            with self.subTest(invalid=invalid), patch.dict(os.environ, BEAM_TARGET_SOURCE=invalid):
+            with self.subTest(invalid=invalid):
+                path = write_config(Path(self.path).with_suffix(".env"), BEAM_TARGET_SOURCE=invalid)
                 with self.assertRaisesRegex(ValueError, "BEAM_TARGET_SOURCE"):
-                    load_settings()
+                    StartupConfig(path).target_source()
 
     def test_demo_inject_refuses_old_real_database_before_migrating_it(self):
-        old_db = Path(self.path).with_name("legacy.db")
-        with closing(sqlite3.connect(old_db)) as db, db:
-            db.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-            db.execute("CREATE TABLE targets (id TEXT PRIMARY KEY, is_synthetic INTEGER NOT NULL)")
-            db.execute("INSERT INTO meta(key, value) VALUES('schema_version', '10')")
-            db.execute("INSERT INTO targets(id, is_synthetic) VALUES('old-jpl', 0)")
-        with patch.dict(os.environ, BEAM_DB_PATH="data/beamplanner.db"):
-            command = subprocess.run([sys.executable, str(ROOT / "scripts/demo_scenario.py"), "inject", "--db", str(old_db)],
-                                     capture_output=True, encoding="utf-8", env={**os.environ, "PYTHONUTF8": "1"})
-        self.assertEqual(command.returncode, 1, command.stderr)
-        self.assertIn("此数据库含真实目标", command.stdout)
-        with closing(sqlite3.connect(old_db)) as db:
-            self.assertEqual(db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], "10")
-            self.assertIsNone(db.execute("SELECT name FROM sqlite_master WHERE name='global_source_snapshots'").fetchone())
+        DEMO_DB_DIR.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=DEMO_DB_DIR) as directory:
+            old_db = Path(directory) / "legacy.db"
+            with closing(sqlite3.connect(old_db)) as db, db:
+                db.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+                db.execute("CREATE TABLE targets (id TEXT PRIMARY KEY, is_synthetic INTEGER NOT NULL)")
+                db.execute("INSERT INTO meta(key, value) VALUES('schema_version', '10')")
+                db.execute("INSERT INTO targets(id, is_synthetic) VALUES('old-jpl', 0)")
+            path = write_config(old_db.with_suffix(".env"), BEAM_TARGET_SOURCE="demo", BEAM_DB_PATH=old_db)
+            command = subprocess.run([sys.executable, str(ROOT / "scripts/demo_scenario.py"), "inject",
+                                      "--env-file", str(path)], capture_output=True, encoding="utf-8",
+                                     env={**os.environ, "PYTHONUTF8": "1"})
+            self.assertEqual(command.returncode, 1, command.stderr)
+            self.assertIn("此数据库含真实目标", command.stdout)
+            with closing(sqlite3.connect(old_db)) as db:
+                self.assertEqual(db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], "10")
+                self.assertIsNone(db.execute("SELECT name FROM sqlite_master WHERE name='global_source_snapshots'").fetchone())
 
     def test_cli_records_sbdb_no_match_without_retry(self):
         def provider(url):
@@ -237,7 +251,8 @@ class ImportTests(unittest.TestCase):
                 return payload, json.dumps(payload), 200
             return offline_response(url)
 
-        args = ["init_targets.py", "--source", "real", "--db", self.path, "--start", "2027-01-01"]
+        path = write_config(Path(self.path).with_suffix(".env"), BEAM_TARGET_SOURCE="real", BEAM_DB_PATH=self.path)
+        args = ["init_targets.py", "--env-file", str(path), "--start", "2027-01-01"]
         stdout = StringIO()
         with patch.object(sys, "argv", args), patch("beamplanner.sources.fetch_json", side_effect=provider) as fetch:
             with redirect_stdout(stdout):
@@ -258,6 +273,7 @@ class ImportTests(unittest.TestCase):
         target["physical"]["diameter_km"] = 0.501
         event = build_event_from_target(target, "2027-01-20T00:00:00Z", "2027-01-30T00:00:00Z",
                                         coarse_step_s=3600, refine_step_s=60, source="jpl_cad+sbdb",
+                                        license_text="JPL SSD API 使用政策",
                                         data_nature="jpl_cad+sbdb", is_synthetic=False)
         ingest_event(self.db, workspace_id="ws-event", profile=profile, backfill=True, event=event)
 
@@ -281,6 +297,8 @@ class AssessmentTests(unittest.TestCase):
             ("no_geometry", "no_geometry", "no_window"),
             ("missing_physical", "geometry_only", "missing_physical"),
             ("window_too_short", "geometry_only", "window_too_short"),
+            ("missing_method", "geometry_only", "method_not_configured"),
+            ("different_method", "geometry_only", "method_not_configured"),
         ):
             with self.subTest(case=case):
                 profile = _load("profile_demo1.json")
@@ -291,6 +309,10 @@ class AssessmentTests(unittest.TestCase):
                     target["physical"]["albedo"] = None
                 elif case == "window_too_short":
                     profile["constraints"]["max_continuous_seconds"] = 120
+                elif case == "missing_method":
+                    del profile["constraints"]["supported_methods"]
+                elif case == "different_method":
+                    profile["constraints"]["supported_methods"] = ["imaging"]
                 catalog = build_catalog(
                     workspace_id="probe", profile=profile, targets=[target],
                     start=parse_iso("2027-01-22T00:00:00Z"), end=parse_iso("2027-01-23T00:00:00Z"),
@@ -298,6 +320,8 @@ class AssessmentTests(unittest.TestCase):
                     target_source="real", target_sources={target["id"]: {"cad": 1, "sbdb": 2}},
                 )
                 expected_days = {"2027-01-22": [300, 900, 1800]} if case == "qualified" else {}
+                if case in ("missing_method", "different_method"):
+                    self.assertGreater(catalog["opportunity_count"], 0)
                 self.assertEqual(catalog["coverage"]["target_assessments"][target["id"]],
                                  {"status": expected_status, "reason": expected_reason, "days": expected_days})
 
@@ -325,6 +349,70 @@ class TargetLibraryHTTPTests(FormClient, unittest.TestCase):
                                                                 "csrf": self.csrf_at("/")})
         self.assertEqual(status, 303)
         return location, self.request(location)[2]
+
+    def test_real_sample_command_imports_only_source_timestamps(self):
+        path = write_config(self.temp.directory / "real.env", BEAM_DB_PATH=self.temp.settings.db_path)
+        args = ["ingest_real_sample.py", "--env-file", str(path), "--workspace", self.workspace,
+                "--des", "7341", "--limit", "1"]
+        fetched_at = datetime(2026, 12, 9, 1, 30, tzinfo=timezone.utc)
+        cad_at = fetched_at - timedelta(minutes=1)
+        with patch.object(sys, "argv", args), patch("beamplanner.sources.utcnow", side_effect=[cad_at, fetched_at]), \
+             patch("beamplanner.sources.fetch_json", side_effect=offline_response), redirect_stdout(StringIO()):
+            self.assertEqual(ingest_real_sample(), 0)
+        with session(self.temp.settings.db_path) as db:
+            event, = [entry for entry in list_events(db, self.workspace)
+                      if entry["payload"]["source"] == "jpl_cad+sbdb"]
+        self.assertIsNone(event["discovered_at"])
+        self.assertIsNone(event["published_at"])
+        self.assertEqual(event["fetched_at"], fetched_at.isoformat())
+        self.assertEqual(event["payload"]["source_refs"]["cad_fetched_at"], cad_at.isoformat())
+        self.assertEqual(event["payload"]["source_refs"]["sbdb_fetched_at"], event["fetched_at"])
+
+    def test_real_sample_command_reports_failed_fetch(self):
+        path = write_config(self.temp.directory / "real.env", BEAM_DB_PATH=self.temp.settings.db_path)
+        args = ["ingest_real_sample.py", "--env-file", str(path), "--workspace", self.workspace,
+                "--des", "7341", "--limit", "1"]
+
+        def fail_detail(url):
+            if "sstr=7341" in url:
+                raise ValueError("SBDB unavailable")
+            return offline_response(url)
+
+        with patch.object(sys, "argv", args), patch("beamplanner.sources.fetch_json", side_effect=fail_detail), \
+             redirect_stdout(StringIO()) as log:
+            self.assertEqual(ingest_real_sample(), 1)
+        self.assertIn("SBDB unavailable", log.getvalue())
+        with session(self.temp.settings.db_path) as db:
+            self.assertFalse(any(event["payload"]["source"] == "jpl_cad+sbdb" for event in list_events(db, self.workspace)))
+
+    def test_real_sample_command_reports_cad_fetch_failure(self):
+        path = write_config(self.temp.directory / "real.env", BEAM_DB_PATH=self.temp.settings.db_path)
+        args = ["ingest_real_sample.py", "--env-file", str(path), "--workspace", self.workspace, "--des", "7341"]
+        with patch.object(sys, "argv", args), patch("beamplanner.sources.fetch_json", side_effect=ValueError("CAD unavailable")), \
+             redirect_stderr(StringIO()) as log, self.assertRaises(SystemExit) as exc:
+            ingest_real_sample()
+        self.assertEqual(exc.exception.code, 1)
+        self.assertIn("CAD 查询失败：CAD unavailable", log.getvalue())
+
+    def test_default_demo_catalog_skips_unmarked_real_catalog(self):
+        self.server.RequestHandlerClass.settings = replace(self.temp.settings, target_source="demo")
+        with session(self.temp.settings.db_path) as db:
+            original = latest_catalog(db, self.workspace)
+            self.assertTrue(original["opportunities"])
+            coverage = dict(original["coverage"])
+            coverage.pop("target_source", None)
+            old_demo = {**original, "id": "legacy-demo", "coverage": coverage}
+            insert_catalog(db, old_demo)
+            old_real = {**old_demo, "id": "legacy-real", "opportunities": [
+                {**window, "is_synthetic": False} for window in original["opportunities"]
+            ]}
+            insert_catalog(db, old_real)
+            self.assertEqual(latest_catalog_for_source(db, self.workspace, "demo")["id"], old_demo["id"])
+            self.assertIsNotNone(get_catalog(db, self.workspace, old_real["id"]))
+        query = urlencode({"workspace": self.workspace, "catalog": old_real["id"]})
+        status, _, body = self.request("/?tab=catalog&" + query)
+        self.assertEqual(status, 200)
+        self.assertIn('data-catalog="legacy-real"', body)
 
     def test_demo_mode_regenerates_catalog_and_plans_synthetic_target(self):
         handler = self.server.RequestHandlerClass
@@ -361,6 +449,7 @@ class TargetLibraryHTTPTests(FormClient, unittest.TestCase):
                        "elements": {**original["elements"], "mean_anomaly_deg": 0.0}}
             event = build_event_from_target(updated, "2027-01-20T00:00:00Z", "2027-01-30T00:00:00Z",
                                             coarse_step_s=3600, refine_step_s=60, source="jpl_cad+sbdb",
+                                            license_text="JPL SSD API 使用政策",
                                             data_nature="jpl_cad+sbdb", is_synthetic=False)
             ingest_event(db, workspace_id=self.workspace, profile=latest_profile(db, self.workspace),
                          backfill=True, event=event)
@@ -419,3 +508,10 @@ class TargetLibraryHTTPTests(FormClient, unittest.TestCase):
         self._submit("confirm", preview_id=preview_id, idempotency_key="real-publish")
         with session(self.temp.settings.db_path) as db:
             self.assertNotEqual(latest_schedule(db, self.workspace)["id"], original_schedule)
+            profile = latest_profile(db, self.workspace)
+            del profile["constraints"]["supported_methods"]
+            save_profile(db, self.workspace, profile)
+        historical_assessment = self.request(blocked("7341"))[2]
+        self.assertIn("设备未配置测距/测速方式", historical_assessment)
+        self.assertIn("查看本站窗口", historical_assessment)
+        self.assertNotIn("/actions/generate_day_proposals", historical_assessment)

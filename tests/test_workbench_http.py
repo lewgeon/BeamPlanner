@@ -26,8 +26,9 @@ from beamplanner.live_event import build_event_from_target
 from beamplanner.models import Window
 from beamplanner.schedule import validate_items
 from beamplanner.storage import (
-    get_preview, get_target, insert_preview, insert_schedule_version, latest_catalog, latest_profile, latest_schedule,
-    list_events, list_notifications, list_proposals, list_schedule_history, save_profile, session, upsert_target,
+    add_workspace_member, create_workspace, get_preview, get_target, insert_preview, insert_schedule_version,
+    latest_catalog, latest_profile, latest_schedule, list_catalogs, list_events, list_notifications, list_proposals,
+    list_schedule_history, save_profile, session, upsert_target,
 )
 from beamplanner.utils import parse_iso
 
@@ -61,6 +62,23 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
         with session(self.temp.settings.db_path) as db:
             event = next(e for e in list_events(db, self.workspace) if e["target_id"] == target_id)
             return next(p for p in list_proposals(db, self.workspace, event_id=event["id"]) if p["duration_s"] == duration_s)
+
+    def test_workspace_writes_require_an_explicit_workspace(self):
+        other = "ws-z-second"
+        with session(self.temp.settings.db_path) as db:
+            create_workspace(db, other, "另一工作区", simulation=True)
+            add_workspace_member(db, other, self.temp.user["id"], role="owner")
+            original = list_catalogs(db, self.workspace)
+        csrf = self.csrf_at(f"/?workspace={other}")
+        for action in ("survey", "equipment_create", "explain_proposal"):
+            for workspace_fields in ({}, {"workspace": " "}):
+                with self.subTest(action=action, workspace_fields=workspace_fields):
+                    status, _, body = self.request(f"/actions/{action}", {"csrf": csrf, **workspace_fields})
+                    self.assertEqual(status, 422)
+                    self.assertIn("提交缺少工作区", body)
+        with session(self.temp.settings.db_path) as db:
+            self.assertEqual(list_catalogs(db, self.workspace), original)
+            self.assertEqual(list_catalogs(db, other), [])
 
     def test_search_event_http_shows_station_window_and_frozen_proposal_evidence(self):
         target = {**synthetic_target(2), "id": "event-computed", "canonical_id": "SIM-COMPUTED",
@@ -454,6 +472,86 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
             self.assertEqual(get_preview(db, self.workspace, preview_id)["proposal_id"], proposal_id)
             self.assertEqual(latest_schedule(db, self.workspace)["id"], baseline["id"])
 
+    def test_keeps_annual_windows_without_offering_candidates_when_method_is_missing(self):
+        target_id = synthetic_target(2)["id"]
+        day = date(2027, 1, 1)
+        with session(self.temp.settings.db_path) as db:
+            profile = latest_profile(db, self.workspace)
+            del profile["constraints"]["supported_methods"]
+            profile["identity"]["version"] = "no-measurement-method"
+            save_profile(db, self.workspace, profile)
+        csrf = self.csrf_at("/")
+        status, _, _ = self.request("/actions/survey", {"workspace": self.workspace, "csrf": csrf})
+        self.assertEqual(status, 303)
+        with session(self.temp.settings.db_path) as db:
+            catalog = latest_catalog(db, self.workspace)
+            self.assertEqual(catalog["profile_version"], "no-measurement-method")
+            self.assertIn(day, catalog_target_coverage(catalog)[target_id]["dates"])
+        fields = {"workspace": self.workspace, "csrf": csrf, "catalog": catalog["id"], "target": target_id,
+                  "day": day.isoformat(), "mode": "target"}
+        status, location, _ = self.request("/actions/generate_day_proposals", fields)
+        self.assertEqual(status, 303)
+        with session(self.temp.settings.db_path) as db:
+            self.assertEqual(list_proposals(db, self.workspace, catalog["id"], target_id=target_id), [])
+        self.assertIn("设备未配置测距/测速方式", parse_qs(urlsplit(location).query)["msg"][0])
+
+    def test_legacy_candidate_and_preview_cannot_be_published_without_a_supported_method(self):
+        proposal = self.temp.plan_demo_day()[0]
+        csrf = self.csrf_at("/")
+        action_fields = {"workspace": self.workspace, "csrf": csrf, "proposal_id": proposal["id"]}
+        status, location, _ = self.request("/actions/preview", action_fields)
+        self.assertEqual(status, 303)
+        preview_url = location
+        preview_id = parse_qs(urlsplit(location).query)["preview"][0]
+        with session(self.temp.settings.db_path) as db:
+            schedule_id = latest_schedule(db, self.workspace)["id"]
+            profile = latest_profile(db, self.workspace)
+            del profile["constraints"]["supported_methods"]
+            save_profile(db, self.workspace, profile)
+
+        details = "/?" + urlencode({"workspace": self.workspace, "tab": "proposal", "proposal": proposal["id"]})
+        for url, action in ((details, "preview"), (preview_url, "confirm")):
+            with self.subTest(page=action):
+                status, _, page = self.request(url)
+                self.assertEqual(status, 200)
+                self.assertTrue("设备未配置测距/测速方式" in page)
+                form = next(f for f in _Doc(page).tags("form") if f.attrs.get("action") == f"/actions/{action}")
+                submit = next(n for n in form.walk() if n.tag == "button")
+                self.assertIn("disabled", submit.attrs)
+
+        for action, fields in (("preview", action_fields), ("confirm", {**action_fields, "preview_id": preview_id,
+                                                                        "idempotency_key": "old-preview"})):
+            with self.subTest(action=action):
+                status, location, _ = self.request(f"/actions/{action}", fields)
+                self.assertEqual(status, 303)
+                self.assertIn("设备未配置测距/测速方式", parse_qs(urlsplit(location).query)["msg"][0])
+        with session(self.temp.settings.db_path) as db:
+            self.assertEqual(latest_schedule(db, self.workspace)["id"], schedule_id)
+
+    def test_published_catalog_confirmation_can_retry_without_current_method(self):
+        proposal = self.temp.plan_demo_day()[0]
+        fields = {"workspace": self.workspace, "csrf": self.csrf_at("/")}
+        status, location, _ = self.request("/actions/preview", {**fields, "proposal_id": proposal["id"]})
+        self.assertEqual(status, 303)
+        preview_id = parse_qs(urlsplit(location).query)["preview"][0]
+        confirm = {**fields, "preview_id": preview_id, "idempotency_key": "published-catalog"}
+        status, published, _ = self.request("/actions/confirm", confirm)
+        self.assertEqual(status, 303)
+        version = parse_qs(urlsplit(published).query)["version"]
+        with session(self.temp.settings.db_path) as db:
+            profile = latest_profile(db, self.workspace)
+            del profile["constraints"]["supported_methods"]
+            save_profile(db, self.workspace, profile)
+
+        status, location, _ = self.request("/actions/confirm", confirm)
+        self.assertEqual(status, 303)
+        retried = parse_qs(urlsplit(location).query)
+        self.assertEqual(retried["version"], version)
+        self.assertIn("已打开原版本", retried["msg"][0])
+        with session(self.temp.settings.db_path) as db:
+            self.assertEqual(len(list_schedule_history(db, self.workspace)), 2)
+            self.assertEqual(db.execute("SELECT count(*) FROM decisions").fetchone()[0], 1)
+
     def test_refuses_a_day_without_a_visible_window(self):
         first = date(2027, 1, 1)
         with session(self.temp.settings.db_path) as db:
@@ -526,6 +624,26 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
             saved = latest_profile(db, self.workspace)
             self.assertEqual(saved["station"]["altitude_m"], 0)
             self.assertIs(type(saved["constraints"]["setup_seconds"]), int)
+
+    def test_edit_rejects_invalid_stored_methods_before_reassessment(self):
+        with session(self.temp.settings.db_path) as db:
+            profile = latest_profile(db, self.workspace)
+            profile["constraints"]["supported_methods"] = 42
+            db.execute("UPDATE equipment_profiles SET payload=? WHERE workspace_id=?",
+                       (json.dumps(profile), self.workspace))
+        self.assertEqual(self.request("/?tab=equipment")[0], 200)
+        page = self.request("/?tab=equipment&edit=1")[2]
+        editor = next(f for f in _Doc(page).tags("form") if f.attrs.get("action") == "/actions/update_equipment")
+        values = {n.attrs["name"]: n.attrs.get("value", "") for n in editor.walk() if n.tag == "input"}
+        for submitted in (values, {**values, "frequency_ghz": "10"}):
+            with patch("app.equipment_edit.prepare_workspace_reassessment") as reassess:
+                status, _, page = self.request("/actions/update_equipment", submitted)
+                reassess.assert_not_called()
+            self.assertEqual(status, 422)
+            self.assertIn("supported_methods", page)
+        with session(self.temp.settings.db_path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM equipment_profiles WHERE workspace_id=?",
+                                        (self.workspace,)).fetchone()[0], 1)
 
     def test_unnamed_target_flows_through_event_and_schedule_fragments(self):
         event = load_fixture_events(self.temp.settings.fixture_dir / "events.json")[0]
@@ -1272,6 +1390,7 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
                 coarse_step_s=3600,
                 refine_step_s=60,
                 source="jpl_cad+sbdb",
+                license_text="JPL SSD API 使用政策",
                 data_nature="jpl_cad+sbdb",
                 is_synthetic=False,
             )

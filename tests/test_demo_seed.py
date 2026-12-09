@@ -8,7 +8,8 @@ from pathlib import Path
 
 import tests.support  # noqa: F401
 
-from beamplanner.config import EQUIPMENT_SCHEMA_VERSION, load_settings
+from beamplanner.config import EQUIPMENT_SCHEMA_VERSION
+from tests.support import DEMO_CONFIG, fixture_settings
 from beamplanner.demo import seed_workspace
 from beamplanner.storage import (
     init_db,
@@ -27,7 +28,7 @@ class SeedWithoutEventFixtureTests(unittest.TestCase):
 
     def setUp(self) -> None:
         self.directory = Path(tempfile.mkdtemp(prefix="beamplanner-seed-"))
-        base = load_settings()
+        base = fixture_settings()
         self.settings = replace(
             base,
             db_path=self.directory / "test.db",
@@ -46,7 +47,8 @@ class SeedWithoutEventFixtureTests(unittest.TestCase):
         with session(self.settings.db_path) as connection:
             summary = seed_workspace(
                 connection,
-                self.settings,
+                profile=DEMO_CONFIG.equipment(),
+                fixture_dir=self.settings.fixture_dir,
                 workspace_id=self.workspace,
                 user_id=self.user_id,
                 target_count=4,
@@ -64,9 +66,9 @@ class SeedWithoutEventFixtureTests(unittest.TestCase):
             self.assertIsNotNone(latest_schedule(connection, workspace))
 
     def test_zero_new_targets_keeps_fixture_targets_in_the_survey(self) -> None:
-        settings = replace(self.settings, fixture_dir=load_settings().fixture_dir)
+        settings = replace(self.settings, fixture_dir=fixture_settings().fixture_dir)
         with session(settings.db_path) as connection:
-            summary = seed_workspace(connection, settings, workspace_id=self.workspace,
+            summary = seed_workspace(connection, profile=DEMO_CONFIG.equipment(), fixture_dir=settings.fixture_dir, workspace_id=self.workspace,
                                      user_id=self.user_id, target_count=0)
             catalog = latest_catalog(connection, self.workspace)
         self.assertEqual(summary["backfill_events_added"], 2)
@@ -74,10 +76,10 @@ class SeedWithoutEventFixtureTests(unittest.TestCase):
         self.assertEqual(catalog["target_count"], 2)
 
     def test_seed_rerun_reports_actual_counts_and_the_existing_catalog(self) -> None:
-        settings = replace(self.settings, fixture_dir=load_settings().fixture_dir)
+        settings = replace(self.settings, fixture_dir=fixture_settings().fixture_dir)
         with session(settings.db_path) as connection:
             args = dict(workspace_id=self.workspace, user_id=self.user_id)
-            first = seed_workspace(connection, settings, **args, target_count=8)
+            first = seed_workspace(connection, profile=DEMO_CONFIG.equipment(), fixture_dir=settings.fixture_dir, **args, target_count=8)
             self.assertGreater(first["opportunities"], 0)
             self.assertEqual(first["proposals"], 0)
             self.assertEqual(first["backfill_events_added"], 2)
@@ -87,7 +89,7 @@ class SeedWithoutEventFixtureTests(unittest.TestCase):
             self.assertGreater(len(list_proposals(connection, self.workspace)), 0)
             for with_catalog in (True, False):
                 with self.subTest(with_catalog=with_catalog):
-                    result = seed_workspace(connection, settings, **args, target_count=1, with_catalog=with_catalog)
+                    result = seed_workspace(connection, profile=DEMO_CONFIG.equipment(), fixture_dir=settings.fixture_dir, **args, target_count=1, with_catalog=with_catalog)
                     self.assertEqual(result["targets"], connection.execute("SELECT count(*) FROM targets").fetchone()[0])
                     self.assertGreater(result["targets"], 1)
                     self.assertEqual(result["catalog"], catalog["id"])
@@ -99,7 +101,8 @@ class SeedWithoutEventFixtureTests(unittest.TestCase):
         with session(self.settings.db_path) as connection:
             seed_workspace(
                 connection,
-                self.settings,
+                profile=DEMO_CONFIG.equipment(),
+                fixture_dir=self.settings.fixture_dir,
                 workspace_id=self.workspace,
                 user_id=self.user_id,
                 target_count=4,

@@ -19,9 +19,9 @@ from http.server import ThreadingHTTPServer
 sys.path.insert(0, "src")
 from app.server import BeamHandler, prepare_database
 from beamplanner.auth import create_user
-from beamplanner.config import load_settings
+from beamplanner.config import StartupConfig
 from beamplanner.storage import session
-settings = load_settings()
+settings = StartupConfig(sys.argv[1]).settings()
 prepare_database(settings)
 with session(settings.db_path) as db:
     create_user(db, "station_admin", os.environ["BEAM_TEST_PASSWORD"], role="admin", display_name="平台运维")
@@ -495,10 +495,15 @@ async function checkSize(viewport) {
   const folder = process.argv[2] ? path.resolve(process.argv[2]) : null;
   if (folder) await fs.mkdir(folder, {recursive: true});
   const password = randomBytes(15).toString("hex");
-  const server = spawn(process.env.BEAM_TEST_PYTHON || "python", ["-X", "utf8", "-u", "-c", fixture], {
-    cwd: root, windowsHide: true, env: {...process.env, TMP: run, TEMP: run, BEAM_ENV: "local",
-      BEAM_ACCOUNT_CONTACT: "planning@example.test", BEAM_RECOVERY_CONTACT: "operations@example.test",
-      BEAM_DB_PATH: path.join(run, "fixture.db"), BEAM_TEST_PASSWORD: password},
+  const envFile = path.join(run, "fixture.env");
+  await fs.writeFile(envFile, [
+    "BEAM_HOST=127.0.0.1", "BEAM_PORT=8010", "BEAM_ENV=local", "BEAM_RELEASE_ID=account-test",
+    "BEAM_TARGET_SOURCE=demo", "BEAM_FIXTURE_DIR=data/fixtures",
+    "BEAM_ACCOUNT_CONTACT=planning@example.test", "BEAM_RECOVERY_CONTACT=operations@example.test",
+    `BEAM_DB_PATH=${path.join(run, "fixture.db")}`, "",
+  ].join("\n"));
+  const server = spawn(process.env.BEAM_TEST_PYTHON || "python", ["-X", "utf8", "-u", "-c", fixture, envFile], {
+    cwd: root, windowsHide: true, env: {...process.env, TMP: run, TEMP: run, BEAM_TEST_PASSWORD: password},
     stdio: ["ignore", "pipe", "pipe"],
   });
   let stderr = "";
@@ -520,7 +525,7 @@ async function checkSize(viewport) {
     server.kill();
     await closed;
     // Only remove these fixture files in our exclusively created test directory.
-    for (const name of ["fixture.db", "fixture.db-wal", "fixture.db-shm", "fixture.db-journal"]) {
+    for (const name of ["fixture.env", "fixture.db", "fixture.db-wal", "fixture.db-shm", "fixture.db-journal"]) {
       await fs.rm(path.join(run, name), {force: true});
     }
     await fs.rmdir(run);

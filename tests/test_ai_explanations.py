@@ -441,8 +441,8 @@ class ExplanationEntryTests(unittest.TestCase):
     def handler(self, settings=None):
         return _Handler(settings or self.settings, self.token)
 
-    def form(self, proposal_id, **extra):
-        return {"workspace": self.temp.workspace, "proposal_id": proposal_id, **extra}
+    def explain(self, handler, proposal_id, **extra):
+        handler._handle_explain_proposal(self.temp.user, {"proposal_id": proposal_id, **extra}, self.temp.workspace)
 
     def test_context_exposes_facts_and_empty_state(self):
         handler = BeamHandler.__new__(BeamHandler)
@@ -552,7 +552,7 @@ class ExplanationEntryTests(unittest.TestCase):
             return result
 
         with mock.patch("app.server.ai.explain", side_effect=explain_then_recreate):
-            handler._handle_explain_proposal(self.temp.user, self.form("prop-race"))
+            self.explain(handler, "prop-race")
         self.assertEqual(handler.sent[0], "redirect")
         self.assertIn("方案已更新或已清空", unquote(handler.sent[2]))
         with session(self.temp.settings.db_path) as db:
@@ -566,7 +566,7 @@ class ExplanationEntryTests(unittest.TestCase):
             insert_proposals(db, [stale])
         handler = self.handler()
         with mock.patch("app.server.ai.explain") as call:
-            handler._handle_explain_proposal(self.temp.user, self.form("prop-stale"))
+            self.explain(handler, "prop-stale")
             call.assert_not_called()
         self.assertEqual(handler.sent[0], "redirect")
         self.assertIn("目标轨道已更新", unquote(handler.sent[2]))
@@ -586,7 +586,7 @@ class ExplanationEntryTests(unittest.TestCase):
     def test_unconfigured_does_not_write_a_record(self):
         handler = self.handler(replace(self.settings, llm_endpoint="", llm_api_key="", llm_model=""))
         proposal = self.proposals[0]
-        handler._handle_explain_proposal(self.temp.user, self.form(proposal["id"]))
+        self.explain(handler, proposal["id"])
         self.assertEqual(handler.sent[0], "redirect")
         self.assertIn("未配置模型服务", unquote(handler.sent[2]))
         with session(self.temp.settings.db_path) as db:
@@ -600,13 +600,13 @@ class ExplanationEntryTests(unittest.TestCase):
         handler = self.handler()
         result = {"output": OUTPUT, "usage": {"total_tokens": 100}, "latency_ms": 880}
         with mock.patch("app.server.ai.explain", return_value=result) as call:
-            handler._handle_explain_proposal(self.temp.user, self.form(proposal["id"]))
+            self.explain(handler, proposal["id"])
             self.assertEqual(call.call_count, 1)
             self.assertIn("已生成科学解释", unquote(handler.sent[2]))
-            handler._handle_explain_proposal(self.temp.user, self.form(proposal["id"]))
+            self.explain(handler, proposal["id"])
             self.assertEqual(call.call_count, 1)
             self.assertIn("已载入已保存的解释", unquote(handler.sent[2]))
-            handler._handle_explain_proposal(self.temp.user, self.form(proposal["id"], regenerate="1"))
+            self.explain(handler, proposal["id"], regenerate="1")
             self.assertEqual(call.call_count, 2)
         with session(self.temp.settings.db_path) as db:
             self.assertEqual(db.execute(
@@ -619,7 +619,7 @@ class ExplanationEntryTests(unittest.TestCase):
         handler = self.handler()
         result = {"output": OUTPUT, "usage": {"total_tokens": 100}, "latency_ms": 880}
         with mock.patch("app.server.ai.explain", return_value=result):
-            handler._handle_explain_proposal(self.temp.user, self.form(proposal["id"]))
+            self.explain(handler, proposal["id"])
         with session(self.temp.settings.db_path) as db:
             before = explanation_for_key(db, self.temp.workspace, "proposal", proposal["id"],
                                          ai.PROMPT_VERSION,
@@ -629,7 +629,7 @@ class ExplanationEntryTests(unittest.TestCase):
             previous = before["success"]
             self.assertIsNotNone(previous)
         with mock.patch("app.server.ai.explain", side_effect=ai.ModelError("模型服务不可达：连接被拒绝")):
-            handler._handle_explain_proposal(self.temp.user, self.form(proposal["id"], regenerate="1"))
+            self.explain(handler, proposal["id"], regenerate="1")
         with session(self.temp.settings.db_path) as db:
             state = explanation_for_key(db, self.temp.workspace, "proposal", proposal["id"],
                                         ai.PROMPT_VERSION,

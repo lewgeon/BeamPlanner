@@ -3,7 +3,6 @@ from __future__ import annotations
 import argparse
 import secrets
 import sys
-from dataclasses import replace
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -14,7 +13,7 @@ from beamplanner_status import IDEMPOTENT, READY, UTILITY  # noqa: E402
 from app.render import render_page  # noqa: E402
 from app.server import BeamHandler, COOKIE_NAME  # noqa: E402
 from beamplanner.auth import create_session, create_user  # noqa: E402
-from beamplanner.config import load_settings, project_path  # noqa: E402
+from beamplanner.config import ConfigError, StartupConfig, add_env_file_option  # noqa: E402
 from beamplanner.demo import DEMO_WORKSPACE_ID, seed_workspace, synthetic_target  # noqa: E402
 from beamplanner.events import ingest_fixture_events  # noqa: E402
 from beamplanner.schedule import confirm_preview, preview_proposal  # noqa: E402
@@ -30,18 +29,19 @@ from beamplanner.utils import parse_iso, utcnow  # noqa: E402
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="在独立的新数据库中验证工作台流程")
-    parser.add_argument("--db", required=True)
+    add_env_file_option(parser)
     parser.add_argument("--replay-at", help="指定排程回放时刻（ISO 8601）")
     args = parser.parse_args()
     try:
         replay_at = parse_iso(args.replay_at) if args.replay_at is not None else None
     except ValueError:
         parser.error("--replay-at 需要 ISO 8601 日期时间")
-    settings = load_settings()
-    db_path = project_path(args.db)
-    if db_path.exists() or db_path.resolve() == settings.db_path.resolve():
-        parser.error("--db 需要尚未创建的独立数据库路径")
-    settings = replace(settings, db_path=db_path)
+    try:
+        config = StartupConfig(args.env_file)
+        settings = config.smoke_settings()
+        profile = config.equipment()
+    except ConfigError as exc:
+        parser.error(str(exc))
     if replay_at is not None:
         print("排程回放时刻：", replay_at.isoformat())
     init_db(settings.db_path)
@@ -50,7 +50,8 @@ def main() -> None:
         token, _ = create_session(connection, owner["id"])
         summary = seed_workspace(
             connection,
-            settings,
+            profile=profile,
+            fixture_dir=settings.fixture_dir,
             workspace_id=DEMO_WORKSPACE_ID,
             user_id=owner["id"],
             target_count=8,

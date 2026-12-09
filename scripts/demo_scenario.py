@@ -10,20 +10,20 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from beamplanner.demo import DEMO_DB_PATH, DEMO_WORKSPACE_ID  # noqa: E402
-from beamplanner.storage import session  # noqa: E402
+from beamplanner.config import DEMO_ENV_FILE, ConfigError, StartupConfig, add_env_file_option  # noqa: E402
+from beamplanner.demo import DEMO_WORKSPACE_ID  # noqa: E402
+from beamplanner.storage import session, write_transaction  # noqa: E402
 from demo_scripts import common, inject, scenarios  # noqa: E402
 
 
 def _parser() -> argparse.ArgumentParser:
     shared = argparse.ArgumentParser(add_help=False)
-    shared.add_argument("--db", default=DEMO_DB_PATH, help=f"演示库路径，默认 {DEMO_DB_PATH}")
+    add_env_file_option(shared, default=DEMO_ENV_FILE)
     shared.add_argument("--workspace", default=DEMO_WORKSPACE_ID)
     shared.add_argument("--username", default="owner")
     shared.add_argument("--workspace-name", default=common.DEFAULT_WORKSPACE_NAME)
     shared.add_argument("--display-name", default=common.DEFAULT_DISPLAY_NAME)
     shared.add_argument("--password", default=None)
-    shared.add_argument("--equipment", default=None)
     shared.add_argument("--keep-audit", action="store_true", help="场景切换时保留审计日志")
 
     parser = argparse.ArgumentParser(
@@ -45,10 +45,10 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _skeleton(connection, settings, args):
+def _skeleton(connection, equipment, args):
     return common.ensure_skeleton(
         connection,
-        settings,
+        equipment,
         workspace_id=args.workspace,
         workspace_name=args.workspace_name,
         username=args.username,
@@ -60,8 +60,11 @@ def _skeleton(connection, settings, args):
 def main() -> int:
     args = _parser().parse_args()
     try:
-        settings = common.settings_for(args.db, args.equipment)
-    except ValueError as exc:
+        config = StartupConfig(args.env_file)
+        config.target_source(expected="demo")
+        db_path = config.database(purpose="demo")
+        equipment = config.equipment() if args.command in {"empty", "full"} else None
+    except ConfigError as exc:
         print(f"拒绝执行：{exc}")
         return 1
 
@@ -69,20 +72,20 @@ def main() -> int:
         print("当前演示库不支持实时数据。")
         return 1
 
-    if args.command == "inject" and not settings.db_path.is_file():
+    if args.command == "inject" and not db_path.is_file():
         print("演示库尚未准备。请先用 empty 或 full 建立场景。")
         return 1
 
     try:
         if args.command == "status":
-            if not settings.db_path.exists():
-                print(f"数据库不存在：{settings.db_path}")
+            if not db_path.exists():
+                print(f"数据库不存在：{db_path}")
                 return 0
-            with session(settings.db_path) as connection:
-                common.print_status(settings, connection, args.workspace)
+            with session(db_path) as connection:
+                common.print_status(db_path, connection, args.workspace)
             return 0
 
-        with common.open_demo(settings) as connection:
+        with common.open_demo(db_path) as connection:
             if args.command == "inject":
                 workspace, profile = common.prepared_workspace(connection, args.workspace, args.username)
                 payload = inject.inject(
@@ -95,21 +98,21 @@ def main() -> int:
                     coarse_step=args.coarse_step,
                     refine_step=args.refine_step,
                 )
-                inject.print_result(settings, args.workspace, workspace["name"], payload)
+                inject.print_result(db_path, args.workspace, workspace["name"], payload)
                 return 0
 
-            common.reset_business_data(connection, args.workspace, keep_audit=args.keep_audit)
-            skeleton = _skeleton(connection, settings, args)
-            if args.command == "full":
-                scenarios.full(
-                    connection,
-
-                    args.workspace,
-                    skeleton["profile"],
-                    target_count=args.targets,
-                    per_month=args.per_month,
-                )
-            common.print_status(settings, connection, args.workspace)
+            with write_transaction(connection):
+                common.reset_business_data(connection, args.workspace, keep_audit=args.keep_audit)
+                skeleton = _skeleton(connection, equipment, args)
+                if args.command == "full":
+                    scenarios.full(
+                        connection,
+                        args.workspace,
+                        skeleton["profile"],
+                        target_count=args.targets,
+                        per_month=args.per_month,
+                    )
+            common.print_status(db_path, connection, args.workspace)
             common.print_owner(skeleton, args.username)
     except (OSError, ValueError, KeyError, sqlite3.Error) as exc:
         print(f"演示场景失败：{exc}")

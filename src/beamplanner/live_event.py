@@ -40,6 +40,12 @@ def parse_event_timestamp(value: Any, field: str) -> datetime:
         raise ValueError(f"事件字段 {field} 需要带时区的 ISO 日期时间") from exc
 
 
+def parse_event_license(value: object) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("请填写事件许可（license）")
+    return value
+
+
 def parse_event_search(value: Any) -> EventSearch:
     if not isinstance(value, dict):
         raise ValueError("事件搜索区间（search）需要对象")
@@ -266,16 +272,20 @@ def event_window_evidence(proposal: dict[str, Any]) -> dict[str, Any] | None:
 
 def build_event_from_target(target: dict[str, Any], start: str, end: str, *,
                             coarse_step_s: int, refine_step_s: int,
-                            source: str = "virtual-demo",
-                            license_text: str = "团队合成虚拟目标",
-                            notes: str = "合成二体星历演示目标",
-                            data_nature: str = "simulation",
+                            source: str | None = None,
+                            license_text: str | None = None,
+                            notes: str | None = None,
+                            data_nature: str | None = None,
                             is_synthetic: bool = True) -> dict[str, Any]:
-    """组装事件，本站窗口由事件入库流程计算；真实来源通过参数覆盖标记。"""
+    """组装事件；本站窗口由事件入库流程计算。"""
     if not target.get("id"):
         raise ValueError("目标缺少 id")
-    now = iso(utcnow())
-    return {
+    if is_synthetic:
+        source = "virtual-demo" if source is None else source
+        license_text = "团队合成虚拟目标" if license_text is None else license_text
+        notes = "合成二体星历演示目标" if notes is None else notes
+        data_nature = "simulation" if data_nature is None else data_nature
+    event = {
         "key": f"virtual-{target['id']}" if is_synthetic else f"jpl-{target['id']}",
         "event_type": "new_discovery",
         "event_version": 1,
@@ -287,10 +297,13 @@ def build_event_from_target(target: dict[str, Any], start: str, end: str, *,
             "coarse_step_s": coarse_step_s,
             "refine_step_s": refine_step_s,
         },
-        "discovered_at": now,
-        "published_at": now,
-        "fetched_at": now,
-        "license": license_text,
-        "notes": notes,
-        "data_nature": data_nature,
+        "license": parse_event_license(license_text),
     }
+    if notes is not None:
+        event["notes"] = notes
+    if data_nature is not None:
+        event["data_nature"] = data_nature
+    if is_synthetic:
+        now = iso(utcnow())
+        event.update(discovered_at=now, published_at=now, fetched_at=now)
+    return event

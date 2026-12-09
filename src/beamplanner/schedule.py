@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Callable
 
 from beamplanner_status import (
     ALREADY_SCHEDULED,
@@ -353,6 +353,7 @@ def confirm_preview(
     actor: str,
     note: str = "",
     now: datetime | None = None,
+    validate_proposal: Callable[[dict[str, Any] | None], None] | None = None,
 ) -> dict[str, Any]:
     # Keep the proposal, preview and base-version checks in the publication transaction.
     if not connection.in_transaction:
@@ -374,6 +375,8 @@ def confirm_preview(
     if preview["status"] != READY or not preview["validation"].get("ok"):
         raise ValueError("预览未通过独立校验，不能发布")
     current_proposal = get_proposal(connection, workspace_id, preview["proposal_id"])
+    if validate_proposal is not None:
+        validate_proposal(current_proposal)
     if current_proposal and current_proposal.get("status") == SUPERSEDED:
         raise ValueError("预览中的方案已被轨道更新替代，请打开最新方案重新预览")
     if current_proposal and current_proposal.get("status") == PROFILE_CHANGED:

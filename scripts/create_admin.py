@@ -11,7 +11,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from beamplanner_status import ACTIVE, DISABLED  # noqa: E402
 from beamplanner.auth import create_user, get_user_by_username, set_user_status  # noqa: E402
-from beamplanner.config import load_settings, project_path  # noqa: E402
+from beamplanner.config import ConfigError, StartupConfig, add_env_file_option  # noqa: E402
 from beamplanner.storage import audit, init_db, session  # noqa: E402
 
 
@@ -21,15 +21,14 @@ def main() -> int:
     parser.add_argument("--password", default=None)
     parser.add_argument("--display-name", default=None)
     parser.add_argument("--set-status", choices=(ACTIVE, DISABLED), help="启用或停用已有管理员")
-    parser.add_argument("--db", default=None)
+    add_env_file_option(parser)
     args = parser.parse_args()
     if args.set_status and (args.password is not None or args.display_name is not None):
         parser.error("--set-status 仅更新状态，不能同时指定密码或显示名")
-    if args.db is not None and not args.db.strip():
-        parser.error("--db 需要数据库路径")
-
-    settings = load_settings()
-    db_path = settings.db_path if args.db is None else project_path(args.db)
+    try:
+        db_path = StartupConfig(args.env_file).database()
+    except ConfigError as exc:
+        parser.error(str(exc))
     init_db(db_path)
     try:
         with session(db_path) as connection:

@@ -5,6 +5,7 @@ from typing import Any
 
 from beamplanner import storage
 from beamplanner.catalog import REAL_MODEL_LABEL, RCS_PROXY_LABEL, catalog_target_is_current, catalog_window_trace
+from beamplanner.models import RANGE_RATE_METHOD, supports_observation_method
 from beamplanner.target_library import equipment_distance, get_library_target, library_details, library_state, snapshot_sources
 
 
@@ -38,22 +39,20 @@ def proposal_target(connection: Any, proposal: dict[str, Any]) -> dict[str, Any]
     return storage.get_target(connection, proposal["target_id"])
 
 
-def catalog_mismatch(catalog: dict[str, Any], profile: dict[str, Any] | None, source: str) -> str:
-    saved_source = catalog["coverage"].get("target_source")
-    if saved_source is None and all(window.get("is_synthetic") is not False for window in catalog["opportunities"]):
-        # Published demo catalogs predate the source field and only contain synthetic windows.
-        saved_source = "demo"
-    if source != saved_source:
+def catalog_planning_error(catalog: dict[str, Any], profile: dict[str, Any] | None, source: str) -> str:
+    if source != storage.catalog_source(catalog):
         return "目录的数据来源与当前模式不匹配，请重新生成匹配的目录。"
     if profile is None or (profile["identity"]["id"], profile["identity"]["version"]) != (
         catalog["equipment_profile_id"], catalog["profile_version"],
     ):
         return "设备配置已更新，请生成新目录后再规划。"
+    if not supports_observation_method(profile, RANGE_RATE_METHOD):
+        return "设备未配置测距/测速方式。"
     return ""
 
 
-def require_current_catalog(catalog: dict[str, Any], profile: dict[str, Any] | None, source: str) -> None:
-    if message := catalog_mismatch(catalog, profile, source):
+def require_plannable_catalog(catalog: dict[str, Any], profile: dict[str, Any] | None, source: str) -> None:
+    if message := catalog_planning_error(catalog, profile, source):
         raise ValueError(message)
 
 
@@ -74,10 +73,21 @@ def require_catalog_proposal(connection: Any, workspace: str, profile: dict[str,
     if proposal is None or proposal["catalog_version_id"] is None:
         return
     catalog = storage.get_catalog(connection, workspace, proposal["catalog_version_id"])
+    if message := catalog_proposal_error(connection, catalog, profile, source, proposal):
+        raise ValueError(message)
+
+
+def catalog_proposal_error(connection: Any, catalog: dict[str, Any] | None, profile: dict[str, Any] | None,
+                           source: str, proposal: dict[str, Any]) -> str:
     if catalog is None:
-        raise ValueError("方案的年度目录不可用，请重新生成目录。")
-    require_current_catalog(catalog, profile, source)
-    require_catalog_target(catalog, catalog_target(connection, proposal["target_id"], catalog), source)
+        return "方案的年度目录不可用，请重新生成目录。"
+    if message := catalog_planning_error(catalog, profile, source):
+        return message
+    try:
+        require_catalog_target(catalog, catalog_target(connection, proposal["target_id"], catalog), source)
+    except ValueError as exc:
+        return str(exc)
+    return ""
 
 
 def library_context(connection: Any, workspace: str, profile: dict[str, Any] | None,
@@ -86,6 +96,7 @@ def library_context(connection: Any, workspace: str, profile: dict[str, Any] | N
     state = library_state(connection) if real else None
     details = library_details(connection) if real else {}
     catalog = storage.latest_real_catalog(connection, workspace, profile) if real and profile is not None else None
+    has_method = profile is not None and supports_observation_method(profile, RANGE_RATE_METHOD)
     requested_target = query.get("library_target", [""])[0]
     selected_status = query.get("library_status", [""])[0]
     search = query.get("library_q", [""])[0].strip()
@@ -111,6 +122,8 @@ def library_context(connection: Any, workspace: str, profile: dict[str, Any] | N
         assessment = None
         if catalog is not None and catalog_target_is_current(catalog, target):
             assessment = catalog["coverage"]["target_assessments"].get(target_id)
+            if assessment is not None and not has_method and assessment["status"] != "no_geometry":
+                assessment = {"status": "geometry_only", "reason": "method_not_configured", "days": {}}
         reason = ""
         if assessment is not None:
             status, reason = assessment["status"], assessment["reason"]

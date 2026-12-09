@@ -296,6 +296,7 @@ def _decision(ctx: Mapping[str, Any], proposal: Mapping[str, Any], workspace: st
     status = proposal.get("status")
     outdated = status in {SUPERSEDED, PROFILE_CHANGED, RESCHEDULED, WITHDRAWN}
     time_error = ctx.get("proposal_time_error")
+    planning_error = ctx.get("proposal_planning_error")
     schedule_state, schedule_reason = ctx.get("proposal_schedule_status", ("", ""))
     if scheduled:
         help_text = "该方案已在当前日程中。"
@@ -307,6 +308,8 @@ def _decision(ctx: Mapping[str, Any], proposal: Mapping[str, Any], workspace: st
         help_text = "日程已变更，该候选已被新时段候选替代，请重新规划。"
     elif status == WITHDRAWN:
         help_text = "新日程已占满该候选的观测窗口，该候选不能继续提交。"
+    elif planning_error:
+        help_text = planning_error
     elif time_error:
         help_text = time_error
     elif schedule_state in {"blocked", "adjustment"}:
@@ -318,7 +321,8 @@ def _decision(ctx: Mapping[str, Any], proposal: Mapping[str, Any], workspace: st
     preview_form = form(
         "/actions/preview", csrf_field(ctx.get("csrf") or "")
         + hidden_fields({"workspace": workspace, "proposal_id": proposal.get("id"), **proposal_return_fields(ctx)})
-        + button("生成日程变更预览", disabled=scheduled or outdated or bool(time_error) or schedule_state == "blocked"),
+        + button("生成日程变更预览", disabled=scheduled or outdated or bool(planning_error or time_error)
+                 or schedule_state == "blocked"),
     )
     cost = mapping_value(proposal.get("cost"))
     return (

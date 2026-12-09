@@ -17,6 +17,7 @@ REASONS = {
     "no_window": "本年度扫描未找到几何窗口，后续年份待算。",
     "needs_catalog": "当前工作区尚无此目标的匹配评估。",
     "cad_only": "已保存 CAD 基础档案，等待补取 SBDB 轨道。",
+    "method_not_configured": "设备未配置测距/测速方式。",
     "window_too_short": "窗口时长不足，无法容纳设备准备和任一支持的积分时长。",
     "sbdb_failed": "SBDB 档案获取失败，请管理员续跑初始化批次。",
     "sbdb_missing": "SBDB 未提供可用的目标轨道。",

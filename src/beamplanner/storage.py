@@ -921,14 +921,28 @@ def latest_catalog(connection: sqlite3.Connection, workspace_id: str) -> dict[st
     return _catalog_row(row) if row else None
 
 
+def catalog_source(catalog: dict[str, Any]) -> str | None:
+    coverage = catalog["coverage"]
+    if "target_source" in coverage:
+        return coverage["target_source"]
+    windows = catalog["opportunities"]
+    if windows and all(window.get("is_synthetic") is True for window in windows):
+        return "demo"
+    return None
+
+
 def latest_catalog_for_source(connection: sqlite3.Connection, workspace_id: str, source: str) -> dict[str, Any] | None:
     stored_source = "CASE WHEN json_valid(coverage) THEN json_extract(coverage, '$.target_source') END"
-    row = connection.execute(
+    rows = connection.execute(
         f"SELECT * FROM catalog_versions WHERE workspace_id=? AND ({stored_source}=? "
-        f"OR (?='demo' AND {stored_source} IS NULL)) ORDER BY generated_at DESC, rowid DESC LIMIT 1",
+        f"OR (?='demo' AND {stored_source} IS NULL)) ORDER BY generated_at DESC, rowid DESC",
         (workspace_id, source, source),
-    ).fetchone()
-    return _catalog_row(row) if row is not None else None
+    )
+    for row in rows:
+        catalog = _catalog_row(row)
+        if catalog_source(catalog) == source:
+            return catalog
+    return None
 
 
 def latest_real_catalog(connection: sqlite3.Connection, workspace_id: str,

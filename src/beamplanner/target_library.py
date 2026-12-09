@@ -42,8 +42,13 @@ class ImportRequest:
 
 
 def library_state(connection: Any) -> dict[str, Any] | None:
-    row = connection.execute("SELECT value FROM meta WHERE key = ?", (STATE_KEY,)).fetchone()
-    return None if row is None else json.loads(row["value"])
+    row = connection.execute(
+        "SELECT value, (SELECT COUNT(*) FROM target_library_details WHERE sbdb_snapshot_id IS NOT NULL) "
+        "AS sbdb_ready_count FROM meta WHERE key = ?", (STATE_KEY,),
+    ).fetchone()
+    if row is None:
+        return None
+    return {**json.loads(row["value"]), "sbdb_ready_count": row["sbdb_ready_count"]}
 
 
 def _save_state(connection: Any, state: dict[str, Any]) -> None:
@@ -107,7 +112,8 @@ def prepare_batch(connection: Any | None, request: ImportRequest, *, today: date
         "dist_max_au": distance, "threshold_source": threshold_source,
         "cad_year_start": start.isoformat(), "cad_year_end": end.isoformat(), "evaluate_limit": sample_size,
         "cad_snapshot_sha256": None, "cad_event_count": 0, "unique_target_count": 0,
-        "selected_target_count": 0, "sbdb_ready_count": 0, "selected_designations": [],
+        "selected_target_count": 0, "sbdb_ready_count": previous["sbdb_ready_count"] if previous is not None else 0,
+        "selected_designations": [],
         "completed_designations": [], "failed_designations": {}, "zero_result_designations": [],
         "cad_query_empty": False, "cad_error": None,
         "cad_elapsed_s": 0.0, "sbdb_elapsed_s": 0.0,
@@ -181,7 +187,7 @@ def _fetch_cad(connection: Any, state: dict[str, Any]) -> None:
         selected = [row["designation"] for row in candidates[:remaining]]
         state.update(status="partial", cad_error=None, cad_snapshot_sha256=digest, cad_query_empty=count == 0,
                      cad_event_count=count, unique_target_count=len(rows),
-                     selected_designations=selected, selected_target_count=len(selected))
+                     selected_designations=selected, selected_target_count=len(selected), sbdb_ready_count=len(ready))
         state["cad_elapsed_s"] += time.perf_counter() - started
         _save_state(connection, state)
 

@@ -7,7 +7,7 @@ from typing import Any
 
 from beamplanner_status import INSUFFICIENT, KNOWN, PUBLISHED, QUALIFIED
 from .ephemeris import coarse_windows_for_targets, refine_windows
-from .models import Window
+from .models import Window, supports_observation_method
 from .proposals import build_proposal, integration_fits, integration_start, setup_plan, target_input_fingerprint
 from .quality import assess_radar, prepare_physical
 from .utility import prepare_policy
@@ -116,6 +116,8 @@ def build_day_proposals(
     source_refs = catalog["coverage"].get("target_sources", {}).get(target["id"])
     real_catalog = catalog["coverage"].get("target_source") == "real"
     for source_id, window in day_refined_windows(catalog, profile, target, day):
+        if not supports_observation_method(profile, window.method):
+            continue
         trace = _catalog_window_trace(source_id, window)
         trace["day"] = day.isoformat()
         trace["schedule_version_id"] = schedule_version_id
@@ -169,6 +171,8 @@ def _reference_assessment(catalog: dict[str, Any], profile: dict[str, Any],
         qualified = set()
         for _, window in day_refined_windows(catalog, profile, target, day):
             saw_window = True
+            if not supports_observation_method(profile, window.method):
+                return {"status": "geometry_only", "reason": "method_not_configured", "days": {}}
             if not physical.usable_for_event:
                 return {"status": "geometry_only", "reason": "missing_physical", "days": {}}
             for duration in DURATIONS_S:
