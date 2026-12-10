@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import time
 import uuid
+from dataclasses import replace
 from datetime import date, datetime, time as clock_time, timedelta, timezone
-from typing import Any
+from typing import Any, Iterable, Sequence
 
 from beamplanner_status import INSUFFICIENT, KNOWN, PUBLISHED, QUALIFIED
-from .ephemeris import coarse_windows_for_targets, refine_windows
+from .ephemeris import coarse_windows_for_targets, refine_window_bounds, refine_windows
 from .models import Window, supports_observation_method
 from .proposals import build_proposal, integration_fits, integration_start, setup_plan, target_input_fingerprint
 from .quality import assess_radar, prepare_physical
@@ -15,6 +16,8 @@ from .utils import iso, json_dumps, parse_iso, sha256_text, stable_id, utcnow
 
 
 CATALOG_WINDOW_EVIDENCE = "catalog_window"
+CATALOG_WINDOW_RULE = "refined_boundaries"
+MAX_REFINEMENT_STEP_S = 60
 REFERENCE_DURATION_S = 900
 DURATIONS_S = (300, REFERENCE_DURATION_S, 1800)
 REAL_MODEL_LABEL = "基于真实轨道数据的模型估算"
@@ -70,9 +73,9 @@ def day_refined_windows(
     target: dict[str, Any],
     day: date,
 ) -> list[tuple[str, Window]]:
-    """返回目标当天相交粗窗细化后的连续可见区段。
+    """返回目标当天各目录窗口内的连续可见区段。
 
-    日期图与当天候选共用这一入口，年度目录仍只存小时级粗窗。
+    年度窗口边界已细化时限定在该窗口内，旧粗窗允许重新搜索相邻边界。
     """
     day_start, day_end = utc_day_bounds(day)
     coverage = catalog["coverage"]
@@ -88,7 +91,8 @@ def day_refined_windows(
             continue
         bounded = Window(lo, hi, source["max_elevation_deg"], source["min_range_au"],
                          source["coarse_step_s"], method=source["method"], quality=source["quality"])
-        for window in refine_windows(bounded, target, profile, start, end, coverage["refine_step_s"]):
+        search_start, search_end = (lo, hi) if source.get("refined_step_s") is not None else (start, end)
+        for window in refine_windows(bounded, target, profile, search_start, search_end, coverage["refine_step_s"]):
             refined.append((source["opportunity_id"], window))
     return refined
 
@@ -102,11 +106,15 @@ def build_day_proposals(
     now: datetime,
     schedule: dict[str, Any] | None = None,
     exclude: set[tuple[str, int]] = frozenset(),
+    durations_s: Iterable[int] = DURATIONS_S,
+    windows: Sequence[tuple[str, Window]] | None = None,
+    include_unqualified: bool = False,
 ) -> list[dict[str, Any]]:
     """Evaluate the part of each source window that intersects the selected UTC day.
 
     schedule 是生成时使用的最新已发布日程；为 None 表示还没有日程。exclude
     列出已发布候选的 (window_id, duration_s)，这些组合保持原时段、不重新生成。
+    推荐试算可保留真实目标的未达标结果，用于解释差距或资料缺项。
     """
     schedule_items = schedule["items"] if schedule is not None else []
     schedule_version_id = schedule["id"] if schedule is not None else None
@@ -115,7 +123,10 @@ def build_day_proposals(
     policy = prepare_policy(profile.get("policy"))
     source_refs = catalog["coverage"].get("target_sources", {}).get(target["id"])
     real_catalog = catalog["coverage"].get("target_source") == "real"
-    for source_id, window in day_refined_windows(catalog, profile, target, day):
+    durations = tuple(durations_s)
+    if windows is None:
+        windows = day_refined_windows(catalog, profile, target, day)
+    for source_id, window in windows:
         if not supports_observation_method(profile, window.method):
             continue
         trace = _catalog_window_trace(source_id, window)
@@ -124,7 +135,7 @@ def build_day_proposals(
         if source_refs is not None:
             trace["source_refs"] = source_refs
         window_id = trace["refined_window"]["window_id"]
-        for duration in DURATIONS_S:
+        for duration in durations:
             if (window_id, duration) in exclude:
                 continue
             proposal = build_proposal(
@@ -132,7 +143,7 @@ def build_day_proposals(
                 physical=physical, policy=policy, duration_s=duration, catalog_version_id=catalog["id"],
                 now=now, schedule_items=schedule_items,
             )
-            if proposal and (not real_catalog or proposal["quality"]["status"] == QUALIFIED):
+            if proposal and (include_unqualified or not real_catalog or proposal["quality"]["status"] == QUALIFIED):
                 proposal["id"] = stable_id(
                     "prop", catalog["id"], day.isoformat(), window_id, duration, proposal["start_utc"])
                 proposal["opportunity_id"] = source_id
@@ -264,6 +275,7 @@ def build_catalog(
     target_sources: dict[str, dict[str, int]] | None = None,
 ) -> dict[str, Any]:
     started = time.perf_counter()
+    refine_step_s = min(refine_step_s, MAX_REFINEMENT_STEP_S)
     policy = prepare_policy(profile.get("policy"))
     policy_version = policy.version
     opportunities: list[dict[str, Any]] = []
@@ -273,9 +285,14 @@ def build_catalog(
     range_start = start.astimezone(timezone.utc).isoformat()
     range_end = end.astimezone(timezone.utc).isoformat()
     all_windows = coarse_windows_for_targets(targets, profile, start, end, coarse_step_s)
-    for target, windows in zip(targets, all_windows):
+    for target, coarse_windows in zip(targets, all_windows):
+        windows = []
+        for window in coarse_windows:
+            lo, hi = refine_window_bounds(window, target, profile, start, end, refine_step_s)
+            if lo < hi:
+                windows.append(replace(window, start=lo, end=hi, refined_step_s=refine_step_s))
         if not windows:
-            failures.append({"target_id": target["id"], "target_name": target["name"], "reason": "年度粗筛无可见窗口"})
+            failures.append({"target_id": target["id"], "target_name": target["name"], "reason": "年度扫描无可见窗口"})
             continue
         visible_targets += 1
         opportunities.extend(_opportunity(target, window) for window in windows)
@@ -296,6 +313,7 @@ def build_catalog(
         "end": range_end,
         "coarse_step_s": coarse_step_s,
         "refine_step_s": refine_step_s,
+        "window_rule": CATALOG_WINDOW_RULE,
         "policy_version": policy_version,
     }
     input_hash = sha256_text(json_dumps(input_payload))
@@ -318,6 +336,7 @@ def build_catalog(
             "range_end": range_end,
             "coarse_step_s": coarse_step_s,
             "refine_step_s": refine_step_s,
+            "window_rule": CATALOG_WINDOW_RULE,
             "target_revisions": {target["id"]: _target_revision(target) for target in targets},
             "evaluated_targets": len(targets),
             "visible_targets": visible_targets,

@@ -317,6 +317,11 @@ def init_db(path: Path | str) -> None:
             if flag not in columns:
                 connection.execute(f"ALTER TABLE users ADD COLUMN {flag} INTEGER NOT NULL DEFAULT 0")
         proposal_columns = {row["name"] for row in connection.execute("PRAGMA table_info(proposals)")}
+        # 早期方案只记录积分时段。沿用 v0.4.12 首次引入准备字段时的迁移口径。
+        if "setup_seconds" not in proposal_columns:
+            connection.execute("ALTER TABLE proposals ADD COLUMN setup_seconds INTEGER NOT NULL DEFAULT 0")
+        if "setup_scope" not in proposal_columns:
+            connection.execute("ALTER TABLE proposals ADD COLUMN setup_scope TEXT NOT NULL DEFAULT 'window'")
         if "target_orbit_version" not in proposal_columns:
             connection.execute("ALTER TABLE proposals ADD COLUMN target_orbit_version TEXT")
         if "target_snapshot_id" not in proposal_columns:

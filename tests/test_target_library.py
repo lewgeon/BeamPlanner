@@ -21,10 +21,11 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from tests.http_forms import FormClient
 from tests.support import PLANNING_FIXTURE_TIME, ROOT, TempV2, write_config
 from tests.test_real_acceptance import _load
+from tests.test_ui_workbench import _Doc
 from app.server import BeamHandler
 from beamplanner.catalog import build_catalog, catalog_target_coverage, catalog_window_trace
 from beamplanner.config import DEMO_DB_DIR, StartupConfig
-from beamplanner.demo import synthetic_target
+from beamplanner.demo import seed_targets, synthetic_target
 from beamplanner.events import ingest_event
 from beamplanner.live_event import build_event_from_target
 from beamplanner.sources import parse_sbdb_target
@@ -350,6 +351,19 @@ class TargetLibraryHTTPTests(FormClient, unittest.TestCase):
         self.assertEqual(status, 303)
         return location, self.request(location)[2]
 
+    def test_target_library_page_jump_keeps_filters_and_reports_page_count(self):
+        self.server.RequestHandlerClass.settings = replace(self.temp.settings, target_source="demo")
+        with session(self.temp.settings.db_path) as db:
+            seed_targets(db, 61)
+        status, _, page = self.request("/?library=1&library_status=demo&library_page=2")
+        self.assertEqual(status, 200)
+        self.assertIn("第 2 / 3 页", page)
+        self.assertIn('name="library_page" min="1" max="3" value="2"', page)
+        self.assertIn('name="library_status" value="demo"', page)
+        status, _, last_page = self.request("/?library=1&library_status=demo&library_page=999")
+        self.assertEqual(status, 200)
+        self.assertIn("第 3 / 3 页", last_page)
+
     def test_real_sample_command_imports_only_source_timestamps(self):
         path = write_config(self.temp.directory / "real.env", BEAM_DB_PATH=self.temp.settings.db_path)
         args = ["ingest_real_sample.py", "--env-file", str(path), "--workspace", self.workspace,
@@ -456,7 +470,10 @@ class TargetLibraryHTTPTests(FormClient, unittest.TestCase):
             self.assertEqual(get_target(db, ids["7341"])["orbit_version"], "jpl-event-update")
         blocked = lambda designation: "/?" + urlencode({"library": 1, "library_target": ids[designation]})
         self.assertIn("未评估", self.request(blocked("7341"))[2])
-        self._submit("survey")
+        self.assertIn("生成本站评估", self.request("/?library=1")[2])
+        survey_url, survey_page = self._submit("survey", library="1")
+        self.assertEqual(parse_qs(urlsplit(survey_url).query)["library"], ["1"])
+        self.assertIn("本站已评估", survey_page)
         with session(self.temp.settings.db_path) as db:
             catalog = latest_catalog(db, self.workspace)
             assessments = catalog["coverage"]["target_assessments"]
@@ -488,11 +505,34 @@ class TargetLibraryHTTPTests(FormClient, unittest.TestCase):
         status, _, payload = self.request(snapshot_path)
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(payload), _load("sbdb_7341.json"))
+        recommendation_query = {"catalog": catalog["id"], "recommend": "target", "recommend_target": ids["7341"],
+                                "recommend_start": day, "recommend_end": day, "search_recommendations": "1"}
+        recommendation_path = "/?" + urlencode(recommendation_query)
+        status, _, recommendation_page = self.request(recommendation_path)
+        self.assertEqual(status, 200)
+        recommendation_form = next(form for form in _Doc(recommendation_page).tags("form")
+                                   if form.attrs.get("action") == "/actions/open_recommendation")
+        fields = {node.attrs["name"]: node.attrs.get("value", "")
+                  for node in recommendation_form.walk() if node.tag == "input"}
+        recommendation_url, recommendation_detail = self._submit("open_recommendation", **{
+            key: value for key, value in fields.items() if key not in {"csrf", "workspace"}
+        })
+        self.assertIn("基于真实轨道数据的模型估算", recommendation_detail)
+        recommendation_id = parse_qs(urlsplit(recommendation_url).query)["proposal"][0]
+        with session(self.temp.settings.db_path) as db:
+            current = list_proposals(db, self.workspace, catalog["id"])
+            saved = next(item for item in current if item["id"] == recommendation_id)
+            self.assertEqual(saved["target_orbit_version"], original["orbit_version"])
+            self.assertEqual(saved["quality"]["status"], "qualified")
+            self.assertEqual(catalog_window_trace(saved)["source_refs"], trace["source_refs"])
+        recommendation_preview, _ = self._submit("preview", proposal_id=recommendation_id)
+        self.assertIn("preview", parse_qs(urlsplit(recommendation_preview).query))
         preview_url, _ = self._submit("preview", proposal_id=proposal["id"])
         preview_id = parse_qs(urlsplit(preview_url).query)["preview"][0]
         handler = self.server.RequestHandlerClass
         handler.settings = replace(handler.settings, target_source="demo")
         self.assertEqual(self.request("/?" + urlencode({"catalog": catalog["id"]}))[0], 200)
+        self.assertIn("数据来源与当前模式不匹配", self.request(recommendation_path)[2])
         for action, fields in (
             ("generate_day_proposals", {**expected, "day": day}),
             ("preview", {"proposal_id": proposal["id"]}),
@@ -502,8 +542,8 @@ class TargetLibraryHTTPTests(FormClient, unittest.TestCase):
                 self.assertIn("数据来源与当前模式不匹配", self._submit(action, **fields)[1])
         with session(self.temp.settings.db_path) as db:
             self.assertEqual(latest_schedule(db, self.workspace)["id"], original_schedule)
-            self.assertEqual([item["id"] for item in list_proposals(db, self.workspace, catalog["id"])],
-                             [item["id"] for item in candidates])
+            self.assertEqual({item["id"] for item in list_proposals(db, self.workspace, catalog["id"])},
+                             {item["id"] for item in candidates} | {recommendation_id})
         handler.settings = replace(handler.settings, target_source="real")
         self._submit("confirm", preview_id=preview_id, idempotency_key="real-publish")
         with session(self.temp.settings.db_path) as db:

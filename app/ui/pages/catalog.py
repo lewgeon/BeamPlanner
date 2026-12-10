@@ -13,6 +13,7 @@ from ..components import button, csrf_field, empty_state, form, hidden_fields, p
 from ..format import MISSING, esc, fmt_num, fmt_text, fmt_utc, mapping_value, parse_iso_utc, target_label, utc_interval
 from ..nav import page_url
 from ..planning import panel, query_url, with_background
+from .recommendations import render_recommendations
 from .schedule import proposal_agenda
 from .target_library import render as render_target_library
 
@@ -274,13 +275,14 @@ def _target_browser(ctx: Mapping[str, Any], params: Mapping[str, Any], span: tup
         last = min((end - timedelta(microseconds=1)).date(), span[1])
         scheduled.update(first + timedelta(days=offset) for offset in range((last - first).days + 1))
     rows = []
-    for item in selected:
+    rows_for_date = day is not None and day_windows is not None
+    for item in day_windows if rows_for_date else selected:
         covered = _segments([item], *span)
         actions = "<br>".join(_plan_button(target, day, "规划该日" if len(covered) == 1 else f"规划 {day:%m-%d}",
                                            f"规划 {day} 的 {names[target]}") for day in covered
                               if _planning_allowed(ctx, target, day))
         rows.append(f'<tr>{td(_window_period(item), mono=True)}<td>{actions}</td></tr>')
-    listing = table((("粗筛窗口（UTC）", "left"), ("方案", "right")), "".join(rows))
+    listing = table((("可见窗口（UTC）", "left"), ("方案", "right")), "".join(rows))
     listing = f'<div class="workbench-readout cat-window-table">{listing}</div>'
     if len(rows) > 15 and len(dates) == duration:
         opened = ' open' if params["day"] else ''
@@ -288,7 +290,7 @@ def _target_browser(ctx: Mapping[str, Any], params: Mapping[str, Any], span: tup
                    '<summary><span class="cat-window-expand">展开日内窗口</span>'
                    f'<span class="cat-window-collapse">收起日内窗口</span></summary>{listing}</details>')
     no_window = ('<p class="cat-coverage-note">所选日期没有可见窗口。</p>'
-                 if ctx.get("day") and ctx["day"] not in dates else '')
+                 if day and (day not in dates or rows_for_date and not day_windows) else '')
     return (
         f'<div class="cat-target-layout">{sidebar}<section class="cat-panel"><h2>{esc(names[target])}</h2>'
         f'<div class="cat-target-coverage">{_coverage_summary(dates, duration)}{no_window}</div>'
@@ -400,7 +402,7 @@ def _year_panel(ctx: Mapping[str, Any], span: tuple[date, date] | None, months: 
         '<header class="cat-chart-head"><h2 id="cat-year-title">站址可见日期</h2>'
         f'<span class="cat-date-range">{date_label} <b>UTC</b></span></header>'
         '<div class="cat-stats">'
-        f'<div><strong>{fmt_text(catalog.get("opportunity_count"))}</strong><span>粗筛窗口</span></div>'
+        f'<div><strong>{fmt_text(catalog.get("opportunity_count"))}</strong><span>目录窗口</span></div>'
         f'<div><strong>{fmt_text(catalog.get("n_visible"))}</strong><span>可见目标</span></div>'
         f'</div>{picker}{calendar_html}</section>'
     )
@@ -439,7 +441,7 @@ def _window_rows(items: Sequence[Mapping[str, Any]]) -> str:
             + td(_window_period(item), mono=True)
             + td(fmt_num(item.get("min_range_au"), 4), numeric=True)
             + td(fmt_num(item.get("max_elevation_deg"), 1), numeric=True)
-            + td(item.get("coarse_step_s"), numeric=True) + '</tr>'
+            + td(item.get("refined_step_s") or item.get("coarse_step_s"), numeric=True) + '</tr>'
         )
     return "".join(rows)
 
@@ -484,6 +486,9 @@ def _results(ctx: Mapping[str, Any], proposals: list, windows: list, params: dic
     if day:
         first_day = date.fromisoformat(day)
         last_day = first_day
+        day_windows = ctx.get("catalog_day_windows", {})
+        windows = [item for item in windows if item["target_id"] not in day_windows]
+        windows.extend(item for group in day_windows.values() for item in group)
     elif month:
         first_day = date.fromisoformat(month + "-01")
         last_day = first_day.replace(day=calendar.monthrange(first_day.year, first_day.month)[1])
@@ -542,7 +547,7 @@ def _results(ctx: Mapping[str, Any], proposals: list, windows: list, params: dic
         body = empty_state("按月或按日查看窗口", "点击上方月份查看窗口时段，或选择目标和 UTC 日期。")
     elif viewing_windows:
         headers = (("目标", "left"), ("窗口（UTC）", "left"), ("最近距离 / AU", "right"),
-                   ("最大仰角 / °", "right"), ("粗筛步长 / s", "right"))
+                   ("最大仰角 / °", "right"), ("边界步长 / s", "right"))
         body = table(headers, _window_rows(shown), empty_title="没有符合条件的记录",
                      empty_hint="可更换月份、日期或目标。")
     else:
@@ -604,7 +609,9 @@ def _records(ctx: Mapping[str, Any], current: Mapping[str, Any], workspace: str)
     failures = coverage.get("failures") or []
     fail_rows = "".join('<tr>' + td(target_label(f.get("target_name"), f.get("target_id"))) + td(f.get("reason")) + '</tr>' for f in failures)
     fail_table = (table((("目标名称", "left"), ("原因", "left")), fail_rows)
-                  if failures else '<p>没有粗筛失败记录。</p>')
+                  if failures else '<p>没有窗口搜索失败记录。</p>')
+    window_summary = ("年度目录保存粗筛后细化的窗口边界，按日查询会重新检查连续可见区段。"
+                      if coverage.get("window_rule") == "refined_boundaries" else "本目录版本保存粗筛窗口。")
     return (
         f'<div class="cat-records" data-catalog="{esc(current.get("id"))}"><details id="catalog-versions"><summary>目录版本'
         f'<span>{fmt_utc(current.get("generated_at"), "%Y-%m-%d %H:%M:%S")} UTC</span></summary><p>{change}</p>{versions}</details>'
@@ -612,7 +619,7 @@ def _records(ctx: Mapping[str, Any], current: Mapping[str, Any], workspace: str)
         f'<span>{fmt_text(current.get("n_visible"))} / {fmt_text(current.get("target_count"))} 个目标可见</span>'
         '</summary><div class="cat-record-note">'
         f'<p>设备配置版本 {fmt_text(current.get("profile_version"))}</p>'
-        '<p>数据为目录扫描所得的全量粗筛窗口。</p>'
+        f'<p>{window_summary}</p>'
         f'<p>粗筛步长 {fmt_text(coverage.get("coarse_step_s"))} s · '
         f'细化步长 {fmt_text(coverage.get("refine_step_s"))} s · 计算耗时 {fmt_text(coverage.get("elapsed_ms"))} ms'
         f'</p></div>{fail_table}</details></div>'
@@ -769,7 +776,8 @@ def render(ctx: Mapping[str, Any]) -> str:
     span = _calendar_span(catalog["coverage"])
     months = _months(span)
     params = _filter_params(ctx, months, workspace)
+    recommendation = render_recommendations(ctx)
     if span and (params["mode"] or not (ctx.get("view") or params["month"])):
-        return head + snapshot_note + render_browser(ctx, span) + _records(ctx, catalog, workspace)
-    return (head + snapshot_note + _year_panel(ctx, span, months, params)
+        return head + snapshot_note + recommendation + render_browser(ctx, span) + _records(ctx, catalog, workspace)
+    return (head + snapshot_note + recommendation + _year_panel(ctx, span, months, params)
             + _results(ctx, proposals, windows, params) + _records(ctx, catalog, workspace))

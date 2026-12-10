@@ -166,18 +166,50 @@ def explain(settings: Settings, facts: dict[str, Any]) -> dict[str, Any]:
     started = time.monotonic()
     body = _post(settings, build_messages(facts))
     latency_ms = int((time.monotonic() - started) * 1000)
-    try:
-        content = body["choices"][0]["message"]["content"]
-    except (KeyError, IndexError, TypeError) as exc:
-        raise ModelError("模型服务响应缺少 choices[0].message.content") from exc
+    content = _message_content(body)
     usage = body.get("usage")
     if not isinstance(usage, dict):
         raise ModelError("模型服务响应缺少 usage")
     return {"output": parse_output(content), "usage": usage, "latency_ms": latency_ms}
 
 
-def parse_output(content: Any) -> dict[str, str]:
-    """校验模型输出必须是五个字符串字段，错误信息点明缺失字段。"""
+def _message_content(body: dict[str, Any]) -> Any:
+    try:
+        return body["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError) as exc:
+        raise ModelError("模型服务响应缺少 choices[0].message.content") from exc
+
+
+def interpret_planning_request(settings: Settings, request: str, context: dict[str, Any]) -> dict[str, str]:
+    """把自然语言转换为现有推荐入口使用的字段。"""
+    fields = (
+        "recommend", "recommend_target", "recommend_start", "recommend_end",
+        "recommend_minutes", "recommend_margin", "recommend_priority", "method", "clarification",
+    )
+    system = (
+        "把测距测速定轨需求转为 JSON 对象。所有字段值都是字符串。"
+        "仅输出如下字段：" + "、".join(fields) + "。"
+        "指定目标时 recommend=target，从候选列表中复制对应 ID。需求未明确其他目标时，"
+        "可使用 selected_target 作为默认目标。"
+        "如果请求是在调整 previous_query，保留其中用户没有要求改变的字段。"
+        "没有指定目标且给出某一天时 recommend=day，目标留空。"
+        "日期填 YYYY-MM-DD，按 UTC 解析。按目标未指定范围则使用给定的默认范围。"
+        "recommend_minutes 是含准备时间的总机时上限，填正整数分钟。"
+        "recommend_margin 填用户明确指定的 dB 数值。可选字段未指定时填写空字符串。"
+        "recommend_priority 只能选 balanced（综合）、earliest（最早）、least_time（机时最少）。"
+        "method 填 range_rate。要求成像等其他方式、无法判断目标或日期、"
+        "只给了积分上限而机时含义需要确认时，在 clarification 中提出一个简短问题。"
+        "使用上下文提供的日期与目标。不生成观测结论、指标或方案。"
+    )
+    messages = [
+        {"role": "system", "content": system},
+        {"role": "user", "content": json.dumps({"context": context, "request": request}, ensure_ascii=False)},
+    ]
+    return parse_output(_message_content(_post(settings, messages)), fields)
+
+
+def parse_output(content: Any, fields: tuple[str, ...] = FIELDS) -> dict[str, str]:
+    """校验模型输出的字符串字段，错误信息点明缺失字段。"""
     if not isinstance(content, str):
         raise ModelError("模型输出需要 JSON 文本")
     try:
@@ -186,13 +218,13 @@ def parse_output(content: Any) -> dict[str, str]:
         raise ModelError("模型输出不是合法 JSON") from exc
     if not isinstance(payload, dict):
         raise ModelError("模型输出需要 JSON 对象")
-    missing = [field for field in FIELDS if field not in payload]
+    missing = [field for field in fields if field not in payload]
     if missing:
         raise ModelError(f"模型输出缺少字段：{'、'.join(missing)}")
-    invalid = [field for field in FIELDS if not isinstance(payload[field], str)]
+    invalid = [field for field in fields if not isinstance(payload[field], str)]
     if invalid:
         raise ModelError(f"模型输出字段需要字符串：{'、'.join(invalid)}")
-    return {field: payload[field].strip() for field in FIELDS}
+    return {field: payload[field].strip() for field in fields}
 
 
 def _post(settings: Settings, messages: list[dict[str, str]]) -> dict[str, Any]:

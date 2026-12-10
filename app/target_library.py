@@ -109,6 +109,7 @@ def library_context(connection: Any, workspace: str, profile: dict[str, Any] | N
 
     rows = []
     selection = None
+    evaluated_count = 0
     for target in storage.list_targets(connection, target_source=source):
         target_id = target["id"]
         detail = details.get(target_id)
@@ -126,6 +127,7 @@ def library_context(connection: Any, workspace: str, profile: dict[str, Any] | N
                 assessment = {"status": "geometry_only", "reason": "method_not_configured", "days": {}}
         reason = ""
         if assessment is not None:
+            evaluated_count += 1
             status, reason = assessment["status"], assessment["reason"]
         elif not real:
             status = "demo"
@@ -150,11 +152,14 @@ def library_context(connection: Any, workspace: str, profile: dict[str, Any] | N
             rows.append(row)
     page_size = 30
     total = len(rows)
+    page_count = max(1, (total + page_size - 1) // page_size)
+    page = min(page, page_count)
     configured = equipment_distance(connection) if state is not None and state["threshold_source"] != "cli" else None
     return {
         "source": source, "state": state, "catalog": catalog, "selection": selection, "initialized": state is not None,
         "requested_target": requested_target, "rows": rows[(page - 1) * page_size:page * page_size],
-        "search": search, "status": selected_status, "page": page, "total": total,
+        "search": search, "status": selected_status, "page": page, "page_count": page_count, "total": total,
+        "evaluated_count": evaluated_count, "can_evaluate": bool(state and profile and state["sbdb_ready_count"]),
         "model_note": f"{REAL_MODEL_LABEL}。距离、仰角和窗口由简化二体模型计算。{RCS_PROXY_LABEL}",
         "next_page": page + 1 if page * page_size < total else None,
         "needs_refresh": configured is not None and configured > state["dist_max_au"],

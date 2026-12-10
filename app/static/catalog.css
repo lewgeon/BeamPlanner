@@ -1,4 +1,28 @@
 /* Coverage and month navigation */
+.cat-recommend {
+    display: grid;
+    gap: 12px;
+    margin-bottom: 20px;
+    scroll-margin-top: 72px;
+}
+.cat-recommend h2, .cat-recommend p { margin: 0; }
+.cat-recommend .cat-views { border-bottom: 1px solid var(--line); }
+.cat-recommend-form { display: flex; flex-wrap: wrap; align-items: end; gap: 10px 14px; }
+.cat-recommend-form label, .cat-recommend-ai label { display: grid; gap: 4px; font-size: 14px; min-width: 0; }
+.cat-recommend-form .input { width: 150px; max-width: 100%; }
+.cat-recommend-hint { color: var(--muted); font-size: 13px; }
+.cat-recommend summary { width: fit-content; color: var(--accent); cursor: pointer; }
+.cat-recommend-ai { display: grid; gap: 8px; margin-top: 8px; max-width: 640px; }
+.cat-recommend-ai .btn { justify-self: start; }
+.cat-recommend-results { overflow-x: auto; }
+.cat-recommend-results table { min-width: 650px; }
+.cat-recommend-results td form { margin-top: 8px; }
+@media (max-width: 620px) {
+    .cat-recommend-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .cat-recommend-form .input { width: 100%; }
+    .cat-recommend-form > .btn { grid-column: 1 / -1; justify-self: start; }
+}
+
 .cat-year {
     background: var(--paper);
     border: 1px solid var(--line);
@@ -216,8 +240,12 @@
 .cat-scheduled-dates a { padding-block: 4px; color: var(--accent); font-variant-numeric: tabular-nums; }
 .cat-day-agenda { margin-bottom: 14px; }
 .cat-date-picker { display: flex; flex-wrap: wrap; align-items: end; gap: 8px 12px; margin-bottom: 20px; }
-.cat-date-picker .input { width: 11rem; font-family: var(--mono); }
+.cat-date-picker .input { width: 11rem; }
+.cat-date-picker input[type="date"] { font-family: var(--mono); }
 .cat-date-picker .cat-coverage-error { flex-basis: 100%; }
+.library-pagination, .library-page-jump { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.library-pagination { margin-top: 16px; }
+.library-page-jump input { width: 5rem; }
 .cat-timeline { --axis-gutter: 18px; margin-top: 16px; }
 .cat-timeline-row { display: grid; grid-template-columns: minmax(7rem, .26fr) minmax(0, 1fr) minmax(7rem, .22fr); gap: 10px; align-items: center; padding-block: 12px; border-bottom: 1px solid var(--line); }
 .cat-timeline-row:last-child, .cat-axis-guide { border-bottom: 0; }

@@ -99,8 +99,14 @@ def render(ctx: Mapping[str, Any]) -> str:
     workspace = ctx["workspace"]["id"]
     library = ctx["library"]
     base_url = page_url(workspace, "catalog")
-    head = page_head(kicker="", title="全部目标",
-                     actions=f'<a class="btn btn--secondary" href="{base_url}">返回年度机会目录</a>')
+    back = f'<a class="btn btn--secondary" href="{base_url}">返回年度机会目录</a>'
+    filters = {"library_q": library["search"], "library_status": library["status"]}
+    evaluate = ""
+    if library["can_evaluate"] and not library["requested_target"]:
+        evaluate = form("/actions/survey", csrf_field(ctx["csrf"])
+                        + hidden_fields({"workspace": workspace, "library": "1", **filters})
+                        + button("生成本站评估"))
+    head = page_head(kicker="", title="全部目标", actions=back + evaluate)
     state = library["state"]
     if library["source"] == "real" and state is None and library["total"] == 0 and not library["search"]:
         return head + empty_state("真实目标库未初始化", "请管理员运行目标库初始化脚本。")
@@ -143,16 +149,28 @@ def render(ctx: Mapping[str, Any]) -> str:
             url = page_url(workspace, "catalog", library=1, library_q=library["search"],
                            library_status=library["status"], library_page=number)
             links.append(f'<a class="btn btn--secondary" href="{url}">{label}</a>')
-    pager = f'<nav class="cat-pagination" aria-label="目标库分页">{" ".join(links)}</nav>' if links else ""
+    pager = ""
+    if library["total"]:
+        page, page_count = library["page"], library["page_count"]
+        jump = ""
+        if page_count > 1:
+            fields = hidden_fields({"workspace": workspace, "tab": "catalog", "library": "1", **filters})
+            fields += (f'<label>页码 <input class="input" type="number" name="library_page" min="1" '
+                       f'max="{page_count}" value="{page}" required></label>')
+            jump = form("/", fields + button("跳转", variant="secondary"), method="get", cls="library-page-jump")
+        pager = (f'<nav class="library-pagination" aria-label="目标库分页">{" ".join(links)}'
+                 f'<span>第 {page} / {page_count} 页</span>{jump}</nav>')
     note = ""
     if library["source"] == "real":
         if state is not None:
             note += (f'<p class="muted">CAD 接近筛选 {esc(state["cad_year_start"])} 至 {esc(state["cad_year_end"])}'
                      f'（截止日不含） · 地心名义距离 ≤ {esc(state["dist_max_au"])} AU</p>')
+            note += (f'<p class="muted">已取得 SBDB 轨道档案 {state["sbdb_ready_count"]} 个 · '
+                     f'本站已评估 {library["evaluated_count"]} 个 · 按目标编号排序</p>')
         if library["needs_refresh"]:
             note += '<p class="notice">设备名义距离上限已扩大，请管理员运行初始化脚本的 --refresh-range。</p>'
         if not library["initialized"]:
             note += '<p class="notice">真实目标库未初始化，请管理员运行初始化脚本。</p>'
-        elif library["catalog"] is None:
-            note += f'<p class="notice">请先在<a href="{base_url}">年度机会目录</a>生成当前设备的评估结果。</p>'
+        elif library["catalog"] is None and library["can_evaluate"]:
+            note += '<p class="notice">可点击「生成本站评估」，用当前设备参数计算已有轨道档案的目标。</p>'
     return head + note + search + panel(f'{library["total"]} 个目标', results + pager)

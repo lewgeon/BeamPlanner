@@ -29,18 +29,19 @@ def _origin(ctx: Mapping[str, Any], proposal: Mapping[str, Any], workspace: str)
 
 
 def _catalog_windows(trace: Mapping[str, Any] | None) -> str:
-    coarse = trace["coarse"] if trace is not None else None
-    coarse_field = ("目录粗筛窗口（UTC）", fmt_utc_interval(coarse["start_utc"], coarse["end_utc"]) if coarse else "未记录")
+    source = trace["source"] if trace is not None else None
+    source_period = fmt_utc_interval(source["start_utc"], source["end_utc"]) if source else "未记录"
+    source_field = ("目录来源窗口（UTC）", source_period)
     if trace is None:
-        return field_list((coarse_field,), columns=1) + '<p class="op-note">该目录方案未保存计算窗口证据。</p>'
+        return field_list((source_field,), columns=1) + '<p class="op-note">该目录方案未保存计算窗口证据。</p>'
 
     calculation = trace["refined"]
     if calculation:
         calculated = fmt_utc_interval(calculation["start_utc"], calculation["end_utc"])
     else:
-        calculated = "采用目录粗筛窗口" if coarse else "未记录"
+        calculated = "采用目录来源窗口" if source else "未记录"
     return field_list((
-        coarse_field,
+        source_field,
         ("方案计算窗口（UTC）", calculated),
     ), columns=1)
 
