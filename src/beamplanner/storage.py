@@ -135,6 +135,23 @@ CREATE TABLE IF NOT EXISTS target_library_details (
     approach TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS survey_target_selections (
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    target_id TEXT NOT NULL REFERENCES target_library_details(target_id) ON DELETE CASCADE,
+    selected INTEGER NOT NULL DEFAULT 1 CHECK(selected IN (0, 1)),
+    PRIMARY KEY(workspace_id, target_id)
+);
+
+CREATE TABLE IF NOT EXISTS survey_target_assessments (
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    scope TEXT NOT NULL,
+    target_id TEXT NOT NULL REFERENCES target_library_details(target_id) ON DELETE CASCADE,
+    revision TEXT NOT NULL,
+    assessment TEXT NOT NULL,
+    opportunities BLOB NOT NULL,
+    PRIMARY KEY(workspace_id, scope, target_id)
+);
+
 CREATE TABLE IF NOT EXISTS events (
     id TEXT PRIMARY KEY,
     workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
@@ -330,8 +347,12 @@ def init_db(path: Path | str) -> None:
             connection.execute("ALTER TABLE proposals ADD COLUMN target_input_hash TEXT")
         if "record_id" not in proposal_columns:
             connection.execute("ALTER TABLE proposals ADD COLUMN record_id TEXT")
+        selection_columns = {row["name"] for row in connection.execute("PRAGMA table_info(survey_target_selections)")}
+        if "selected" not in selection_columns:
+            connection.execute("ALTER TABLE survey_target_selections ADD COLUMN selected INTEGER NOT NULL DEFAULT 1 "
+                               "CHECK(selected IN (0, 1))")
         connection.execute(
-            "INSERT INTO meta(key, value) VALUES('schema_version', '11') "
+            "INSERT INTO meta(key, value) VALUES('schema_version', '13') "
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
         )
 
@@ -622,6 +643,19 @@ def latest_profile(connection: sqlite3.Connection, workspace_id: str) -> dict[st
     return profile
 
 
+def get_profile_version(connection: sqlite3.Connection, workspace_id: str,
+                        profile_id: str, version: str) -> dict[str, Any] | None:
+    row = connection.execute(
+        "SELECT payload FROM equipment_profiles WHERE workspace_id=? AND id=? AND version=?",
+        (workspace_id, profile_id, version),
+    ).fetchone()
+    if row is None:
+        return None
+    profile = _decode_profile(row["payload"])
+    validate_equipment(profile)
+    return profile
+
+
 def list_profiles(connection: sqlite3.Connection, workspace_id: str) -> list[dict[str, Any]]:
     rows = connection.execute(
         "SELECT * FROM equipment_profiles WHERE workspace_id = ? ORDER BY created_at DESC, rowid DESC",
@@ -696,6 +730,22 @@ def list_targets(connection: sqlite3.Connection, limit: int | None = None, *,
         parameters.append(limit)
     rows = connection.execute(sql, parameters)
     return [_target_from_row(row) for row in rows]
+
+
+def survey_target_selections(connection: sqlite3.Connection, workspace_id: str) -> dict[str, bool]:
+    return {row["target_id"]: bool(row["selected"]) for row in connection.execute(
+        "SELECT target_id, selected FROM survey_target_selections WHERE workspace_id=?", (workspace_id,)
+    )}
+
+
+def set_survey_target_selection(connection: sqlite3.Connection, workspace_id: str, target_id: str,
+                                *, selected: bool) -> bool:
+    changed = connection.execute(
+        "INSERT INTO survey_target_selections(workspace_id, target_id, selected) VALUES(?, ?, ?) "
+        "ON CONFLICT(workspace_id, target_id) DO UPDATE SET selected=excluded.selected "
+        "WHERE survey_target_selections.selected <> excluded.selected", (workspace_id, target_id, int(selected)),
+    )
+    return changed.rowcount > 0
 
 
 def insert_snapshot(

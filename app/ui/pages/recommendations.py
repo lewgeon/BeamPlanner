@@ -53,13 +53,13 @@ def _query_form(ctx: Mapping[str, Any], draft: Mapping[str, str]) -> str:
     if by_target:
         fields += ('<label>结束日期（UTC）<input class="input" type="date" name="recommend_end" '
                    f'value="{end}" min="{first}" max="{last}" required></label>')
-    priorities = "".join(_option(value, title, draft["recommend_priority"]) for value, title in PRIORITIES.items())
+    priorities_html = "".join(_option(value, title, draft["recommend_priority"]) for value, title in PRIORITIES.items())
     fields += (
         '<label>总机时上限（分钟）<input class="input" type="number" name="recommend_minutes" min="1" '
         f'value="{esc(draft.get("recommend_minutes", ""))}" placeholder="不限"></label>'
         '<label>期望质量余量（dB）<input class="input" type="number" name="recommend_margin" min="0" '
         f'step="any" value="{esc(draft["recommend_margin"])}"></label>'
-        f'<label>推荐偏好<select class="input" name="recommend_priority">{priorities}</select></label>'
+        f'<label>推荐偏好<select class="input" name="recommend_priority">{priorities_html}</select></label>'
     )
     hidden = _visit_form(ctx, tab="catalog", recommend=mode, search_recommendations="1")
     return form("/#catalog-recommendations", hidden + fields + button("查询观测推荐", type_="submit"),
@@ -100,9 +100,11 @@ def _row(ctx: Mapping[str, Any], query: RecommendationQuery, row: Any) -> str:
     main = _proposal_summary(preferred) + _open_form(ctx, query, row, preferred, "打开推荐方案")
     quality = preferred["quality"]
     status = "预计达标，余量低于偏好" if row.status == "low_margin" else "预计达标"
+    metrics = f'G {fmt_num(preferred["g_nats"], 2)} nats · U {fmt_num(preferred["u_value"], 4)}'
+    if preferred["components"].get("reference_prior"):
+        metrics += ' · 统一参考先验'
     basis = (f'<strong>{status}</strong><br>{quality["snr_db"]:.2f} dB'
-             f' · 余量 {preferred["quality_margin_db"]:+.2f} dB<br>'
-             f'G {fmt_num(preferred["g_nats"], 2)} nats · U {fmt_num(preferred["u_value"], 4)}')
+             f' · 余量 {preferred["quality_margin_db"]:+.2f} dB<br>{metrics}')
     shortest = row.shortest
     if shortest["id"] == preferred["id"]:
         alternative = "同为最省机时"

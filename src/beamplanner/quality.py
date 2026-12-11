@@ -100,6 +100,13 @@ def _measurement_covariance(
     return [[sigma_range**2, 0.0], [0.0, sigma_rate**2]]
 
 
+def radar_measurement_covariance(snr_db: float | None, duration_s: int,
+                                 radar: dict[str, Any]) -> list[list[float]] | None:
+    if snr_db is None or not math.isfinite(snr_db):
+        return None
+    return _measurement_covariance(10 ** (snr_db / 10.0), duration_s, radar)
+
+
 def assess_radar(
     *,
     range_au: float,
@@ -115,7 +122,7 @@ def assess_radar(
     if snr is not None:
         status = QUALIFIED if snr >= min_snr else INSUFFICIENT
         reported_snr = round(snr, 2)
-        covariance = _measurement_covariance(10 ** (reported_snr / 10.0), duration_s, radar)
+        covariance = radar_measurement_covariance(reported_snr, duration_s, radar)
     quality = {
         "status": status,
         "snr_db": reported_snr,

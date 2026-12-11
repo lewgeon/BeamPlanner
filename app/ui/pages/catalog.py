@@ -409,13 +409,18 @@ def _year_panel(ctx: Mapping[str, Any], span: tuple[date, date] | None, months: 
 
 
 def _proposal_row(item: Mapping[str, Any], href: str, availability: Mapping, *,
-                  day: str, name: str = "", in_panel: bool = False) -> str:
+                  day: str, name: str = "", in_panel: bool = False, real: bool = False) -> str:
     quality = quality_label(mapping_value(item.get("quality")).get("status"), short=True)
-    if "reference_duration_s" in item:
+    if real:
+        window_utility = item.get("window_utility")
+        basis = f"窗口最高 U {fmt_num(window_utility, 4)}" if window_utility is not None else "距离、仰角"
+    elif "reference_duration_s" in item:
         reference = item["reference_duration_s"]
         basis = f"{reference} 秒档的 U、G" if reference is not None else "距离、仰角"
     else:
         basis = "效用 U" if item.get("u_value") is not None else "目标、时长"
+    metrics = (td(fmt_num(item.get("g_nats") if item.get("g_status") == KNOWN else None, 4))
+               + td(fmt_num(item.get("u_value"), 4)))
     duration = item.get("duration_s", MISSING)
     status, reason = availability.get(item["id"], ("", ""))
     schedule_label = {"scheduled": "已排", "blocked": "冲突", "adjustment": "需调整", "clear": "无重叠"}.get(status, MISSING)
@@ -428,8 +433,7 @@ def _proposal_row(item: Mapping[str, Any], href: str, availability: Mapping, *,
         f'{target}{period} <span aria-hidden="true">→</span></a></td>'
         + td(duration)
         + f'<td><span class="day-plan-status" data-status="{status}" title="{esc(reason)}">{esc(schedule_label)}</span></td>'
-        + td(quality) + td(fmt_num(item.get("g_nats") if item.get("g_status") == KNOWN else None, 4))
-        + td(fmt_num(item.get("u_value"), 4)) + td(basis) + '</tr>'
+        + td(quality) + metrics + td(basis) + '</tr>'
     )
 
 
@@ -551,6 +555,7 @@ def _results(ctx: Mapping[str, Any], proposals: list, windows: list, params: dic
         body = table(headers, _window_rows(shown), empty_title="没有符合条件的记录",
                      empty_hint="可更换月份、日期或目标。")
     else:
+        real = ctx["catalog"]["coverage"].get("target_source") == "real"
         empty_title, empty_hint = "没有符合条件的记录", "可更换月份或目标名称。"
         if not proposals:
             empty_title = "尚无当天候选方案"
@@ -569,7 +574,7 @@ def _results(ctx: Mapping[str, Any], proposals: list, windows: list, params: dic
         rows = "".join(
             _proposal_row(item, page_url(params["workspace"], "proposal", proposal=item["id"], **return_query),
                           ctx.get("candidate_schedule", {}), day=day,
-                          name=target_label(names.get(item["target_id"]), item["target_id"]))
+                          name=target_label(names.get(item["target_id"]), item["target_id"]), real=real)
             for item in shown
         )
         body = '<div class="day-plan-table">' + table(_PROPOSAL_HEADERS, rows,
@@ -691,18 +696,21 @@ def render_day_plan(ctx: Mapping[str, Any]) -> str:
     close = query_url(workspace, version, mode, target, day.isoformat(), chart_month=month, q=q) + "#catalog-browser"
     plans = ctx["proposals"]
     if plans:
+        real = ctx["catalog"]["coverage"].get("target_source") == "real"
         rows = "".join(
             _proposal_row(item, page_url(workspace, "proposal", proposal=item["id"], mode=mode,
                                         chart_month=month or None, q=q or None) + "#catalog-browser",
-                          ctx.get("candidate_schedule", {}), day=day.isoformat(), in_panel=True)
+                          ctx.get("candidate_schedule", {}), day=day.isoformat(), in_panel=True, real=real)
             for item in plans
         )
-        body = ('<p class="day-plan-scroll-note">横向滑动查看质量、收益与排序依据。</p>'
+        body = ('<p class="day-plan-scroll-note">横向滑动查看质量与排序依据。</p>'
                 '<div class="day-plan-table" role="region" aria-label="候选方案表格" tabindex="0">'
                 + table(_PROPOSAL_HEADERS, rows, caption="当天候选方案")
                 + '</div>')
+        definition = ('G 和 U 采用统一参考先验估算，用于比较本站候选方案。'
+                      if real else '信息增益 G 以 nats 计。效用 U 综合收益、紧迫性和设备成本。')
         body += ('<details class="planning-table-notes"><summary>指标说明</summary>'
-                 '<p>信息增益 G 以 nats 计。效用 U 综合收益、紧迫性和设备成本。'
+                 f'<p>{definition}'
                  '日程按当前已发布任务判断。需调整的方案仍可生成预览。</p></details>')
     elif ctx.get("msg") and ctx.get("msg_level") != "info":
         body = empty_state("没有可用候选方案", "")

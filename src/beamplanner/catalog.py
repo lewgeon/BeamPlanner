@@ -141,7 +141,7 @@ def build_day_proposals(
             proposal = build_proposal(
                 workspace_id=catalog["workspace_id"], profile=profile, target=target, window=window,
                 physical=physical, policy=policy, duration_s=duration, catalog_version_id=catalog["id"],
-                now=now, schedule_items=schedule_items,
+                now=now, schedule_items=schedule_items, reference_prior=real_catalog,
             )
             if proposal and (include_unqualified or not real_catalog or proposal["quality"]["status"] == QUALIFIED):
                 proposal["id"] = stable_id(
@@ -160,12 +160,12 @@ def catalog_window_trace(proposal: dict[str, Any]) -> dict[str, Any] | None:
                  if isinstance(item, dict) and item.get("kind") == CATALOG_WINDOW_EVIDENCE), None)
 
 
-def _target_revision(target: dict[str, Any]) -> list[str | None]:
+def catalog_target_revision(target: dict[str, Any]) -> list[str | None]:
     return [target.get("orbit_version"), target_input_fingerprint(target)]
 
 
 def catalog_target_is_current(catalog: dict[str, Any], target: dict[str, Any]) -> bool:
-    return catalog["coverage"]["target_revisions"].get(target["id"]) == _target_revision(target)
+    return catalog["coverage"]["target_revisions"].get(target["id"]) == catalog_target_revision(target)
 
 
 def _reference_assessment(catalog: dict[str, Any], profile: dict[str, Any],
@@ -210,7 +210,8 @@ def _reference_assessment(catalog: dict[str, Any], profile: dict[str, Any],
 
 
 def rank_day_proposals(proposals: list[dict[str, Any]], catalog: dict[str, Any]) -> list[dict[str, Any]]:
-    """Compare windows at the reference duration, then show each window's durations together."""
+    """Keep each window's durations together while ranking the windows by the active metric."""
+    real = catalog.get("coverage", {}).get("target_source") == "real"
     sources = {window["opportunity_id"]: window for window in catalog["opportunities"]}
     groups: dict[str, list[dict[str, Any]]] = {}
     for item in proposals:
@@ -220,9 +221,16 @@ def rank_day_proposals(proposals: list[dict[str, Any]], catalog: dict[str, Any])
 
     def order(window_id: str) -> tuple:
         items = groups[window_id]
-        reference = next((p for p in items if p["duration_s"] == REFERENCE_DURATION_S), None)
-        if reference and reference["g_status"] == KNOWN and reference["u_value"] is not None:
-            return (0, -reference["u_value"], -reference["g_nats"], window_id)
+        if real:
+            scores = [(item["u_value"], item["g_nats"]) for item in items
+                      if item["g_status"] == KNOWN and item["u_value"] is not None]
+            if scores:
+                utility, gain = max(scores)
+                return (0, -utility, -gain, window_id)
+        else:
+            reference = next((p for p in items if p["duration_s"] == REFERENCE_DURATION_S), None)
+            if reference and reference["g_status"] == KNOWN and reference["u_value"] is not None:
+                return (0, -reference["u_value"], -reference["g_nats"], window_id)
         trace = catalog_window_trace(items[0])
         refined = (trace or {}).get("refined_window")
         geometry = refined or sources[items[0]["opportunity_id"]]
@@ -231,6 +239,9 @@ def rank_day_proposals(proposals: list[dict[str, Any]], catalog: dict[str, Any])
     ranked = []
     for key, window_id in sorted((order(window_id), window_id) for window_id in groups):
         items = sorted(groups[window_id], key=lambda item: item["duration_s"])
+        if real:
+            ranked.extend({**item, "window_utility": -key[1] if key[0] == 0 else None} for item in items)
+            continue
         reference_duration = REFERENCE_DURATION_S if key[0] == 0 else None
         ranked.extend({**item, "reference_duration_s": reference_duration} for item in items)
     return ranked
@@ -273,6 +284,7 @@ def build_catalog(
     refine_step_s: int,
     target_source: str | None = None,
     target_sources: dict[str, dict[str, int]] | None = None,
+    precomputed: dict[str, tuple[dict, list[dict]]] | None = None,
 ) -> dict[str, Any]:
     started = time.perf_counter()
     refine_step_s = min(refine_step_s, MAX_REFINEMENT_STEP_S)
@@ -284,18 +296,25 @@ def build_catalog(
     generated_at = utcnow()
     range_start = start.astimezone(timezone.utc).isoformat()
     range_end = end.astimezone(timezone.utc).isoformat()
-    all_windows = coarse_windows_for_targets(targets, profile, start, end, coarse_step_s)
-    for target, coarse_windows in zip(targets, all_windows):
+    cached = precomputed or {}
+    uncached = [target for target in targets if target["id"] not in cached]
+    all_windows = coarse_windows_for_targets(uncached, profile, start, end, coarse_step_s) if uncached else []
+    computed = {}
+    for target, coarse_windows in zip(uncached, all_windows):
         windows = []
         for window in coarse_windows:
             lo, hi = refine_window_bounds(window, target, profile, start, end, refine_step_s)
             if lo < hi:
-                windows.append(replace(window, start=lo, end=hi, refined_step_s=refine_step_s))
+                windows.append(_opportunity(target, replace(window, start=lo, end=hi, refined_step_s=refine_step_s)))
+        computed[target["id"]] = windows
+    for target in targets:
+        target_id = target["id"]
+        windows = cached[target_id][1] if target_id in cached else computed[target_id]
         if not windows:
             failures.append({"target_id": target["id"], "target_name": target["name"], "reason": "年度扫描无可见窗口"})
             continue
         visible_targets += 1
-        opportunities.extend(_opportunity(target, window) for window in windows)
+        opportunities.extend(windows)
     input_payload = {
         "identity": {"id": profile["identity"]["id"], "version": profile["identity"]["version"]},
         "targets": [
@@ -337,7 +356,7 @@ def build_catalog(
             "coarse_step_s": coarse_step_s,
             "refine_step_s": refine_step_s,
             "window_rule": CATALOG_WINDOW_RULE,
-            "target_revisions": {target["id"]: _target_revision(target) for target in targets},
+            "target_revisions": {target["id"]: catalog_target_revision(target) for target in targets},
             "evaluated_targets": len(targets),
             "visible_targets": visible_targets,
             "coverage_ratio": round(visible_targets / len(targets), 4) if targets else 0.0,
@@ -355,13 +374,11 @@ def build_catalog(
         catalog["coverage"]["target_source"] = target_source
     if target_source == "real":
         catalog["coverage"]["target_sources"] = target_sources
-        opportunities_by_target: dict[str, list[dict[str, Any]]] = {}
-        for opportunity in opportunities:
-            opportunities_by_target.setdefault(opportunity["target_id"], []).append(opportunity)
-        dates_by_target = catalog_target_coverage(catalog)
+        dates_by_target = catalog_target_coverage({**catalog, "opportunities": [
+            item for windows in computed.values() for item in windows]})
         catalog["coverage"]["target_assessments"] = {
-            target["id"]: _reference_assessment(
-                {**catalog, "opportunities": opportunities_by_target.get(target["id"], [])}, profile, target,
+            target["id"]: cached[target["id"]][0] if target["id"] in cached else _reference_assessment(
+                {**catalog, "opportunities": computed[target["id"]]}, profile, target,
                 dates_by_target[target["id"]]["dates"] if target["id"] in dates_by_target else set(),
             ) for target in targets
         }

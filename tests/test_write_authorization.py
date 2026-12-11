@@ -9,7 +9,8 @@ from tests.support import TempV2
 from tests.http_forms import FormClient
 from tests.test_onboarding import FORM
 from app.admin import remove_member_as_admin
-from app.server import BeamHandler, build_catalog
+from app.server import BeamHandler
+from beamplanner.catalog import build_catalog
 from beamplanner.auth import create_user, get_user_by_username, revoke_session
 from beamplanner.storage import (
     add_workspace_member, create_workspace, insert_notification, latest_profile,
@@ -89,7 +90,7 @@ class WriteAuthorizationTests(FormClient, unittest.TestCase):
                 remove_member_as_admin(writer, self.admin["id"], self.workspace, self.observer["username"])
             return result
 
-        with patch("app.server.build_catalog", side_effect=remove_after_computation) as compute:
+        with patch("beamplanner.survey_cache.build_catalog", side_effect=remove_after_computation) as compute:
             self.assertEqual(self.request("/actions/survey", data)[0], 403)
             compute.assert_called_once()
         with session(self.db_path) as db:

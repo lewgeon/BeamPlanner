@@ -23,17 +23,21 @@ from tests.support import PLANNING_FIXTURE_TIME, ROOT, TempV2, write_config
 from tests.test_real_acceptance import _load
 from tests.test_ui_workbench import _Doc
 from app.server import BeamHandler
+from app.target_library import automatic_survey_entries, survey_targets
 from beamplanner.catalog import build_catalog, catalog_target_coverage, catalog_window_trace
 from beamplanner.config import DEMO_DB_DIR, StartupConfig
 from beamplanner.demo import seed_targets, synthetic_target
 from beamplanner.events import ingest_event
 from beamplanner.live_event import build_event_from_target
-from beamplanner.sources import parse_sbdb_target
+from beamplanner.sources import SBDB_QUERY_FIELDS, parse_sbdb_target
 from beamplanner.storage import (
     get_catalog, get_target, init_db, insert_catalog, latest_catalog, latest_catalog_for_source, latest_profile,
     latest_schedule, list_events, list_proposals, save_profile, session,
 )
-from beamplanner.target_library import STATE_KEY, ImportRequest, get_library_target, import_library, library_details, prepare_batch
+from beamplanner.survey_cache import evaluate_library
+from beamplanner.target_library import (
+    STATE_KEY, ImportRequest, backfill_orbits, get_library_target, import_library, library_details, prepare_batch,
+)
 from beamplanner.utils import parse_iso
 from scripts.demo_scripts.common import open_demo
 from scripts.init_targets import main as init_targets
@@ -65,6 +69,29 @@ class ImportTests(unittest.TestCase):
         self.path = os.path.join(directory, "real.db")
         init_db(self.path)
         self.db = self.enterContext(session(self.path))
+
+    def test_bulk_backfill_reuses_existing_snapshots(self):
+        plan, _ = prepare_batch(self.db, request(), today=START)
+        with patch("beamplanner.sources.fetch_json", side_effect=offline_response):
+            import_library(self.db, plan)
+        before = {row["designation"]: row["sbdb_snapshot_id"] for row in library_details(self.db).values()}
+        self.assertIsNone(before["2020 LV"])
+        payload = {"count": "1", "fields": list(SBDB_QUERY_FIELDS), "data": [[
+            "2020 LV", "54048408", "(2020 LV)", "20", "2461000.5", "1.7", "0.2", "3", "5", "7", "9", "800",
+            None, None,
+        ]]}
+        with patch("beamplanner.sources.fetch_json", return_value=(payload, json.dumps(payload), 200)) as fetch:
+            self.assertEqual(backfill_orbits(self.db, dry_run=True)["pending_count"], 1)
+            result = backfill_orbits(self.db)
+            self.assertEqual((result["imported_count"], result["sbdb_ready_count"]), (1, 11))
+            self.assertEqual(backfill_orbits(self.db)["pending_count"], 0)
+        fetch.assert_called_once()
+        rows = {row["designation"]: row for row in library_details(self.db).values()}
+        self.assertEqual(rows["2020 LV"]["sbdb_target"]["elements"]["a_au"], 1.7)
+        self.assertEqual(rows["2020 LV"]["sbdb_target"]["physical"]["diameter_km"],
+                         rows["2020 LV"]["approach"]["diameter_km"])
+        self.assertEqual({key: rows[key]["sbdb_snapshot_id"] for key in before if key != "2020 LV"},
+                         {key: value for key, value in before.items() if key != "2020 LV"})
 
     def test_initialization_resume_and_range_refresh(self):
         plan, skipped = prepare_batch(self.db, request(start=START), today=START)
@@ -292,6 +319,13 @@ class ImportTests(unittest.TestCase):
 
 
 class AssessmentTests(unittest.TestCase):
+    def test_default_real_scan_is_limited_to_50(self):
+        entries = {str(i): {"designation": str(i), "approach": {"distance_au": i / 100},
+                            "sbdb_target": {"elements": {"a_au": 1.0}, "physical": {}}}
+                   for i in range(60)}
+        selected = automatic_survey_entries(entries, 100)
+        self.assertEqual([row["designation"] for row in selected], [str(i) for i in range(50)])
+
     def test_geometry_and_quality_require_distinct_inputs(self):
         for case, expected_status, expected_reason in (
             ("qualified", "qualified", ""),
@@ -350,6 +384,45 @@ class TargetLibraryHTTPTests(FormClient, unittest.TestCase):
                                                                 "csrf": self.csrf_at("/")})
         self.assertEqual(status, 303)
         return location, self.request(location)[2]
+
+    def test_join_selection_is_workspace_scoped_and_uses_precomputed_assessments(self):
+        with session(self.temp.settings.db_path) as db:
+            profile = latest_profile(db, self.workspace)
+            profile["survey"]["max_targets"] = 1
+            profile["survey"]["annual_end"] = "2027-02-01T00:00:00+00:00"
+            save_profile(db, self.workspace, profile)
+            plan, _ = prepare_batch(db, request(start=START), today=START)
+            with patch("beamplanner.sources.fetch_json", side_effect=offline_response):
+                import_library(db, plan)
+            default, _ = survey_targets(db, self.workspace, "real", 1)
+            details = library_details(db)
+            extra = next(row for row in details.values() if row["sbdb_target"] and row["target_id"] != default[0]["id"])
+            target_id = extra["target_id"]
+            self.assertEqual(list(evaluate_library(db, self.workspace, batch_size=5))[-1], (10, 10))
+            self.assertEqual(list(evaluate_library(db, self.workspace)), [(10, 10)])
+        detail_page = "/?" + urlencode({"library": 1, "library_target": target_id})
+        self.assertIn("未加入", self.request(detail_page)[2])
+        self.assertIn("本站已评估 10 个", self.request("/?library=1")[2])
+        unauthorized = self.request("/actions/set_survey_target", {"workspace": "ws-other", "target": target_id,
+                                                                   "selected": "1", "csrf": self.csrf_at("/")})
+        self.assertEqual(unauthorized[0], 403)
+        with patch("beamplanner.catalog.coarse_windows_for_targets", side_effect=AssertionError("expected cached results")):
+            _, added = self._submit("set_survey_target", target=target_id, selected="1", library_q=extra["designation"])
+            self.assertIn("目标已加入本站目录", added)
+            self._submit("set_survey_target", target=target_id, selected="1")
+        filtered = self.request("/?library=1&library_selected=1")[2]
+        self.assertIn("2 个目标", filtered)
+        self.assertNotIn("下次扫描", filtered)
+        with session(self.temp.settings.db_path) as db:
+            catalog = latest_catalog(db, self.workspace)
+            self.assertEqual(set(catalog["coverage"]["target_assessments"]), {default[0]["id"], target_id})
+            self.assertEqual(survey_targets(db, "ws-other", "real", 1)[0], default)
+        _, removed = self._submit("set_survey_target", target=target_id, selected="0", library_selected="1")
+        self.assertIn("未加入", removed)
+        self.assertIn("1 个目标", self.request("/?library=1&library_selected=1")[2])
+        self._submit("set_survey_target", target=default[0]["id"], selected="0")
+        with session(self.temp.settings.db_path) as db:
+            self.assertEqual(latest_catalog(db, self.workspace)["target_count"], 0)
 
     def test_target_library_page_jump_keeps_filters_and_reports_page_count(self):
         self.server.RequestHandlerClass.settings = replace(self.temp.settings, target_source="demo")
@@ -470,7 +543,7 @@ class TargetLibraryHTTPTests(FormClient, unittest.TestCase):
             self.assertEqual(get_target(db, ids["7341"])["orbit_version"], "jpl-event-update")
         blocked = lambda designation: "/?" + urlencode({"library": 1, "library_target": ids[designation]})
         self.assertIn("未评估", self.request(blocked("7341"))[2])
-        self.assertIn("生成本站评估", self.request("/?library=1")[2])
+        self.assertIn("本站已评估 0 个", self.request("/?library=1")[2])
         survey_url, survey_page = self._submit("survey", library="1")
         self.assertEqual(parse_qs(urlsplit(survey_url).query)["library"], ["1"])
         self.assertIn("本站已评估", survey_page)
@@ -510,6 +583,7 @@ class TargetLibraryHTTPTests(FormClient, unittest.TestCase):
         recommendation_path = "/?" + urlencode(recommendation_query)
         status, _, recommendation_page = self.request(recommendation_path)
         self.assertEqual(status, 200)
+        self.assertIn("统一参考先验", recommendation_page)
         recommendation_form = next(form for form in _Doc(recommendation_page).tags("form")
                                    if form.attrs.get("action") == "/actions/open_recommendation")
         fields = {node.attrs["name"]: node.attrs.get("value", "")
@@ -518,12 +592,22 @@ class TargetLibraryHTTPTests(FormClient, unittest.TestCase):
             key: value for key, value in fields.items() if key not in {"csrf", "workspace"}
         })
         self.assertIn("基于真实轨道数据的模型估算", recommendation_detail)
+        self.assertIn("信息增益与效用分解", recommendation_detail)
+        self.assertIn("统一参考先验", recommendation_detail)
+        self.assertNotIn("U 不可用", recommendation_detail)
         recommendation_id = parse_qs(urlsplit(recommendation_url).query)["proposal"][0]
         with session(self.temp.settings.db_path) as db:
             current = list_proposals(db, self.workspace, catalog["id"])
             saved = next(item for item in current if item["id"] == recommendation_id)
             self.assertEqual(saved["target_orbit_version"], original["orbit_version"])
             self.assertEqual(saved["quality"]["status"], "qualified")
+            self.assertGreater(saved["g_nats"], 0)
+            self.assertIsNotNone(saved["u_value"])
+            self.assertEqual(saved["components"]["reference_prior"], {
+                "sigma_range_m": 10_000.0, "sigma_range_rate_mps": 1.0, "correlation": 0.0, "g_ref_nats": 20.0,
+            })
+            self.assertEqual(saved["setup_scope"], "window")
+            self.assertEqual(get_library_target(db, ids["7341"])["covariance_status"], "unknown")
             self.assertEqual(catalog_window_trace(saved)["source_refs"], trace["source_refs"])
         recommendation_preview, _ = self._submit("preview", proposal_id=recommendation_id)
         self.assertIn("preview", parse_qs(urlsplit(recommendation_preview).query))

@@ -212,18 +212,7 @@ def _fetch_detail(connection: Any, state: dict[str, Any], designation: str) -> N
         if missing:
             state["zero_result_designations"].append(designation)
         else:
-            current = storage.get_target(connection, target["id"])
-            target.update(canonical_id=current["canonical_id"], aliases=current["aliases"], source="jpl_cad+sbdb",
-                          source_snapshot_id=current["source_snapshot_id"])
-            if target["physical"]["diameter_km"] is None:
-                cad = connection.execute("SELECT approach FROM target_library_details WHERE target_id=?",
-                                         (target["id"],)).fetchone()
-                target["physical"]["diameter_km"] = json.loads(cad["approach"])["diameter_km"]
-            # An existing event retains its workspace snapshot as the event input.
-            if current["source_snapshot_id"] is None:
-                storage.upsert_target(connection, target)
-            connection.execute("UPDATE target_library_details SET sbdb_snapshot_id=?, sbdb_target=? WHERE target_id=?",
-                               (snapshot_id, json_dumps(target), target["id"]))
+            _save_sbdb_target(connection, target, snapshot_id)
             state["sbdb_ready_count"] += 1
         state["completed_designations"].append(designation)
         state["failed_designations"].pop(designation, None)
@@ -245,6 +234,66 @@ def import_library(connection: Any, state: dict[str, Any]) -> dict[str, Any]:
     with storage.write_transaction(connection):
         _save_state(connection, state)
     return state
+
+
+def _save_sbdb_target(connection: Any, target: dict[str, Any], snapshot_id: int) -> None:
+    target_id = target["id"]
+    current = storage.get_target(connection, target_id)
+    target.update(canonical_id=current["canonical_id"], aliases=current["aliases"], source="jpl_cad+sbdb",
+                  source_snapshot_id=current["source_snapshot_id"])
+    if target["physical"]["diameter_km"] is None:
+        cad = connection.execute("SELECT approach FROM target_library_details WHERE target_id=?", (target_id,)).fetchone()
+        target["physical"]["diameter_km"] = json.loads(cad["approach"])["diameter_km"]
+    # An existing event retains its workspace snapshot as the event input.
+    if current["source_snapshot_id"] is None:
+        storage.upsert_target(connection, target)
+    connection.execute("UPDATE target_library_details SET sbdb_snapshot_id=?, sbdb_target=? WHERE target_id=?",
+                       (snapshot_id, json_dumps(target), target_id))
+
+
+def backfill_orbits(connection: Any, *, dry_run: bool = False) -> dict[str, Any]:
+    state = library_state(connection)
+    if state is None or state["status"] != "complete":
+        raise ValueError("请先完成 CAD 目标库初始化")
+    pending = [row["designation"] for row in connection.execute(
+        "SELECT designation FROM target_library_details WHERE sbdb_snapshot_id IS NULL ORDER BY designation"
+    )]
+    result = {"pending_count": len(pending), "imported_count": 0, "sbdb_ready_count": state["sbdb_ready_count"],
+              "failed_designations": {}, "zero_result_designations": []}
+    if dry_run or not pending:
+        return result
+
+    url = sources.sbdb_query_url()
+    payload, raw, status = sources.fetch_json(url)
+    rows = sources.sbdb_query_rows(payload)
+    targets = {}
+    for designation in pending:
+        if designation not in rows:
+            result["zero_result_designations"].append(designation)
+            continue
+        try:
+            targets[designation] = sources.parse_sbdb_query_target(rows[designation], designation=designation,
+                                                                  source_url=url)
+        except ValueError as exc:
+            result["failed_designations"][designation] = str(exc)
+
+    with storage.write_transaction(connection):
+        state = library_state(connection)
+        if state["status"] != "complete":
+            raise ValueError("CAD 目标库正在更新，请完成更新后再补取轨道")
+        pending_now = {row["designation"] for row in connection.execute(
+            "SELECT designation FROM target_library_details WHERE sbdb_snapshot_id IS NULL"
+        )}
+        targets = {key: target for key, target in targets.items() if key in pending_now}
+        snapshot_id, _ = _snapshot(connection, "jpl_sbdb", url, raw, status)
+        for target in targets.values():
+            _save_sbdb_target(connection, target, snapshot_id)
+        result["imported_count"] = len(targets)
+        result["sbdb_ready_count"] = state["sbdb_ready_count"] + len(targets)
+        state["sbdb_ready_count"] = result["sbdb_ready_count"]
+        state["zero_result_designations"] = [key for key in state["zero_result_designations"] if key not in targets]
+        _save_state(connection, state)
+    return result
 
 
 def library_details(connection: Any) -> dict[str, dict[str, Any]]:

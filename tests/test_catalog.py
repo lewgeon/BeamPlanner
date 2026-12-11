@@ -24,6 +24,17 @@ from beamplanner.utils import parse_iso
 
 
 class DayProposalRankingTests(unittest.TestCase):
+    def test_ranks_real_windows_by_highest_utility_across_available_durations(self):
+        plans = [
+            {"opportunity_id": key, "duration_s": duration, "evidence": [],
+             "u_value": utility, "g_nats": gain, "g_status": KNOWN}
+            for key, duration, utility, gain in (("a", 900, 0.3, 15), ("b", 300, 0.5, 21), ("b", 900, 0.4, 22))
+        ]
+        ranked = rank_day_proposals(plans, {"opportunities": [], "coverage": {"target_source": "real"}})
+        self.assertEqual([(row["opportunity_id"], row["duration_s"]) for row in ranked],
+                         [("b", 300), ("b", 900), ("a", 900)])
+        self.assertEqual(ranked[0]["window_utility"], 0.5)
+
     def test_ranks_windows_by_reference_duration_then_geometry(self):
         sources = [{"opportunity_id": key, "min_range_au": distance, "max_elevation_deg": 40}
                    for key, distance in (("a", 0.4), ("b", 0.3), ("c", 0.2), ("d", 0.1))]

@@ -34,7 +34,7 @@ from beamplanner.auth import (
     validate_login_username,
 )
 from beamplanner.catalog import (
-    REAL_MODEL_LABEL, RCS_PROXY_LABEL, build_catalog, build_day_proposals, catalog_target_coverage,
+    REAL_MODEL_LABEL, RCS_PROXY_LABEL, build_day_proposals, catalog_target_coverage,
     catalog_target_is_current, catalog_window_trace,
     day_refined_windows, rank_day_proposals,
 )
@@ -42,7 +42,7 @@ from beamplanner.config import EquipmentProfileError, Settings
 from beamplanner.events import ingest_fixture_events, reconcile_event_proposals
 from beamplanner.live_event import event_window_evidence
 from beamplanner.models import FEASIBILITY_LABELS, MODE_LABELS, RANKING_LABELS, supports_observation_method
-from beamplanner.proposals import rank_proposals, target_input_fingerprint
+from beamplanner.proposals import rank_proposals, reference_proposal_view, target_input_fingerprint
 from beamplanner.schedule import (
     SCHEDULE_VALIDATOR, apply_schedule_diff, confirm_preview, has_scheduled_proposal, preview_proposal,
     preview_timing, proposal_schedule_status, proposal_timing, reject_proposal, schedule_item_timing, validate_items,
@@ -53,12 +53,12 @@ from beamplanner.storage import (
     EXPLANATION_READY,
     LegacyCatalogError,
     StoredRecordError,
-    catalog_refresh_parent,
     catalog_source,
     explanation_for_key,
     get_catalog,
     get_event,
     get_preview,
+    get_profile_version,
     get_proposal,
     get_schedule,
     get_target,
@@ -80,6 +80,7 @@ from beamplanner.storage import (
     notification_cursor,
     save_explanation,
     session,
+    survey_target_selections,
     unread_notifications,
     update_proposal_status,
 )
@@ -111,8 +112,10 @@ from .ui.nav import DEFAULT_TAB
 from .equipment_edit import save_equipment_edit
 from .equipment_fields import EquipmentFormError
 from .target_library import (
-    LibraryQueryError, catalog_planning_error, catalog_proposal_error, catalog_target, library_context, proposal_target,
-    require_catalog_proposal, require_catalog_target, require_plannable_catalog, survey_targets,
+    LIBRARY_FILTERS, LibraryQueryError, build_survey_catalog, catalog_planning_error, catalog_proposal_error,
+    catalog_target, library_context, proposal_target, require_catalog_proposal, require_catalog_target,
+    require_plannable_catalog,
+    update_survey_selection,
 )
 from .ui.pages.catalog import render_browser_fragment, render_results
 from .ui.tokens import resolve_theme
@@ -136,7 +139,7 @@ STATIC_TYPES = {
 _CSRF_SECRET = secrets.token_bytes(32)
 MAX_BODY = 1_048_576
 WORKBENCH_VIEW_FIELDS = {
-    "catalog": ("catalog", *CATALOG_FILTERS, "library", "library_target", "library_status", "library_q", "library_page",
+    "catalog": ("catalog", *CATALOG_FILTERS, "library", "library_target", *LIBRARY_FILTERS, "library_page",
                 *RECOMMENDATION_FIELDS, "search_recommendations"),
     "schedule": ("version", "preview", "agenda_year", "agenda_day", "agenda_layout", *PROPOSAL_RETURN_FIELDS),
     "events": ("event",),
@@ -324,6 +327,19 @@ def _reconcile_day_proposals(
     return len(proposals), len(replaced), len(withdrawn)
 
 
+def _catalog_reference_proposals(connection: Any, catalog: dict[str, Any] | None,
+                                 proposals: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if (catalog is None or catalog_source(catalog) != "real"
+            or all("reference_prior" in item["components"] for item in proposals)):
+        return proposals
+    try:
+        profile = get_profile_version(connection, catalog["workspace_id"], catalog["equipment_profile_id"],
+                                      catalog["profile_version"])
+    except EquipmentProfileError:
+        return proposals
+    return [reference_proposal_view(item, profile) for item in proposals] if profile else proposals
+
+
 def _catalog_results_context(connection: Any, catalog: dict[str, Any] | None,
                              query: dict[str, list[str]], target_source: str = "demo") -> dict[str, Any]:
     filters = _catalog_filters(catalog, query)
@@ -353,7 +369,7 @@ def _catalog_results_context(connection: Any, catalog: dict[str, Any] | None,
         plans = _day_proposals(connection, catalog, filters["target"], filters["day"])
         if current_profile:
             plans = [proposal for proposal in plans if supports_observation_method(profile, proposal["method"])]
-        proposals = rank_day_proposals(plans, catalog)
+        proposals = rank_day_proposals(_catalog_reference_proposals(connection, catalog, plans), catalog)
     return {**filters, "proposals": proposals, "catalog_day_windows": day_windows,
             "catalog_planning_error": planning_error}
 
@@ -928,8 +944,10 @@ class BeamHandler(BaseHTTPRequestHandler):
             query["agenda_day"] = self._result_schedule_day
         if tab == "events" and getattr(self, "_last_event_id", None):
             query["event"] = self._last_event_id
-        if action == "survey" and form.get("library") == "1":
-            query.update(library="1", library_q=form.get("library_q", ""), library_status=form.get("library_status", ""))
+        if action == "set_survey_target" or (action == "survey" and form.get("library") == "1"):
+            query.update(library="1", **{key: form[key] for key in (*LIBRARY_FILTERS, "library_page") if key in form})
+            if action == "set_survey_target":
+                query["library_target"] = form.get("target", "").strip()
         if action == "generate_day_proposals":
             query.update({key: form.get(key, "") for key in ("catalog", "target", "day", "mode", "chart_month", "q")})
             query["view"] = "windows" if level == "error" and not form.get("mode") else "proposals"
@@ -955,29 +973,22 @@ class BeamHandler(BaseHTTPRequestHandler):
         if action == "read_notifications":
             mark_notifications_read(connection, workspace_id, int(form["until_id"]))
             return "events", "已将当前通知标为已读。", "info"
+        if action == "set_survey_target":
+            message = update_survey_selection(connection, workspace_id, self.settings.target_source,
+                                              form.get("target", "").strip(), form.get("selected", ""), actor)
+            return "catalog", message, "info"
+
         if action == "survey":
             profile = latest_profile(connection, workspace_id)
             if not profile:
                 raise ValueError("设备配置不存在")
-            catalog = catalog_refresh_parent(connection, workspace_id)
-            survey = profile["survey"]
-            targets, target_sources = survey_targets(connection, self.settings.target_source, survey["max_targets"])
-            built = build_catalog(
-                workspace_id=workspace_id,
-                profile=profile,
-                targets=targets,
-                start=parse_iso(survey["annual_start"]),
-                end=parse_iso(survey["annual_end"]),
-                parent=catalog,
-                change_reason="用户手动刷新年度目录",
-                coarse_step_s=int(survey["coarse_step_s"]),
-                refine_step_s=int(survey["refine_step_s"]),
-                target_source=self.settings.target_source,
-                target_sources=target_sources,
-            )
+            choices = survey_target_selections(connection, workspace_id) if self.settings.target_source == "real" else {}
+            built = build_survey_catalog(connection, workspace_id, profile, self.settings.target_source, "用户手动刷新年度目录")
             self._begin_authorized_write(connection, actor, "member", workspace_id)
             if latest_profile(connection, workspace_id)["identity"]["version"] != profile["identity"]["version"]:
                 raise ValueError("计算期间设备参数已更新，请重新生成目录")
+            if self.settings.target_source == "real" and survey_target_selections(connection, workspace_id) != choices:
+                raise ValueError("计算期间目标清单已更新，请重试")
             insert_catalog(connection, built)
             counts = built["coverage"]["diff_counts"]
             return (
@@ -1304,7 +1315,7 @@ class BeamHandler(BaseHTTPRequestHandler):
         self._redirect("/?" + urllib.parse.urlencode(query) + "#catalog-recommendations")
 
     def _fallback(self, action: str) -> str:
-        if action in {"survey", "generate_day_proposals", "open_recommendation"}:
+        if action in {"survey", "set_survey_target", "generate_day_proposals", "open_recommendation"}:
             return "catalog"
         if action == "update_equipment":
             return "equipment"
@@ -1554,6 +1565,12 @@ class BeamHandler(BaseHTTPRequestHandler):
         if current_profile is not None:
             rows = [row for row in rows
                     if self._proposal_profile_version(connection, workspace_id, row) == current_profile]
+        if proposal.get("catalog_version_id"):
+            try:
+                catalog = get_catalog(connection, workspace_id, proposal["catalog_version_id"])
+            except LegacyCatalogError:
+                catalog = None
+            proposal, *rows = _catalog_reference_proposals(connection, catalog, [proposal, *rows])
         facts = ai.build_facts(proposal, target, ai.trim_alternatives(rows, proposal["id"]))
         key_hash = ai.input_hash(self.settings, facts)
         state = explanation_for_key(
@@ -1591,6 +1608,7 @@ class BeamHandler(BaseHTTPRequestHandler):
             details["proposal_planning_error"] = catalog_proposal_error(
                 connection, version, profile, self.settings.target_source, proposal,
             )
+            proposal, = _catalog_reference_proposals(connection, version, [proposal])
             details["proposal"], trace = _proposal_with_catalog_windows(proposal, version)
             details["proposal_catalog_windows"] = trace
             saved_trace = catalog_window_trace(proposal)

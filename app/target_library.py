@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import math
 from datetime import date
 from typing import Any
 
 from beamplanner import storage
-from beamplanner.catalog import REAL_MODEL_LABEL, RCS_PROXY_LABEL, catalog_target_is_current, catalog_window_trace
+from beamplanner.catalog import (
+    REAL_MODEL_LABEL, RCS_PROXY_LABEL, catalog_target_is_current, catalog_target_revision, catalog_window_trace,
+)
 from beamplanner.models import RANGE_RATE_METHOD, supports_observation_method
+from beamplanner.quality import prepare_physical
+from beamplanner.survey_cache import assessment_summaries, build_workspace_catalog, cached_windows
 from beamplanner.target_library import equipment_distance, get_library_target, library_details, library_state, snapshot_sources
 
 
@@ -13,13 +18,70 @@ class LibraryQueryError(ValueError):
     """Invalid target library view parameters."""
 
 
-def survey_targets(connection: Any, source: str, limit: int) -> tuple[list[dict], dict[str, dict]]:
+DEFAULT_REAL_SURVEY_TARGETS = 50
+LIBRARY_FILTERS = ("library_q", "library_status", "library_selected")
+
+
+def automatic_survey_entries(details: dict[str, dict], limit: int) -> list[dict]:
+    def priority(entry: dict) -> tuple:
+        distance = entry["approach"]["distance_au"]
+        return (not prepare_physical(entry["sbdb_target"]["physical"]).usable_for_event,
+                distance if distance is not None else math.inf, entry["designation"])
+
+    return sorted((entry for entry in details.values() if entry["sbdb_target"] and entry["sbdb_target"]["elements"]),
+                  key=priority)[:min(limit, DEFAULT_REAL_SURVEY_TARGETS)]
+
+
+def survey_targets(connection: Any, workspace: str, source: str, limit: int) -> tuple[list[dict], dict[str, dict]]:
     if source == "demo":
         return storage.list_targets(connection, limit, target_source=source), {}
     details = library_details(connection)
-    eligible = sorted((entry["sbdb_target"] for entry in details.values() if entry["sbdb_snapshot_id"] is not None),
-                      key=lambda target: target["canonical_id"])[:limit]
-    return eligible, {target["id"]: references(details[target["id"]]) for target in eligible}
+    entries = joined_entries(details, storage.survey_target_selections(connection, workspace), limit)
+    return ([entry["sbdb_target"] for entry in entries.values()],
+            {target_id: references(entry) for target_id, entry in entries.items()})
+
+
+def joined_entries(details: dict[str, dict], choices: dict[str, bool], limit: int) -> dict[str, dict]:
+    entries = {entry["target_id"]: entry for entry in automatic_survey_entries(details, limit)}
+    for target_id, selected in sorted(choices.items()):
+        entry = details.get(target_id)
+        if not selected:
+            entries.pop(target_id, None)
+        elif entry and entry["sbdb_target"] and entry["sbdb_target"]["elements"]:
+            entries[target_id] = entry
+    return entries
+
+
+def build_survey_catalog(connection: Any, workspace: str, profile: dict, source: str, reason: str) -> dict:
+    parent = storage.catalog_refresh_parent(connection, workspace)
+    targets, target_sources = survey_targets(connection, workspace, source, profile["survey"]["max_targets"])
+    cache = cached_windows(connection, workspace, profile, targets) if source == "real" else None
+    return build_workspace_catalog(workspace=workspace, profile=profile, targets=targets, source=source,
+                                   references=target_sources, parent=parent, change_reason=reason, precomputed=cache)
+
+
+def update_survey_selection(connection: Any, workspace: str, source: str, target_id: str,
+                            selection: str, actor: str) -> str:
+    if source != "real":
+        raise ValueError("加入目标仅适用于真实目标库")
+    if selection not in {"0", "1"}:
+        raise ValueError("请选择加入或移出目标")
+    if not target_id:
+        raise ValueError("请选择要操作的目标")
+    profile = storage.latest_profile(connection, workspace)
+    if profile is None:
+        raise ValueError("设备配置不存在")
+    selected = selection == "1"
+    target = get_library_target(connection, target_id)
+    if target is None or not target["elements"]:
+        raise ValueError("目标缺少可用的 SBDB 轨道")
+    message = "目标已加入本站目录" if selected else "目标已从本站目录移出"
+    if storage.set_survey_target_selection(connection, workspace, target_id, selected=selected):
+        action = "survey_target_added" if selected else "survey_target_removed"
+        built = build_survey_catalog(connection, workspace, profile, source, message)
+        storage.insert_catalog(connection, built)
+        storage.audit(connection, workspace, "target", target_id, action, actor, message)
+    return message
 
 
 def references(detail: dict[str, Any]) -> dict[str, int | None]:
@@ -95,10 +157,14 @@ def library_context(connection: Any, workspace: str, profile: dict[str, Any] | N
     real = source == "real"
     state = library_state(connection) if real else None
     details = library_details(connection) if real else {}
+    joined = (joined_entries(details, storage.survey_target_selections(connection, workspace),
+                             profile["survey"]["max_targets"]) if real and profile is not None else {})
+    summaries = assessment_summaries(connection, workspace, profile) if real and profile is not None else {}
     catalog = storage.latest_real_catalog(connection, workspace, profile) if real and profile is not None else None
     has_method = profile is not None and supports_observation_method(profile, RANGE_RATE_METHOD)
     requested_target = query.get("library_target", [""])[0]
     selected_status = query.get("library_status", [""])[0]
+    membership = query.get("library_selected", [""])[0] if real else ""
     search = query.get("library_q", [""])[0].strip()
     try:
         page = int(query.get("library_page", ["1"])[0])
@@ -121,10 +187,14 @@ def library_context(connection: Any, workspace: str, profile: dict[str, Any] | N
                 target = {**target, "name": approach["fullname"], "source": "jpl_cad", "elements": {},
                           "physical": {"diameter_km": approach["diameter_km"]}}
         assessment = None
-        if catalog is not None and catalog_target_is_current(catalog, target):
+        cached = summaries.get(target_id)
+        if cached is not None and cached[0] == catalog_target_revision(target):
+            assessment = cached[1]
+        catalog_member = catalog is not None and catalog_target_is_current(catalog, target)
+        if catalog_member:
             assessment = catalog["coverage"]["target_assessments"].get(target_id)
-            if assessment is not None and not has_method and assessment["status"] != "no_geometry":
-                assessment = {"status": "geometry_only", "reason": "method_not_configured", "days": {}}
+        if assessment is not None and not has_method and assessment["status"] != "no_geometry":
+            assessment = {"status": "geometry_only", "reason": "method_not_configured", "days": {}}
         reason = ""
         if assessment is not None:
             evaluated_count += 1
@@ -143,12 +213,15 @@ def library_context(connection: Any, workspace: str, profile: dict[str, Any] | N
                 reason = "no_library_record"
             else:
                 reason = "cad_only" if detail["sbdb_target"] is None else "needs_catalog"
-        row = {"target": target, "detail": detail, "status": status, "reason": reason, "assessment": assessment}
+        row = {"target": target, "detail": detail, "status": status, "reason": reason, "assessment": assessment,
+               "joined": target_id in joined, "catalog_member": catalog_member}
         if requested_target == target_id:
             selection = {**row, "sources": snapshot_sources(connection, references(detail)) if detail else []}
         name = target["name"] if target["name"] is not None else ""
         designation = detail["designation"] if detail is not None else " ".join(target["aliases"])
-        if (not selected_status or status == selected_status) and search.casefold() in f"{name} {designation}".casefold():
+        if ((not selected_status or status == selected_status)
+                and (membership not in {"0", "1"} or row["joined"] == (membership == "1"))
+                and search.casefold() in f"{name} {designation}".casefold()):
             rows.append(row)
     page_size = 30
     total = len(rows)
@@ -159,7 +232,8 @@ def library_context(connection: Any, workspace: str, profile: dict[str, Any] | N
         "source": source, "state": state, "catalog": catalog, "selection": selection, "initialized": state is not None,
         "requested_target": requested_target, "rows": rows[(page - 1) * page_size:page * page_size],
         "search": search, "status": selected_status, "page": page, "page_count": page_count, "total": total,
-        "evaluated_count": evaluated_count, "can_evaluate": bool(state and profile and state["sbdb_ready_count"]),
+        "membership": membership, "joined_count": len(joined), "can_join": real and profile is not None,
+        "evaluated_count": evaluated_count,
         "model_note": f"{REAL_MODEL_LABEL}。距离、仰角和窗口由简化二体模型计算。{RCS_PROXY_LABEL}",
         "next_page": page + 1 if page * page_size < total else None,
         "needs_refresh": configured is not None and configured > state["dist_max_au"],

@@ -14,7 +14,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from beamplanner.config import StartupConfig, add_env_file_option  # noqa: E402
 from beamplanner.storage import init_db, session  # noqa: E402
-from beamplanner.target_library import ImportRequest, import_library, prepare_batch  # noqa: E402
+from beamplanner.target_library import ImportRequest, backfill_orbits, import_library, prepare_batch  # noqa: E402
 from beamplanner.utils import utcnow  # noqa: E402
 
 
@@ -27,6 +27,7 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--resume", action="store_true")
     mode.add_argument("--refresh-range", action="store_true")
+    mode.add_argument("--backfill-orbits", action="store_true", help="为 CAD 库中剩余目标批量补取 SBDB 轨道")
     parser.add_argument("--dry-run", action="store_true")
     add_env_file_option(parser)
     args = parser.parse_args()
@@ -37,6 +38,20 @@ def main() -> int:
         path = config.database(purpose="real")
         request.validate()
         started = time.perf_counter()
+        if args.backfill_orbits:
+            if any(value is not None for value in (args.start, args.years, args.dist_max, args.evaluate_limit)):
+                parser.error("--backfill-orbits 沿用已初始化的 CAD 范围")
+            if args.dry_run:
+                with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
+                    connection.row_factory = sqlite3.Row
+                    result = backfill_orbits(connection, dry_run=True)
+            else:
+                init_db(path)
+                with session(path) as connection:
+                    result = backfill_orbits(connection)
+            print(json.dumps({"db": str(path), "dry_run": args.dry_run,
+                              "elapsed_s": round(time.perf_counter() - started, 3), **result}, ensure_ascii=False))
+            return int(bool(result["failed_designations"] or result["zero_result_designations"]))
         today = utcnow().date()
         if args.dry_run:
             if path.is_file():

@@ -35,6 +35,10 @@ def _status(row: Mapping[str, Any]) -> str:
     return "几何可见，时段不足" if row["reason"] == "window_too_short" else STATUS_LABELS[row["status"]]
 
 
+def _join_status(row: Mapping[str, Any]) -> str:
+    return "加入" if row["joined"] else "未加入"
+
+
 def source_records(records: list[dict[str, Any]], workspace: str) -> str:
     rows = []
     for record in records:
@@ -46,7 +50,7 @@ def source_records(records: list[dict[str, Any]], workspace: str) -> str:
     return field_list(rows, columns=1)
 
 
-def _detail(ctx: Mapping[str, Any], workspace: str, library: Mapping[str, Any]) -> str:
+def _detail(ctx: Mapping[str, Any], workspace: str, library: Mapping[str, Any], filters: dict[str, str]) -> str:
     row = library["selection"]
     target = row["target"]
     detail = row["detail"]
@@ -59,6 +63,8 @@ def _detail(ctx: Mapping[str, Any], workspace: str, library: Mapping[str, Any]) 
     facts = [("本站评估", esc(_status(row))),
              ("直径（km）", esc(fmt_num(physical.get("diameter_km"), 3))),
              ("光学几何反照率", esc(fmt_num(physical.get("albedo"), 3)))]
+    if library["source"] == "real":
+        facts.insert(0, ("状态", _join_status(row)))
     if detail is not None:
         approach = detail["approach"]
         facts.extend((("目标编号", esc(detail["designation"])),
@@ -77,7 +83,9 @@ def _detail(ctx: Mapping[str, Any], workspace: str, library: Mapping[str, Any]) 
                     + (f'<p>{esc(library["model_note"])}</p>' if target["elements"] else "")
                     + source_records(row["sources"], workspace) + '</details>')
     catalog = library["catalog"]
-    if row["assessment"] is not None and row["status"] in {"qualified", "quality_failed", "geometry_only"}:
+    if row["joined"] and row["catalog_member"] and row["assessment"] is not None and row["status"] in {
+        "qualified", "quality_failed", "geometry_only",
+    }:
         catalog_id = catalog["id"]
         windows = page_url(workspace, "catalog", catalog=catalog_id, mode="target", target=target["id"])
         content += f'<p><a href="{windows}">查看本站窗口</a></p>'
@@ -92,7 +100,14 @@ def _detail(ctx: Mapping[str, Any], workspace: str, library: Mapping[str, Any]) 
                 rows.append(f'<tr>{td(day, mono=True)}{td(" / ".join(map(str, durations)))}<td>{action}</td></tr>')
             dates = table((("达标日期（UTC）", "left"), ("积分时长（s）", "left"), ("规划", "left")), "".join(rows))
             content += panel("达标日期", f'<div class="workbench-readout">{dates}</div>')
-    return panel(_name(target), content)
+    join_action = ""
+    if library["can_join"] and detail is not None and detail["sbdb_target"] is not None and target["elements"]:
+        label = "移出" if row["joined"] else "加入"
+        join_action = form("/actions/set_survey_target", csrf_field(ctx["csrf"]) + hidden_fields({
+            "workspace": workspace, "target": target["id"], "selected": "0" if row["joined"] else "1",
+            "library_page": library["page"], **filters,
+        }) + button(label, variant="secondary"))
+    return panel(_name(target), content, actions=join_action)
 
 
 def render(ctx: Mapping[str, Any]) -> str:
@@ -100,20 +115,16 @@ def render(ctx: Mapping[str, Any]) -> str:
     library = ctx["library"]
     base_url = page_url(workspace, "catalog")
     back = f'<a class="btn btn--secondary" href="{base_url}">返回年度机会目录</a>'
-    filters = {"library_q": library["search"], "library_status": library["status"]}
-    evaluate = ""
-    if library["can_evaluate"] and not library["requested_target"]:
-        evaluate = form("/actions/survey", csrf_field(ctx["csrf"])
-                        + hidden_fields({"workspace": workspace, "library": "1", **filters})
-                        + button("生成本站评估"))
-    head = page_head(kicker="", title="全部目标", actions=back + evaluate)
+    real = library["source"] == "real"
+    filters = {"library_q": library["search"], "library_status": library["status"],
+               "library_selected": library["membership"]}
+    head = page_head(kicker="", title="全部目标", actions=back)
     state = library["state"]
     if library["source"] == "real" and state is None and library["total"] == 0 and not library["search"]:
         return head + empty_state("真实目标库未初始化", "请管理员运行目标库初始化脚本。")
     if library["requested_target"]:
-        url = page_url(workspace, "catalog", library=1, library_q=library["search"],
-                       library_status=library["status"], library_page=library["page"])
-        detail = (_detail(ctx, workspace, library) if library["selection"] is not None
+        url = page_url(workspace, "catalog", library=1, library_page=library["page"], **filters)
+        detail = (_detail(ctx, workspace, library, filters) if library["selection"] is not None
                   else empty_state("目标不可用", "请从当前目标库选择目标。"))
         return head + f'<p><a href="{url}">返回目标列表</a></p>' + detail
     if state is not None and state["cad_query_empty"] and library["total"] == 0:
@@ -123,31 +134,41 @@ def render(ctx: Mapping[str, Any]) -> str:
         if (status == "demo") == (library["source"] == "demo"):
             selected = ' selected' if status == library["status"] else ''
             options += f'<option value="{status}"{selected}>{label}</option>'
+    membership_filter = ""
+    if real:
+        joined = " selected" if library["membership"] == "1" else ""
+        unjoined = " selected" if library["membership"] == "0" else ""
+        membership_filter = ('<label>状态<select class="input" name="library_selected"><option value="">全部</option>'
+                             f'<option value="1"{joined}>加入</option><option value="0"{unjoined}>未加入</option>'
+                             '</select></label>')
     search = ('<form class="cat-date-picker" action="/" method="get">'
               + hidden_fields({"workspace": workspace, "tab": "catalog", "library": 1})
               + f'<label>名称或编号<input class="input" type="search" name="library_q" value="{esc(library["search"])}"></label>'
               + f'<label>本站评估<select class="input" name="library_status">{options}</select></label>'
-              + button("筛选目标") + '</form>')
+              + membership_filter + button("筛选目标") + '</form>')
     rows = []
     for row in library["rows"]:
         target = row["target"]
-        url = page_url(workspace, "catalog", library=1, library_target=target["id"], library_q=library["search"],
-                       library_status=library["status"], library_page=library["page"])
+        url = page_url(workspace, "catalog", library=1, library_target=target["id"], library_page=library["page"],
+                       **filters)
+        join_status = td(_join_status(row)) if real else ""
         rows.append(f'<tr><td><a href="{url}">{esc(_name(target))}</a></td>'
-                    + td(SOURCE_LABELS.get(target["source"], target["source"])) + td(_status(row)) + '</tr>')
+                    + td(SOURCE_LABELS.get(target["source"], target["source"])) + td(_status(row)) + join_status + '</tr>')
     if not rows:
         results = empty_state("没有匹配的目标", "可清除筛选条件或返回首页。",
                               action=f'<a href="{page_url(workspace, "catalog", library=1)}">清除筛选</a>')
     else:
+        columns = (("目标", "left"), ("来源", "left"), ("本站评估", "left"))
+        if real:
+            columns += (("状态", "left"),)
         results = '<div class="workbench-readout">' + table(
-            (("目标", "left"), ("来源", "left"), ("本站评估", "left")), "".join(rows),
+            columns, "".join(rows),
         ) + '</div>'
     links = []
     for number, label in ((library["page"] - 1 if library["page"] > 1 else None, "上一页"),
                           (library["next_page"], "下一页")):
         if number is not None:
-            url = page_url(workspace, "catalog", library=1, library_q=library["search"],
-                           library_status=library["status"], library_page=number)
+            url = page_url(workspace, "catalog", library=1, library_page=number, **filters)
             links.append(f'<a class="btn btn--secondary" href="{url}">{label}</a>')
     pager = ""
     if library["total"]:
@@ -166,11 +187,9 @@ def render(ctx: Mapping[str, Any]) -> str:
             note += (f'<p class="muted">CAD 接近筛选 {esc(state["cad_year_start"])} 至 {esc(state["cad_year_end"])}'
                      f'（截止日不含） · 地心名义距离 ≤ {esc(state["dist_max_au"])} AU</p>')
             note += (f'<p class="muted">已取得 SBDB 轨道档案 {state["sbdb_ready_count"]} 个 · '
-                     f'本站已评估 {library["evaluated_count"]} 个 · 按目标编号排序</p>')
+                     f'本站已评估 {library["evaluated_count"]} 个 · 加入 {library["joined_count"]} 个</p>')
         if library["needs_refresh"]:
             note += '<p class="notice">设备名义距离上限已扩大，请管理员运行初始化脚本的 --refresh-range。</p>'
         if not library["initialized"]:
             note += '<p class="notice">真实目标库未初始化，请管理员运行初始化脚本。</p>'
-        elif library["catalog"] is None and library["can_evaluate"]:
-            note += '<p class="notice">可点击「生成本站评估」，用当前设备参数计算已有轨道档案的目标。</p>'
     return head + note + search + panel(f'{library["total"]} 个目标', results + pager)

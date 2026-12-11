@@ -18,7 +18,7 @@ from .config import Settings
 from .storage import EXPLANATION_FIELDS
 from .utils import json_dumps, sha256_text
 
-PROMPT_VERSION = "science-explanation-v1"
+PROMPT_VERSION = "science-explanation-v2"
 
 FIELD_TITLES = {
     "summary": "结论",
@@ -32,6 +32,7 @@ FIELDS = EXPLANATION_FIELDS
 SYSTEM_PROMPT = """你是地基行星雷达观测方案的科学解释助手。
 只使用用户消息中 JSON 事实包提供的信息，不引入外部知识，不补充事实包里没有的参数或结论。
 信息增益 G 是二维距离—距离率局部高斯模型下的定轨信息增益，不是探测概率或撞击风险。
+如果计算分量有 reference_prior，G 和 U 是统一参考先验情景下的估算。实际轨道误差使用目标自身的定轨协方差。
 如果事实包中的 G、效用、质量或成本为空、未知或不适用，必须按未知表述，不能填成 0 或估算值。
 如果质量未达标或存在缺失参数，必须如实说明，不能写成达标或可直接执行。
 输出必须是 JSON 对象，只包含 summary、fills、uncertainties、tradeoffs、boundary 五个字符串字段，使用简体中文。
@@ -62,6 +63,7 @@ def build_facts(
     physical = target.get("physical") or {}
     quality = proposal.get("quality") or {}
     cost = proposal.get("cost") or {}
+    components = {key: value for key, value in (proposal.get("components") or {}).items() if key != "priority_score"}
     return {
         "target": {
             "id": target["id"],
@@ -88,7 +90,7 @@ def build_facts(
             "gain_status": proposal.get("g_status"),
             "gain_dimension": proposal.get("g_dim"),
             "utility": proposal.get("u_value"),
-            "utility_components": proposal.get("components") or {},
+            "utility_components": components,
             "predicted_snr_db": quality.get("snr_db"),
             "min_snr_db": quality.get("min_snr_db"),
             "quality_status": quality.get("status"),
@@ -125,10 +127,7 @@ def _evidence_notes(items: list[Any]) -> list[str]:
 
 def trim_alternatives(rows: list[dict[str, Any]], current_id: str) -> list[dict[str, Any]]:
     """从同目标同日候选里取效用最高的三条，排除当前方案与无 u_value 的方案。"""
-    candidates = [
-        row for row in rows
-        if row["id"] != current_id and row.get("u_value") is not None
-    ]
+    candidates = [row for row in rows if row["id"] != current_id and row.get("u_value") is not None]
     candidates.sort(key=lambda row: (-row["u_value"], row["duration_s"], row["id"]))
     return [
         {
