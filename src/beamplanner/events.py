@@ -22,11 +22,12 @@ from beamplanner_status import (
     UTILITY,
     WITHDRAWN,
 )
-from .models import target_label, target_name
+from .models import supports_observation_method, target_label, target_name
 from .live_event import (
     EVENT_DURATIONS_S,
     EVENT_WINDOW_EVIDENCE,
     event_window_evidence,
+    parse_event_license,
     parse_event_search,
     parse_event_timestamp,
     select_event_window,
@@ -83,16 +84,18 @@ class WorkspaceReassessment:
 def load_fixture_events(path: Path) -> list[dict[str, Any]]:
     with path.open(encoding="utf-8") as handle:
         data = json.load(handle)
-    return data.get("events", [])
+    if not isinstance(data, dict) or not isinstance(data.get("events"), list):
+        raise ValueError(f"{path} 的 events 需要填写列表")
+    return data["events"]
 
 
 def _normalize_event(event: dict[str, Any]) -> dict[str, Any]:
-    source = event.get("source", "fixture")
-    event_type = event.get("event_type", "new_discovery")
+    source = event.get("source")
+    event_type = event.get("event_type")
     for value, label in ((source, "来源（source）"), (event_type, "类型（event_type）"), (event.get("key"), "标识（key）")):
         if not isinstance(value, str) or not value.strip():
             raise ValueError(f"请填写事件{label}")
-    version = event.get("event_version", 1)
+    version = event.get("event_version")
     if type(version) not in (int, str):
         raise ValueError("事件版本（event_version）需要整数")
     try:
@@ -202,7 +205,6 @@ def _event_proposals(*, workspace_id: str, profile: dict[str, Any], event: dict[
         return _Assessment([], "事件未记录本站搜索区间，请补充资料。")
     schedule_items = schedule["items"] if schedule is not None else []
     identity = profile["identity"]
-    methods = profile["constraints"].get("supported_methods")
     physical = prepare_physical(target["physical"])
     policy = prepare_policy(profile.get("policy"))
     real_event = event.get("source") == "jpl_cad+sbdb"
@@ -213,10 +215,10 @@ def _event_proposals(*, workspace_id: str, profile: dict[str, Any], event: dict[
             schedule_items=[], now=now, nearest_first=False,
         )
         geometry = None if window is None else _event_geometry(window)
+        if window is not None and not supports_observation_method(profile, window.method):
+            return _Assessment([], "设备未配置测距/测速方式。", geometry)
         if note:
             return _Assessment([], note, geometry)
-        if methods is None or window.method not in methods:
-            return _Assessment([], "设备未配置测距/测速方式。", geometry)
         if not physical.usable_for_event:
             return _Assessment([], "缺少有效的直径或反照率，不能估计观测质量。", geometry)
         proposals = []
@@ -249,8 +251,6 @@ def _event_proposals(*, workspace_id: str, profile: dict[str, Any], event: dict[
             note = "按当前设备配置计算本站窗口。"
         return _Assessment(proposals, note, geometry)
 
-    if not physical.usable_for_event:
-        return _Assessment([], "缺少有效的直径或反照率，不能估计观测质量。", None)
     search_payload = event.get("search") if isinstance(event.get("search"), dict) else {}
     anchor = search_payload.get("cad_anchor")
     anchor_at = None
@@ -277,12 +277,17 @@ def _event_proposals(*, workspace_id: str, profile: dict[str, Any], event: dict[
                 duration_s=duration,
             )
             search_d = search
-        if window_d is None or note_d:
+        if window_d is None:
             failure_note = note_d or failure_note
             continue
-        if methods is None or window_d.method not in methods:
-            return _Assessment([], "设备未配置测距/测速方式。", primary_geometry)
         geometry_d = _event_geometry(window_d)
+        if not supports_observation_method(profile, window_d.method):
+            return _Assessment([], "设备未配置测距/测速方式。", geometry_d)
+        if not physical.usable_for_event:
+            return _Assessment([], "缺少有效的直径或反照率，不能估计观测质量。", geometry_d)
+        if note_d:
+            failure_note = note_d
+            continue
         searches.append(search_d)
         if primary_geometry is None:
             primary_geometry = geometry_d
@@ -452,7 +457,8 @@ def _snapshot_event(payload: str | None) -> dict[str, Any]:
     event = raw.get("event") if isinstance(raw, dict) else None
     if not isinstance(event, dict):
         raise ValueError("缺少有效的原始事件对象")
-    return _normalize_event(event)
+    # 旧快照保存原始输入，缺失字段沿用当时确定去重键和版本的规则。
+    return _normalize_event({"source": "fixture", "event_type": "new_discovery", "event_version": 1, **event})
 
 
 def _reassessment_rows(connection: Any, workspace_id: str) -> list[Any]:
@@ -605,6 +611,7 @@ def _prepare_event(workspace_id: str, profile: dict[str, Any], event: dict[str, 
                    *, schedule: dict[str, Any] | None) -> _PreparedEvent:
     raw = event
     event = _normalize_event(event)
+    event["license"] = parse_event_license(event.get("license"))
     target = _event_target(event)
     if target is not None and "search" not in event:
         raise ValueError("请填写事件搜索区间（search）")
@@ -682,7 +689,7 @@ def _ingest_event(
         http_status=200,
         sha256=sha256_text(snapshot_json),
         payload_json=snapshot_json,
-        license_text=event.get("license", "团队合成测试事件"),
+        license_text=event["license"],
         notes=event.get("notes", ""),
     )
     # 4. 只有不旧、且不会覆盖更新的档案时，才更新共享的 targets 表。

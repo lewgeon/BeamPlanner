@@ -7,6 +7,7 @@ Beamplanner helps an observatory scheduler select annual observation opportuniti
 ## Run and install
 
 The local server requires Python 3.11 or newer and uses the standard library. Before first use, create a platform administrator on the host. Sign in and set a personal password to provision observer accounts and assign workspaces.
+Copy `.env.example` to `.env` in the project root and fill in the target source, database path and listener settings. Use `--env-file <path>` to select a different configuration file.
 
 ```powershell
 python scripts/create_admin.py --username admin
@@ -19,7 +20,7 @@ Open the [local workspace](http://127.0.0.1:8000/). For a separate desktop windo
 
 The four workspace sections appear across the top by default. On desktop, use the navigation layout button at the upper right to move the same sections to the left. The browser remembers the preference and uses top navigation in narrow windows. Catalogue search and pagination within a selected scope, event selection and schedule month changes update in place and support browser history.
 
-1. **Set equipment capability.** Open the equipment editor to enter synthetic station coordinates, radar parameters and operating constraints. Save and generate a catalogue for the new profile. Published schedules retain their versions. Administrators can set `BEAM_EQUIPMENT_CONFIG` to the initial TOML file. It defaults to `configs/equipment_demo.toml`.
+1. **Set equipment capability.** Open the equipment editor to enter synthetic station coordinates, radar parameters and operating constraints. Save and generate a catalogue for the new profile. Published schedules retain their versions.
 2. **Browse the annual catalogue.** The window chart marks dates with scheduled observations. Expand the published agenda in the date view to check equipment occupancy. Choose a target and UTC date, then select the plan action to generate or load candidates and compare time slots, durations, predicted quality, and schedule status. The bundled example covers 2027.
 3. **Review a proposal.** In the panel, check preparation, integration, and required equipment time. Expand the published schedule to see tasks and overlaps on the relevant UTC dates. The calculation window, quality, benefit, and cost evidence can also be expanded.
 4. **Preview and publish.** Review proposed additions, removals, and equipment conflicts in the panel. Rejecting the preview returns to the proposal and preserves the schedule. Confirming opens the observation date in the newly published schedule, creating the first version in an empty workspace.
@@ -27,18 +28,21 @@ The four workspace sections appear across the top by default. On desktop, use th
 
 ## Data and services
 
-The demo uses SQLite, synthetic two-body ephemerides and a synthetic schedule. A catalogue snapshot saves all coarse windows found during its scan. Event windows are calculated from the event's orbital snapshot and the current station configuration. Equipment edits trigger a new assessment, and the inbox reports missing orbital data or a search with no visible windows. G represents local Gaussian range/range-rate information gain. Energy and monetary estimates rely on the demo equipment power assumptions. Model-generated scientific explanations are wired into the proposal page; configure `BEAM_LLM_ENDPOINT / BEAM_LLM_API_KEY / BEAM_LLM_MODEL` to enable them, otherwise the page shows configuration guidance only.
+We use Huawei Cloud RDS for PostgreSQL to store application data and Huawei Cloud Redis to cache observation windows in the annual catalogue. The local demo runs on SQLite and requires neither service.
+
+Open **All targets** in the annual catalogue to inspect target records and station assessments. In real mode, `scripts/init_targets.py` stores a JPL CAD snapshot and SBDB details for a fixed sample. Workspaces then generate catalogues for their own equipment.
+
+The demo uses synthetic two-body ephemerides and a synthetic schedule. A coarse scan finds catalogue windows, and local refinement sets their boundaries to minute resolution. The date view and daily planning share a rescan for continuous visible segments. Event windows are calculated from the event's orbital snapshot and the current station configuration. Equipment edits trigger a new assessment, and the inbox reports missing orbital data or a search with no visible windows. G represents local Gaussian range/range-rate information gain. Energy and monetary estimates rely on the demo equipment power assumptions. Model-generated scientific explanations are wired into the proposal page; configure `BEAM_LLM_ENDPOINT / BEAM_LLM_API_KEY / BEAM_LLM_MODEL` to enable them, otherwise the page shows configuration guidance only.
 
 ## Development
 
 ```powershell
-python scripts/demo_scenario.py full --db data/demo.db --targets 8
-$env:BEAM_DB_PATH = "data/demo.db"
-python run.py
+python scripts/demo_scenario.py full --targets 8
+python run.py --env-file configs/demo.env
 python -m unittest discover -s tests -v
 ```
 
-`demo_scenario.py empty` prepares an empty workspace. `demo_scenario.py full` prepares a database with synthetic targets and a schedule. Both print the demo credentials on first run. To replay the current demo, create a separate database with `--db tmp/replay.db`, inject events into that database and launch the service with `BEAM_DB_PATH` set to it. The [user manual](docs/用户使用手册.md) covers account names, workspace handovers, deactivation and host-assisted password recovery.
+`demo_scenario.py empty` prepares an empty workspace. `demo_scenario.py full` prepares a database with synthetic targets and a schedule. Both print the demo credentials on first run. To replay the demo separately, copy `configs/demo.env` to `tmp/replay.env` and set `BEAM_DB_PATH=tmp/demo/replay.db` there. Pass `--env-file tmp/replay.env` to setup, injection and startup. The [user manual](docs/用户使用手册.md) covers account names, workspace handovers, deactivation and host-assisted password recovery.
 
 See the [architecture](docs/架构与对象.md) and [data assumptions](docs/数据与假设.md).
 

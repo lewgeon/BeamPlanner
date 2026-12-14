@@ -7,6 +7,7 @@ from tests.support import TempV2
 
 from beamplanner_status import FEASIBILITY_URGENCY, KNOWN, SUPERSEDED, UNKNOWN, UTILITY
 from beamplanner.events import ingest_event, ingest_fixture_events, load_fixture_events
+from beamplanner.live_event import build_event_from_target
 from beamplanner.proposals import rank_proposals
 from beamplanner.storage import (
     insert_notification,
@@ -23,6 +24,32 @@ from beamplanner.utils import sha256_text
 
 
 class EventTests(unittest.TestCase):
+    def test_new_events_require_explicit_metadata_and_license_before_writing(self):
+        workspace = self.temp.workspace
+        event = {"key": "missing-provenance", "source": "jpl_cad+sbdb", "event_type": "new_discovery",
+                 "event_version": 1, "license": "JPL SSD API 使用政策"}
+        with session(self.temp.settings.db_path) as connection:
+            profile = latest_profile(connection, workspace)
+            original_events = list_events(connection, workspace)
+            snapshot_count = connection.execute("SELECT count(*) FROM source_snapshots").fetchone()[0]
+            for field in ("source", "event_type", "event_version", "license"):
+                invalid = {key: value for key, value in event.items() if key != field}
+                with self.subTest(missing=field), self.assertRaisesRegex(ValueError, rf"（{field}）"):
+                    ingest_event(connection, workspace_id=workspace, profile=profile, event=invalid)
+            for invalid in (None, "", " ", 42):
+                with self.subTest(license=invalid), self.assertRaisesRegex(ValueError, "（license）"):
+                    ingest_event(connection, workspace_id=workspace, profile=profile, event={**event, "license": invalid})
+            self.assertEqual(list_events(connection, workspace), original_events)
+            self.assertEqual(connection.execute("SELECT count(*) FROM source_snapshots").fetchone()[0], snapshot_count)
+
+    def test_real_event_builder_requires_license_and_synthetic_builder_supplies_it(self):
+        target = {"id": "test-target"}
+        start, end = "2027-01-29T00:00:00Z", "2027-01-31T00:00:00Z"
+        steps = {"coarse_step_s": 3600, "refine_step_s": 60}
+        self.assertEqual(build_event_from_target(target, start, end, **steps)["license"], "团队合成虚拟目标")
+        with self.assertRaisesRegex(ValueError, "（license）"):
+            build_event_from_target(target, start, end, **steps, source="jpl_cad+sbdb", is_synthetic=False)
+
     def test_event_order_matches_notification_policy(self) -> None:
         def option(id_, mode, duration, u):
             return dict(id=id_, target_id="A", ranking_mode=mode, duration_s=duration,
@@ -46,6 +73,16 @@ class EventTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.temp.cleanup()
+
+    def test_fixture_distinguishes_an_empty_list_from_a_missing_field(self):
+        path = self.temp.directory / "events.json"
+        path.write_text('{"events": []}', encoding="utf-8")
+        self.assertEqual(load_fixture_events(path), [])
+        for content in ("{}", '{"events": null}'):
+            with self.subTest(content=content):
+                path.write_text(content, encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "events.json.*events"):
+                    load_fixture_events(path)
 
     def test_recent_inbox_and_poll_cursor_do_not_consume_newer_unread(self) -> None:
         workspace = self.temp.workspace

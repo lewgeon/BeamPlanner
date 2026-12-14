@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
 from beamplanner_status import ACTIVE, UNKNOWN
@@ -95,12 +96,12 @@ def inject(
     }
 
 
-def print_result(settings, workspace_id: str, workspace_name: str, payload: dict[str, Any]) -> None:
+def print_result(db_path: Path, workspace_id: str, workspace_name: str, payload: dict[str, Any]) -> None:
     result = payload["result"]
     best = payload["best"]
     assessment = payload["assessment"]
     window = assessment.get("assessment_window")
-    print(f"数据库：{settings.db_path}")
+    print(f"数据库：{db_path}")
     print(f"工作区：{workspace_id}（{workspace_name}）")
     print(f"目标：{payload['label']}（合成）")
     print(f"结果：{result['status']}")

@@ -243,6 +243,38 @@ def coarse_windows(
     return coarse_windows_for_targets([target], profile, start, end, step_s)[0]
 
 
+def refine_window_bounds(
+    window: Window, target: dict[str, Any], profile: dict[str, Any],
+    scan_start: datetime, scan_end: datetime, step_s: int,
+) -> tuple[datetime, datetime]:
+    """在相邻的粗筛采样点之间查找靠窗口内侧的可见边界。"""
+    coarse_step = timedelta(seconds=window.coarse_step_s)
+    fine_step = timedelta(seconds=step_s)
+    tick = timedelta(microseconds=1)
+
+    def visible(at: datetime) -> bool:
+        state = visibility(at, target, profile)
+        return state is not None and state["visible"]
+
+    def transition(inside: datetime, outside: datetime, direction: int) -> datetime:
+        lo, hi = 0, (abs(outside - inside) + fine_step - tick) // fine_step
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            if visible(inside + direction * mid * fine_step):
+                lo = mid
+            else:
+                hi = mid
+        return inside + direction * lo * fine_step
+
+    start, end = window.start, window.end
+    if start > scan_start:
+        start = transition(start, start - coarse_step, -1)
+    if end < scan_end or not visible(end):
+        last_coarse_sample = scan_start + ((end - scan_start - tick) // coarse_step) * coarse_step
+        end = transition(last_coarse_sample, end, 1)
+    return start, end
+
+
 def refine_windows(
     window: Window,
     target: dict[str, Any],

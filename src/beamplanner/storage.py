@@ -18,6 +18,7 @@ from beamplanner_status import (
     UNKNOWN,
 )
 from .config import EquipmentProfileError, validate_equipment
+from .postgres import PostgresConnection, schema_statements
 from .utils import json_dumps, json_loads, stable_id, utcnow_iso
 
 SCHEMA = f"""
@@ -112,6 +113,44 @@ CREATE TABLE IF NOT EXISTS source_snapshots (
     license TEXT,
     payload TEXT NOT NULL,
     notes TEXT
+);
+
+CREATE TABLE IF NOT EXISTS global_source_snapshots (
+    id INTEGER PRIMARY KEY,
+    source TEXT NOT NULL,
+    url TEXT NOT NULL,
+    fetched_at TEXT NOT NULL,
+    http_status INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    license TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    UNIQUE (source, url, sha256)
+);
+
+CREATE TABLE IF NOT EXISTS target_library_details (
+    target_id TEXT PRIMARY KEY REFERENCES targets(id),
+    designation TEXT NOT NULL UNIQUE,
+    cad_snapshot_id INTEGER NOT NULL REFERENCES global_source_snapshots(id),
+    sbdb_snapshot_id INTEGER REFERENCES global_source_snapshots(id),
+    sbdb_target TEXT,
+    approach TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS survey_target_selections (
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    target_id TEXT NOT NULL REFERENCES target_library_details(target_id) ON DELETE CASCADE,
+    selected INTEGER NOT NULL DEFAULT 1 CHECK(selected IN (0, 1)),
+    PRIMARY KEY(workspace_id, target_id)
+);
+
+CREATE TABLE IF NOT EXISTS survey_target_assessments (
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    scope TEXT NOT NULL,
+    target_id TEXT NOT NULL REFERENCES target_library_details(target_id) ON DELETE CASCADE,
+    revision TEXT NOT NULL,
+    assessment TEXT NOT NULL,
+    opportunities BLOB NOT NULL,
+    PRIMARY KEY(workspace_id, scope, target_id)
 );
 
 CREATE TABLE IF NOT EXISTS events (
@@ -277,7 +316,9 @@ CREATE INDEX IF NOT EXISTS idx_schedule_workspace ON schedule_versions(workspace
 """
 
 
-def connect(path: Path | str) -> sqlite3.Connection:
+def connect(path: Path | str) -> sqlite3.Connection | PostgresConnection:
+    if isinstance(path, str) and path.startswith(("postgresql://", "postgres://")):
+        return PostgresConnection(path)
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(str(target), timeout=30)
@@ -289,6 +330,12 @@ def connect(path: Path | str) -> sqlite3.Connection:
 
 def init_db(path: Path | str) -> None:
     with session(path) as connection:
+        if isinstance(connection, PostgresConnection):
+            with write_transaction(connection):
+                for statement in schema_statements(SCHEMA):
+                    connection.execute(statement)
+                _set_schema_version(connection)
+            return
         connection.executescript(SCHEMA)
         connection.execute("BEGIN IMMEDIATE")
         columns = {row["name"] for row in connection.execute("PRAGMA table_info(users)")}
@@ -296,6 +343,11 @@ def init_db(path: Path | str) -> None:
             if flag not in columns:
                 connection.execute(f"ALTER TABLE users ADD COLUMN {flag} INTEGER NOT NULL DEFAULT 0")
         proposal_columns = {row["name"] for row in connection.execute("PRAGMA table_info(proposals)")}
+        # 早期方案只记录积分时段。沿用 v0.4.12 首次引入准备字段时的迁移口径。
+        if "setup_seconds" not in proposal_columns:
+            connection.execute("ALTER TABLE proposals ADD COLUMN setup_seconds INTEGER NOT NULL DEFAULT 0")
+        if "setup_scope" not in proposal_columns:
+            connection.execute("ALTER TABLE proposals ADD COLUMN setup_scope TEXT NOT NULL DEFAULT 'window'")
         if "target_orbit_version" not in proposal_columns:
             connection.execute("ALTER TABLE proposals ADD COLUMN target_orbit_version TEXT")
         if "target_snapshot_id" not in proposal_columns:
@@ -304,10 +356,18 @@ def init_db(path: Path | str) -> None:
             connection.execute("ALTER TABLE proposals ADD COLUMN target_input_hash TEXT")
         if "record_id" not in proposal_columns:
             connection.execute("ALTER TABLE proposals ADD COLUMN record_id TEXT")
-        connection.execute(
-            "INSERT INTO meta(key, value) VALUES('schema_version', '10') "
-            "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
-        )
+        selection_columns = {row["name"] for row in connection.execute("PRAGMA table_info(survey_target_selections)")}
+        if "selected" not in selection_columns:
+            connection.execute("ALTER TABLE survey_target_selections ADD COLUMN selected INTEGER NOT NULL DEFAULT 1 "
+                               "CHECK(selected IN (0, 1))")
+        _set_schema_version(connection)
+
+
+def _set_schema_version(connection: sqlite3.Connection | PostgresConnection) -> None:
+    connection.execute(
+        "INSERT INTO meta(key, value) VALUES('schema_version', '13') "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+    )
 
 
 @contextmanager
@@ -596,6 +656,19 @@ def latest_profile(connection: sqlite3.Connection, workspace_id: str) -> dict[st
     return profile
 
 
+def get_profile_version(connection: sqlite3.Connection, workspace_id: str,
+                        profile_id: str, version: str) -> dict[str, Any] | None:
+    row = connection.execute(
+        "SELECT payload FROM equipment_profiles WHERE workspace_id=? AND id=? AND version=?",
+        (workspace_id, profile_id, version),
+    ).fetchone()
+    if row is None:
+        return None
+    profile = _decode_profile(row["payload"])
+    validate_equipment(profile)
+    return profile
+
+
 def list_profiles(connection: sqlite3.Connection, workspace_id: str) -> list[dict[str, Any]]:
     rows = connection.execute(
         "SELECT * FROM equipment_profiles WHERE workspace_id = ? ORDER BY created_at DESC, rowid DESC",
@@ -657,13 +730,35 @@ def get_target(connection: sqlite3.Connection, target_id: str) -> dict[str, Any]
     return _target_from_row(row)
 
 
-def list_targets(connection: sqlite3.Connection, limit: int | None = None) -> list[dict[str, Any]]:
-    sql = "SELECT * FROM targets ORDER BY canonical_id"
-    if limit is None:
-        rows = connection.execute(sql).fetchall()
-    else:
-        rows = connection.execute(sql + " LIMIT ?", (limit,)).fetchall()
+def list_targets(connection: sqlite3.Connection, limit: int | None = None, *,
+                 target_source: str | None = None) -> list[dict[str, Any]]:
+    sql = "SELECT * FROM targets"
+    parameters: list[int] = []
+    if target_source is not None:
+        sql += " WHERE is_synthetic = ?"
+        parameters.append(int(target_source == "demo"))
+    sql += " ORDER BY canonical_id"
+    if limit is not None:
+        sql += " LIMIT ?"
+        parameters.append(limit)
+    rows = connection.execute(sql, parameters)
     return [_target_from_row(row) for row in rows]
+
+
+def survey_target_selections(connection: sqlite3.Connection, workspace_id: str) -> dict[str, bool]:
+    return {row["target_id"]: bool(row["selected"]) for row in connection.execute(
+        "SELECT target_id, selected FROM survey_target_selections WHERE workspace_id=?", (workspace_id,)
+    )}
+
+
+def set_survey_target_selection(connection: sqlite3.Connection, workspace_id: str, target_id: str,
+                                *, selected: bool) -> bool:
+    changed = connection.execute(
+        "INSERT INTO survey_target_selections(workspace_id, target_id, selected) VALUES(?, ?, ?) "
+        "ON CONFLICT(workspace_id, target_id) DO UPDATE SET selected=excluded.selected "
+        "WHERE survey_target_selections.selected <> excluded.selected", (workspace_id, target_id, int(selected)),
+    )
+    return changed.rowcount > 0
 
 
 def insert_snapshot(
@@ -681,10 +776,10 @@ def insert_snapshot(
 ) -> int:
     cursor = connection.execute(
         "INSERT INTO source_snapshots(workspace_id, source, url, fetched_at, http_status, sha256, "
-        "license, payload, notes) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "license, payload, notes) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
         (workspace_id, source, url, fetched_at, http_status, sha256, license_text, payload_json, notes),
     )
-    return int(cursor.lastrowid)
+    return int(cursor.fetchone()[0])
 
 
 def insert_event(connection: sqlite3.Connection, event: dict[str, Any]) -> None:
@@ -719,6 +814,15 @@ def require_canonical_event_keys(connection: sqlite3.Connection, workspace_id: s
     规范为 JSON 数组 [来源, 编号, 事件版本]，三个元素类型依次为文本、文本、整数，且第三个元素等于 event_version
     无返回值，发现问题直接报错
     """
+    if isinstance(connection, PostgresConnection):
+        for row in connection.execute(
+            "SELECT id, dedupe_key, event_version FROM events WHERE workspace_id=?", (workspace_id,),
+        ):
+            key = json_loads(row["dedupe_key"], None)
+            if (not isinstance(key, list) or len(key) != 3 or not all(isinstance(value, str) for value in key[:2])
+                    or type(key[2]) is not int or key[2] != row["event_version"]):
+                raise _invalid_event_key(row)
+        return
     row = connection.execute(
         "SELECT id, dedupe_key, event_version FROM events WHERE workspace_id = ? "
         "AND CASE WHEN json_valid(dedupe_key) AND typeof(event_version) = 'integer' THEN "
@@ -732,8 +836,12 @@ def require_canonical_event_keys(connection: sqlite3.Connection, workspace_id: s
         if type(row["event_version"]) is not int:
             raise ValueError(f"事件 {row['id']} 的去重键 {row['dedupe_key']!r} 使用了非整数版本 "
                              f"{row['event_version']!r}")
-        raise ValueError(f"事件 {row['id']} 的去重键 {row['dedupe_key']!r} 格式无效，"
-                         f"需要使用 [来源, 编号, {row['event_version']}]，请重建旧业务数据")
+        raise _invalid_event_key(row)
+
+
+def _invalid_event_key(row) -> ValueError:
+    return ValueError(f"事件 {row['id']} 的去重键 {row['dedupe_key']!r} 格式无效，"
+                      f"需要使用 [来源, 编号, {row['event_version']}]，请重建旧业务数据")
 
 
 def find_event(connection: sqlite3.Connection, workspace_id: str, dedupe_key: str) -> dict[str, Any] | None:
@@ -892,6 +1000,44 @@ def latest_catalog(connection: sqlite3.Connection, workspace_id: str) -> dict[st
         (workspace_id,),
     ).fetchone()
     return _catalog_row(row) if row else None
+
+
+def catalog_source(catalog: dict[str, Any]) -> str | None:
+    coverage = catalog["coverage"]
+    if "target_source" in coverage:
+        return coverage["target_source"]
+    windows = catalog["opportunities"]
+    if windows and all(window.get("is_synthetic") is True for window in windows):
+        return "demo"
+    return None
+
+
+def latest_catalog_for_source(connection: sqlite3.Connection, workspace_id: str, source: str) -> dict[str, Any] | None:
+    stored_source = ("CASE WHEN coverage IS JSON OBJECT THEN coverage::json ->> 'target_source' END"
+                     if isinstance(connection, PostgresConnection)
+                     else "CASE WHEN json_valid(coverage) THEN json_extract(coverage, '$.target_source') END")
+    rows = connection.execute(
+        f"SELECT * FROM catalog_versions WHERE workspace_id=? AND ({stored_source}=? "
+        f"OR (?='demo' AND {stored_source} IS NULL)) ORDER BY generated_at DESC, rowid DESC",
+        (workspace_id, source, source),
+    )
+    for row in rows:
+        catalog = _catalog_row(row)
+        if catalog_source(catalog) == source:
+            return catalog
+    return None
+
+
+def latest_real_catalog(connection: sqlite3.Connection, workspace_id: str,
+                        profile: dict[str, Any]) -> dict[str, Any] | None:
+    stored_source = ("(coverage::json ->> 'target_source')" if isinstance(connection, PostgresConnection)
+                     else "json_extract(coverage, '$.target_source')")
+    row = connection.execute(
+        "SELECT * FROM catalog_versions WHERE workspace_id=? AND equipment_profile_id=? AND profile_version=? "
+        f"AND {stored_source}='real' ORDER BY generated_at DESC, rowid DESC LIMIT 1",
+        (workspace_id, profile["identity"]["id"], profile["identity"]["version"]),
+    ).fetchone()
+    return _catalog_row(row) if row is not None else None
 
 
 def list_catalogs(connection: sqlite3.Connection, workspace_id: str, limit: int = 20) -> list[dict[str, Any]]:
@@ -1151,10 +1297,10 @@ def insert_notification(
         return None
     cursor = connection.execute(
         "INSERT INTO notifications(workspace_id, event_id, proposal_id, type, dedupe_key, title, body, created_at) "
-        "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+        "VALUES(?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
         (workspace_id, event_id, proposal_id, type, dedupe_key, title, body, utcnow_iso()),
     )
-    return int(cursor.lastrowid)
+    return int(cursor.fetchone()[0])
 
 
 def list_notifications(

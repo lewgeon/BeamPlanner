@@ -3,7 +3,6 @@ from __future__ import annotations
 import argparse
 import secrets
 import sys
-from dataclasses import replace
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -14,7 +13,7 @@ from beamplanner_status import IDEMPOTENT, READY, UTILITY  # noqa: E402
 from app.render import render_page  # noqa: E402
 from app.server import BeamHandler, COOKIE_NAME  # noqa: E402
 from beamplanner.auth import create_session, create_user  # noqa: E402
-from beamplanner.config import load_settings, project_path  # noqa: E402
+from beamplanner.config import ConfigError, StartupConfig, add_env_file_option  # noqa: E402
 from beamplanner.demo import DEMO_WORKSPACE_ID, seed_workspace, synthetic_target  # noqa: E402
 from beamplanner.events import ingest_fixture_events  # noqa: E402
 from beamplanner.schedule import confirm_preview, preview_proposal  # noqa: E402
@@ -30,27 +29,32 @@ from beamplanner.utils import parse_iso, utcnow  # noqa: E402
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="在独立的新数据库中验证工作台流程")
-    parser.add_argument("--db", required=True)
+    add_env_file_option(parser)
     parser.add_argument("--replay-at", help="指定排程回放时刻（ISO 8601）")
     args = parser.parse_args()
     try:
         replay_at = parse_iso(args.replay_at) if args.replay_at is not None else None
     except ValueError:
         parser.error("--replay-at 需要 ISO 8601 日期时间")
-    settings = load_settings()
-    db_path = project_path(args.db)
-    if db_path.exists() or db_path.resolve() == settings.db_path.resolve():
-        parser.error("--db 需要尚未创建的独立数据库路径")
-    settings = replace(settings, db_path=db_path)
+    try:
+        config = StartupConfig(args.env_file)
+        settings = config.smoke_settings()
+        profile = config.equipment()
+    except ConfigError as exc:
+        parser.error(str(exc))
     if replay_at is not None:
         print("排程回放时刻：", replay_at.isoformat())
-    init_db(settings.db_path)
-    with session(settings.db_path) as connection:
+    database = settings.database_target
+    init_db(database)
+    with session(database) as connection:
+        if connection.execute("SELECT 1 FROM workspaces LIMIT 1").fetchone():
+            parser.error("验证需要空的独立数据库")
         owner = create_user(connection, "owner", secrets.token_urlsafe(16))
         token, _ = create_session(connection, owner["id"])
         summary = seed_workspace(
             connection,
-            settings,
+            profile=profile,
+            fixture_dir=settings.fixture_dir,
             workspace_id=DEMO_WORKSPACE_ID,
             user_id=owner["id"],
             target_count=8,
@@ -68,7 +72,7 @@ def main() -> None:
         print(tab, "page", len(page))
 
     selection = {"catalog": summary["catalog"], "target": synthetic_target(2)["id"], "day": "2027-01-01"}
-    with session(settings.db_path) as connection:
+    with session(database) as connection:
         handler._begin_authorized_write(connection, owner["id"], "member", DEMO_WORKSPACE_ID)
         handler._dispatch("generate_day_proposals", selection, connection, DEMO_WORKSPACE_ID, owner["id"],
                           now=utcnow() if replay_at is None else replay_at)
@@ -79,7 +83,8 @@ def main() -> None:
         raise AssertionError("没有收益轨方案")
     proposal = utility[0]
     print("selected proposal:", proposal["id"], "U", proposal["u_value"])
-    with session(settings.db_path) as connection:
+    confirmed = None
+    with session(database) as connection:
         profile = ctx["profile"]
         base = latest_schedule(connection, DEMO_WORKSPACE_ID)
         preview = preview_proposal(
@@ -114,6 +119,7 @@ def main() -> None:
             assert again["status"] == IDEMPOTENT
             assert again["version"]["id"] == result["version"]["id"]
             assert latest_schedule(connection, DEMO_WORKSPACE_ID)["id"] == result["version"]["id"]
+            confirmed = result["version"]["id"]
             print("confirmed:", result["version"]["id"])
         else:
             print("proposal blocked by locked schedule; preview retained")
@@ -142,6 +148,11 @@ def main() -> None:
         assert notifications
         assert get_proposal(connection, "ws-other", proposal["id"]) is None
         print("notifications:", len(notifications), "tenant isolation: ok")
+
+    if confirmed is not None:
+        with session(database, read_snapshot=True) as connection:
+            assert latest_schedule(connection, DEMO_WORKSPACE_ID)["id"] == confirmed
+        print("schedule read from a new connection:", confirmed)
 
     print("smoke passed")
 

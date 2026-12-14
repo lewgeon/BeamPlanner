@@ -11,18 +11,18 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 
-from tests.support import TempV2
+from tests.support import TempV2, fixture_settings, write_config, EQUIPMENT_FIXTURE
 
-from beamplanner.config import load_settings, project_path
-from beamplanner.demo import DEMO_DB_PATH, DEMO_WORKSPACE_ID
-from beamplanner.storage import init_db, latest_catalog, list_workspaces, session
+from beamplanner.config import DEMO_DB_DIR, DEMO_ENV_FILE, StartupConfig
+from beamplanner.demo import DEMO_WORKSPACE_ID
+from beamplanner.storage import get_workspace, init_db, latest_catalog, list_workspaces, session
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class SeedDecouplingTests(unittest.TestCase):
     def test_runtime_settings_have_no_auto_seed(self) -> None:
-        self.assertFalse(hasattr(load_settings(), "auto_seed"))
+        self.assertFalse(hasattr(fixture_settings(), "auto_seed"))
 
     def test_startup_modules_do_not_reference_demo_seed(self) -> None:
         for name in ("run.py", "app/server.py"):
@@ -35,7 +35,7 @@ class SeedDecouplingTests(unittest.TestCase):
 
         directory = Path(tempfile.mkdtemp(prefix="beamplanner-empty-"))
         self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
-        settings = replace(load_settings(), db_path=directory / "empty.db")
+        settings = replace(fixture_settings(), db_path=directory / "empty.db")
 
         prepare_database(settings)
 
@@ -45,19 +45,17 @@ class SeedDecouplingTests(unittest.TestCase):
             self.assertEqual(row["n"], 0)
 
     def test_demo_loader_defaults_to_separate_database(self) -> None:
-        self.assertEqual(project_path(DEMO_DB_PATH), ROOT / "data" / "demo.db")
+        config = StartupConfig(DEMO_ENV_FILE)
+        self.assertEqual(config.database(purpose="demo"), ROOT / "data" / "demo.db")
         self.assertEqual(DEMO_WORKSPACE_ID, "ws-station")
-        for name in ("demo_scenario.py",):
-            source = (ROOT / "scripts" / name).read_text(encoding="utf8")
-            self.assertIn('"--db", default=DEMO_DB_PATH', source)
-            self.assertIn('"--workspace", default=DEMO_WORKSPACE_ID', source)
 
     def test_source_dry_run_reports_request_without_creating_database(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "unopened.db"
-            env = {**os.environ, "BEAM_DB_PATH": str(path), "PYTHONIOENCODING": "utf-8"}
+            config = write_config(path.with_suffix(".env"), BEAM_DB_PATH=path)
+            env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
             args = [sys.executable, "-B", str(ROOT / "scripts/fetch_source.py"), "--workspace", "test-station",
-                    "--start", "2027-02-01", "--end", "2027-02-05"]
+                    "--start", "2027-02-01", "--end", "2027-02-05", "--env-file", str(config)]
             dry_run = subprocess.run(args + ["--dry-run"], capture_output=True, encoding="utf-8", env=env)
             self.assertEqual(dry_run.returncode, 0, dry_run.stderr)
             result = literal_eval(dry_run.stdout)
@@ -69,13 +67,16 @@ class SeedDecouplingTests(unittest.TestCase):
             self.assertIn("工作区 'test-station' 不存在", actual.stderr)
 
     def test_demo_loader_distinguishes_duplicate_from_invalid_username(self) -> None:
-        directory = Path(tempfile.mkdtemp(prefix="beamplanner-seed-"))
+        DEMO_DB_DIR.mkdir(parents=True, exist_ok=True)
+        directory = Path(tempfile.mkdtemp(prefix="beamplanner-seed-", dir=DEMO_DB_DIR))
         self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
         db_path = directory / "seed.db"
+        config = write_config(directory / "demo.env", BEAM_TARGET_SOURCE="demo", BEAM_DB_PATH=db_path,
+                              BEAM_EQUIPMENT_CONFIG=EQUIPMENT_FIXTURE)
         script = ROOT / "scripts" / "demo_scenario.py"
         env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
-        common = [sys.executable, str(script), "empty", "--db", str(db_path)]
-        injection = [sys.executable, str(script), "inject", "--db", str(db_path), "--username", "demo-ops"]
+        common = [sys.executable, str(script), "empty", "--env-file", str(config)]
+        injection = [sys.executable, str(script), "inject", "--env-file", str(config), "--username", "demo-ops"]
         unprepared = subprocess.run(injection, capture_output=True, encoding="utf-8", env=env)
         self.assertEqual(unprepared.returncode, 1)
         self.assertIn("先用 empty 或 full", unprepared.stdout)
@@ -98,28 +99,56 @@ class SeedDecouplingTests(unittest.TestCase):
         self.assertEqual(names, ["demo-ops"])
 
     def test_state_commands_report_legacy_catalog_without_traceback(self):
-        temp = TempV2()
+        DEMO_DB_DIR.mkdir(parents=True, exist_ok=True)
+        temp = TempV2(directory=DEMO_DB_DIR)
         self.addCleanup(temp.cleanup)
         db_path = temp.settings.db_path
-        commands = (
-            (["scripts/demo_scenario.py", "status", "--db", str(db_path)], {}),
-            (["scripts/inspect_state.py"], {"BEAM_DB_PATH": str(db_path)}),
-        )
+        config = write_config(temp.directory / "demo.env", BEAM_TARGET_SOURCE="demo", BEAM_DB_PATH=db_path)
+        commands = (["scripts/demo_scenario.py", "status"], ["scripts/inspect_state.py"])
         with session(db_path) as connection:
             catalog = latest_catalog(connection, temp.workspace)
             coverage = catalog["coverage"]
             del coverage["target_revisions"]
             connection.execute("UPDATE catalog_versions SET coverage=? WHERE id=?", (json.dumps(coverage), catalog["id"]))
-        for command, environment in commands:
+        for command in commands:
             with self.subTest(command=command[0]):
-                env = {**os.environ, **environment, "PYTHONIOENCODING": "utf-8"}
-                result = subprocess.run([sys.executable, "-B", *command, "--workspace", temp.workspace],
+                env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+                result = subprocess.run([sys.executable, "-B", *command, "--workspace", temp.workspace, "--env-file", str(config)],
                                         cwd=ROOT, capture_output=True, encoding="utf-8", env=env)
                 self.assertEqual(result.returncode, 1)
                 output = result.stdout + result.stderr
                 self.assertIn(catalog["id"], output)
                 self.assertIn("该目录为旧格式，请重新生成年度目录", output)
                 self.assertNotIn("Traceback", output)
+
+    def test_demo_reset_preserves_other_workspaces_and_shared_targets(self):
+        DEMO_DB_DIR.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=DEMO_DB_DIR) as directory:
+            path = Path(directory) / "demo.db"
+            config = write_config(path.with_suffix(".env"), BEAM_TARGET_SOURCE="demo", BEAM_DB_PATH=path,
+                                  BEAM_EQUIPMENT_CONFIG=EQUIPMENT_FIXTURE)
+
+            def scenario(command, workspace, *args):
+                return subprocess.run([sys.executable, "-X", "utf8", str(ROOT / "scripts/demo_scenario.py"),
+                                       command, "--workspace", workspace, "--env-file", str(config), *args],
+                                      capture_output=True, encoding="utf-8", timeout=15)
+
+            full = scenario("full", "ws-first", "--targets", "8")
+            self.assertEqual(full.returncode, 0, full.stdout + full.stderr)
+            with session(path) as db:
+                original = latest_catalog(db, "ws-first")["id"]
+                target_count = db.execute("SELECT count(*) FROM targets").fetchone()[0]
+            reset = scenario("empty", "ws-second")
+            self.assertEqual(reset.returncode, 1)
+            self.assertIn("工作区 ws-first 仍在使用共享目标", reset.stdout)
+            with session(path) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM targets").fetchone()[0], target_count)
+                self.assertEqual(latest_catalog(db, "ws-first")["id"], original)
+                self.assertIsNone(get_workspace(db, "ws-second"))
+            same_workspace = scenario("empty", "ws-first")
+            self.assertEqual(same_workspace.returncode, 0, same_workspace.stdout + same_workspace.stderr)
+            with session(path) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM targets").fetchone()[0], 0)
 
 
 if __name__ == "__main__":

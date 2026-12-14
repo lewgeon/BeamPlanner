@@ -2,13 +2,17 @@
 
 import json
 import unittest
+from http.client import IncompleteRead
 from pathlib import Path
+from unittest.mock import patch
 
 from tests.support import ROOT  # noqa: F401
 
 from app.ui.pages.proposal import _source_note
 from beamplanner.sources import (
+    fetch_json,
     j2000_mean_anomaly,
+    parse_cad_response,
     parse_cad_rows,
     parse_sbdb_target,
 )
@@ -81,6 +85,17 @@ class FixtureTests(unittest.TestCase):
 
 
 class RealSourceTests(unittest.TestCase):
+    def test_fetch_json_reports_incomplete_http_body(self):
+        with patch("beamplanner.sources.urllib.request.urlopen") as opener:
+            response = opener.return_value.__enter__.return_value
+            response.read.side_effect = IncompleteRead(b'{"count":', 6)
+            with self.assertRaisesRegex(ValueError, "响应未完整接收"):
+                fetch_json("https://example.invalid/cad")
+
+    def test_cad_success_with_no_rows_needs_no_column_definitions(self):
+        self.assertEqual(parse_cad_response({"count": 0}), (0, []))
+        self.assertEqual(parse_cad_response({"count": 0, "data": []}), (0, []))
+
     def test_j2000_mean_anomaly_matches_period_conversion(self):
         value = j2000_mean_anomaly(175.1841906946912, 2461200.5, 500.3712569448231)
         self.assertAlmostEqual(value, 68.382288, places=6)

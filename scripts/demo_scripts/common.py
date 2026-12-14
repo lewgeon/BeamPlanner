@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import secrets
-from dataclasses import replace
+import sqlite3
+from contextlib import closing, contextmanager
+from pathlib import Path
 from typing import Any
 
 from beamplanner.auth import create_user, get_user_by_username
-from beamplanner.config import Settings, load_equipment, load_settings, project_path
 from beamplanner.storage import (
     add_workspace_member,
     audit,
@@ -36,21 +37,22 @@ _BUSINESS_TABLES = (
 )
 
 
-def settings_for(db: str, equipment: str | None) -> Settings:
-    settings = load_settings()
-    db_path = project_path(db)
-    if db_path.resolve() == settings.db_path.resolve():
-        raise ValueError(f"{db_path} 是产品库；演示脚本只操作独立演示库")
-    return replace(
-        settings,
-        db_path=db_path,
-        equipment_path=project_path(equipment) if equipment is not None else settings.equipment_path,
-    )
-
-
-def open_demo(settings: Settings):
-    init_db(settings.db_path)
-    return session(settings.db_path)
+@contextmanager
+def open_demo(db_path: Path):
+    if db_path.is_file():
+        with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as reader:
+            tables = {name for (name,) in reader.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            has_library = "meta" in tables and reader.execute(
+                "SELECT 1 FROM meta WHERE key='target_library_state'"
+            ).fetchone() is not None
+            has_real_targets = "targets" in tables and reader.execute(
+                "SELECT 1 FROM targets WHERE is_synthetic=0 LIMIT 1"
+            ).fetchone() is not None
+            if has_library or has_real_targets:
+                raise ValueError("此数据库含真实目标，请指定独立的演示库")
+    init_db(db_path)
+    with session(db_path) as connection:
+        yield connection
 
 
 def prepared_workspace(connection, workspace_id: str, username: str) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -67,6 +69,15 @@ def prepared_workspace(connection, workspace_id: str, username: str) -> tuple[di
 
 
 def reset_business_data(connection, workspace_id: str, *, keep_audit: bool) -> None:
+    # 目标表由库内工作区共享，清空前必须确认其他工作区没有依赖。
+    other = connection.execute(
+        "SELECT workspace_id FROM catalog_versions WHERE workspace_id != ? "
+        "UNION ALL SELECT workspace_id FROM events WHERE workspace_id != ? AND target_id IS NOT NULL "
+        "UNION ALL SELECT workspace_id FROM proposals WHERE workspace_id != ? LIMIT 1",
+        (workspace_id, workspace_id, workspace_id),
+    ).fetchone()
+    if other is not None:
+        raise ValueError(f"工作区 {other['workspace_id']} 仍在使用共享目标，请为本场景选择独立的演示库")
     for table in _BUSINESS_TABLES:
         connection.execute(f"DELETE FROM {table} WHERE workspace_id = ?", (workspace_id,))
     connection.execute("DELETE FROM targets")
@@ -76,7 +87,7 @@ def reset_business_data(connection, workspace_id: str, *, keep_audit: bool) -> N
 
 def ensure_skeleton(
     connection,
-    settings: Settings,
+    equipment: dict[str, Any],
     *,
     workspace_id: str,
     workspace_name: str,
@@ -125,7 +136,7 @@ def ensure_skeleton(
     created_profile = False
     profile = latest_profile(connection, workspace_id)
     if profile is None:
-        profile = load_equipment(settings.equipment_path)
+        profile = equipment
         profile["identity"]["id"] = f"eq-{workspace_id}"
         profile["identity"]["version"] = "1"
         save_profile(connection, workspace_id, profile)
@@ -159,9 +170,9 @@ def print_owner(skeleton: dict[str, Any], username: str) -> None:
         print(f"owner：{username}（已存在，未修改密码）")
 
 
-def print_status(settings: Settings, connection, workspace_id: str) -> None:
+def print_status(db_path: Path, connection, workspace_id: str) -> None:
     workspace = get_workspace(connection, workspace_id)
-    print(f"数据库：{settings.db_path}")
+    print(f"数据库：{db_path}")
     if workspace is None:
         print(f"工作区：{workspace_id}（不存在）")
         return

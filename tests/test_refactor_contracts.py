@@ -18,7 +18,7 @@ from beamplanner_status import (
     INFORMATION_NEEDED,
     INSERTED,
 )
-from beamplanner.config import PROJECT_ROOT, load_equipment, load_settings
+from beamplanner.config import PROJECT_ROOT, StartupConfig, load_equipment
 from beamplanner.demo import synthetic_target
 from beamplanner.ephemeris import visibility
 from beamplanner.events import ingest_event, reassess_workspace_events
@@ -35,6 +35,8 @@ from beamplanner.storage import (
 
 
 TEMPLATE = PROJECT_ROOT / "configs" / "equipment_demo.toml"
+EVENT_METADATA = {"source": "fixture", "event_type": "new_discovery", "event_version": 1,
+                  "license": "合成测试事件"}
 FIELDS = (
     ("station", "altitude_m", "海拔"),
     ("station", "min_elevation_deg", "最低仰角"),
@@ -74,26 +76,6 @@ class RefactorContractTests(unittest.TestCase):
                 self.assertEqual(display_target_label(name, "tgt-a"), expected)
         self.assertEqual(target_label(None, "tgt-a", fallback="未命名任务"), "未命名任务")
         self.assertEqual(target_label("未命名目标", "tgt-a", fallback="未命名任务"), "未命名目标")
-
-    def test_settings_distinguish_blank_from_an_explicit_value(self):
-        with patch("beamplanner.config._read_dotenv"):
-            with patch.dict("os.environ", {}, clear=True):
-                baseline = load_settings()
-            for blank in ("", "  "):
-                with patch.dict("os.environ", dict.fromkeys(
-                    ("BEAM_PORT", "BEAM_DB_PATH", "BEAM_EQUIPMENT_CONFIG",
-                     "BEAM_FIXTURE_DIR"), blank
-                ), clear=True):
-                    self.assertEqual(load_settings(), baseline)
-            with patch.dict("os.environ", {
-                "BEAM_PORT": " 9000 ", "BEAM_DB_PATH": "other.db",
-                "BEAM_EQUIPMENT_CONFIG": "other.toml", "BEAM_FIXTURE_DIR": "fixtures",
-            }, clear=True):
-                actual = load_settings()
-            self.assertEqual((actual.port, actual.db_path, actual.equipment_path,
-                              actual.fixture_dir),
-                             (9000, PROJECT_ROOT / "other.db", PROJECT_ROOT / "other.toml",
-                              PROJECT_ROOT / "fixtures"))
 
     def test_invalid_fields_fail_at_both_config_boundaries(self):
         with TemporaryDirectory() as temp:
@@ -248,17 +230,17 @@ class RefactorContractTests(unittest.TestCase):
         for invalid in (-(2**63) - 1, 2**63):
             with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "event_version.*整数范围"):
                 ingest_event(self.db, workspace_id="station", profile=self.profile, backfill=True,
-                             event={"key": "edge", "event_version": invalid})
+                             event={**EVENT_METADATA, "key": "edge", "event_version": invalid})
         for valid in (-(2**63), 2**63 - 1):
             result = ingest_event(self.db, workspace_id="station", profile=self.profile, backfill=True,
-                                  event={"key": "edge", "event_version": valid})
+                                  event={**EVENT_METADATA, "key": "edge", "event_version": valid})
             self.assertEqual(result["status"], INSERTED)
         self.assertEqual({e["event_version"] for e in list_events(self.db, "station")}, {-(2**63), 2**63 - 1})
 
     def test_event_versions_dedupe_as_integers_and_keep_raw_evidence(self):
         kwargs = dict(workspace_id="station", profile=self.profile, backfill=True)
-        first = ingest_event(self.db, **kwargs, event={"key": "review", "event_version": "01"})
-        again = ingest_event(self.db, **kwargs, event={"key": "review", "event_version": 1})
+        first = ingest_event(self.db, **kwargs, event={**EVENT_METADATA, "key": "review", "event_version": "01"})
+        again = ingest_event(self.db, **kwargs, event={**EVENT_METADATA, "key": "review"})
         self.assertEqual((again["status"], again["event_id"]), (DUPLICATE, first["event_id"]))
         event, = list_events(self.db, "station")
         self.assertEqual(event["event_version"], 1)
@@ -268,7 +250,7 @@ class RefactorContractTests(unittest.TestCase):
 
     def test_event_keys_keep_colons_inside_their_fields(self):
         kwargs = dict(workspace_id="station", profile=self.profile)
-        inputs = ({"source": "fixture:a", "key": "1"}, {"source": "fixture", "key": "a:1"})
+        inputs = ({**EVENT_METADATA, "source": "fixture:a", "key": "1"}, {**EVENT_METADATA, "key": "a:1"})
         results = [ingest_event(self.db, **kwargs, event=event) for event in inputs]
         self.assertEqual([result["status"] for result in results], ["inserted", "inserted"])
         self.assertEqual([result["notifications"] for result in results], [1, 1])
@@ -284,13 +266,13 @@ class RefactorContractTests(unittest.TestCase):
         kwargs = dict(workspace_id="station", profile=self.profile, backfill=True)
         for invalid in ("", " ", None, "2027-01-01"):
             with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "fetched_at"):
-                ingest_event(self.db, **kwargs, event={"key": "timed", "fetched_at": invalid})
+                ingest_event(self.db, **kwargs, event={**EVENT_METADATA, "key": "timed", "fetched_at": invalid})
         self.assertEqual(self.db.execute("SELECT count(*) FROM source_snapshots").fetchone()[0], 0)
         when = datetime(2027, 1, 1, tzinfo=timezone.utc)
         with patch("beamplanner.events.utcnow", return_value=when):
-            defaulted = ingest_event(self.db, **kwargs, event={"key": "no-time"})
+            defaulted = ingest_event(self.db, **kwargs, event={**EVENT_METADATA, "key": "no-time"})
             explicit = ingest_event(self.db, **kwargs, event={
-                "key": "timed", "fetched_at": "2027-01-02T08:00:00+08:00",
+                **EVENT_METADATA, "key": "timed", "fetched_at": "2027-01-02T08:00:00+08:00",
             })
         rows = {row["id"]: row["fetched_at"] for row in list_events(self.db, "station")}
         self.assertEqual(rows[defaulted["event_id"]], "2027-01-01T00:00:00+00:00")
@@ -298,13 +280,13 @@ class RefactorContractTests(unittest.TestCase):
 
     def test_noncanonical_stored_event_key_blocks_import_and_replay(self):
         kwargs = dict(workspace_id="station", profile=self.profile, backfill=True)
-        first = ingest_event(self.db, **kwargs, event={"key": "review", "event_version": 1})
+        first = ingest_event(self.db, **kwargs, event={**EVENT_METADATA, "key": "review"})
         for old_version, suffix, version, message in ((1, "1", 1, "请重建旧业务数据"), (1, "01", 1, "请重建旧业务数据"), ("1_0", "1_0", 10, "非整数版本")):
             with self.subTest(old_version=old_version, suffix=suffix):
                 key = f"fixture:review:{suffix}"
                 self.db.execute("UPDATE events SET dedupe_key = ?, event_version = ?", (key, old_version))
                 for operation in (
-                    lambda: ingest_event(self.db, **kwargs, event={"key": "review", "event_version": version}),
+                    lambda: ingest_event(self.db, **kwargs, event={**EVENT_METADATA, "key": "review", "event_version": version}),
                     lambda: reassess_workspace_events(self.db, "station", self.profile, "test"),
                 ):
                     with self.assertRaisesRegex(ValueError, rf"{first['event_id']}.*{key}.*{message}"):

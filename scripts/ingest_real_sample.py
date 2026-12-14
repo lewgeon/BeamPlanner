@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import os
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -11,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "src"))
 
-from beamplanner.config import load_settings  # noqa: E402
+from beamplanner.config import ConfigError, StartupConfig, add_env_file_option  # noqa: E402
 from beamplanner.events import ingest_event  # noqa: E402
 from beamplanner_status import DUPLICATE  # noqa: E402
 from beamplanner.live_event import (  # noqa: E402
@@ -38,9 +37,8 @@ def approach_utc(tdb_jd: float) -> datetime:
     return J2000_EPOCH + timedelta(days=float(tdb_jd) - 2451545.0) - timedelta(seconds=TDB_UTC_OFFSET_S)
 
 
-def main() -> None:
+def main() -> int:
     parser = argparse.ArgumentParser(description="用 JPL CAD/SBDB 小样本生成真实事件与候选方案")
-    parser.add_argument("--db")
     parser.add_argument("--workspace", required=True)
     parser.add_argument("--start", default="2027-01-01")
     parser.add_argument("--end", default="2027-03-31")
@@ -51,28 +49,33 @@ def main() -> None:
     parser.add_argument("--search-days", type=int, default=60)
     parser.add_argument("--coarse-step", type=int, default=3600)
     parser.add_argument("--refine-step", type=int, default=60)
+    add_env_file_option(parser)
     args = parser.parse_args()
-    if args.db:
-        os.environ["BEAM_DB_PATH"] = args.db
     if args.limit <= 0:
         parser.error("--limit 需要正整数")
     first_days = args.first_days if args.first_days is not None else min(REAL_FIRST_DAYS, args.search_days)
     if first_days <= 0 or first_days > args.search_days:
         parser.error("--first-days 需要为正整数，且不大于 --search-days")
-    settings = load_settings()
-    init_db(settings.db_path)
+    try:
+        db_path = StartupConfig(args.env_file).database()
+    except ConfigError as exc:
+        parser.error(str(exc))
+    init_db(db_path)
     workspace = args.workspace.strip()
 
     cad_started = time.perf_counter()
-    with session(settings.db_path) as connection:
+    with session(db_path) as connection:
         if get_workspace(connection, workspace) is None:
             parser.error(f"工作区 {workspace!r} 不存在")
         profile = latest_profile(connection, workspace)
         if profile is None:
             parser.error(f"工作区 {workspace!r} 没有设备配置")
-        cad = fetch_cad_snapshot(
-            connection, workspace_id=workspace, start=args.start, end=args.end,
-            dist_max_au=args.dist_max)
+        try:
+            cad = fetch_cad_snapshot(
+                connection, workspace_id=workspace, start=args.start, end=args.end,
+                dist_max_au=args.dist_max)
+        except ValueError as exc:
+            parser.exit(1, f"CAD 查询失败：{exc}\n")
     cad_elapsed = round(time.perf_counter() - cad_started, 3)
     print({"cad_snapshot": cad["snapshot_id"], "cad_url": cad["url"],
            "cad_count": cad["count"], "candidate_rows": len(cad["rows"]),
@@ -92,7 +95,7 @@ def main() -> None:
             break
         designation = row["designation"]
         try:
-            with session(settings.db_path) as connection:
+            with session(db_path) as connection:
                 sbdb_started = time.perf_counter()
                 sbdb = fetch_sbdb_snapshot(
                     connection, workspace_id=workspace, designation=designation)
@@ -139,6 +142,7 @@ def main() -> None:
                     data_nature="jpl_cad+sbdb",
                     is_synthetic=False,
                 )
+                event["fetched_at"] = sbdb["fetched_at"]
                 event["search"]["cad_anchor"] = {
                     "tdb_jd": row["tdb_jd"],
                     "utc": iso(approach),
@@ -175,7 +179,7 @@ def main() -> None:
             print({"designation": designation, "status": result.get("status"),
                    "proposals": result.get("proposals"),
                    "note": result.get("assessment_note")})
-        except Exception as exc:
+        except ValueError as exc:
             skipped.append({"designation": designation, "reason": str(exc)})
             print({"designation": designation, "skipped": str(exc)})
 
@@ -188,7 +192,8 @@ def main() -> None:
            "ingest_s": round(ingest_elapsed, 3)})
     for item in skipped:
         print({"skipped": item["designation"], "reason": item["reason"]})
+    return int(bool(skipped))
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

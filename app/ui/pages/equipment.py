@@ -25,10 +25,10 @@ def _quantity(value: Any, unit: str, *, divisor: float = 1) -> str:
     return f"{number:.8g}{'' if unit == '°' else ' '}{unit}"
 
 
-def _mode_names(values: Sequence[Any] | None, labels: Any) -> str:
-    if isinstance(values, str):
-        values = [values]
-    return "、".join(esc(label_of(labels, "mode", item)) for item in values or []) or MISSING
+def _mode_names(values: Any, labels: Any) -> str:
+    if not isinstance(values, list):
+        return fmt_text(values)
+    return "、".join(esc(label_of(labels, "mode", item)) for item in values) or MISSING
 
 
 def _elevation_diagram(raw: Any) -> str:
@@ -158,7 +158,7 @@ def _references(profile: Mapping[str, Any]) -> str:
           <div class="eq-disclosure">{policy_weights}{references}
           <p>{fmt_text(refs.get("policy_note"), "当前配置未提供策略说明。")}</p></div></details>
         <details><summary>参数来源与配置文件</summary><div class="eq-disclosure">{sources}
-        <p>演示工作区由管理员通过 <code>BEAM_EQUIPMENT_CONFIG</code> 指定 TOML 文件，在初始化工作区时运行 <code>python scripts/seed_demo.py</code> 载入配置。默认文件为 <code>configs/equipment_demo.toml</code>。</p>
+        <p>准备演示场景时，<code>scripts/demo_scenario.py</code> 从所选配置的 <code>BEAM_EQUIPMENT_CONFIG</code> 读取设备 TOML。</p>
         </div></details></section>"""
 
 

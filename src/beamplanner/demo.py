@@ -7,11 +7,7 @@ from typing import Any
 
 from beamplanner_status import KNOWN, UNKNOWN
 from .catalog import build_catalog
-from .config import (
-    PROJECT_ROOT,
-    Settings,
-    load_equipment,
-)
+from .config import PROJECT_ROOT
 from .events import ingest_fixture_events
 from .schedule import seed_schedule
 from .storage import (
@@ -35,7 +31,6 @@ KNOWN_NAMES = [
 ]
 
 
-DEMO_DB_PATH = "data/demo.db"
 DEMO_WORKSPACE_ID = "ws-station"
 
 
@@ -111,15 +106,15 @@ def seed_targets(connection: sqlite3.Connection, count: int = 100) -> None:
 
 def seed_workspace(
     connection: sqlite3.Connection,
-    settings: Settings,
     *,
+    profile: dict[str, Any],
+    fixture_dir: Path,
     workspace_id: str,
     user_id: str,
     with_catalog: bool = True,
     target_count: int = 100,
     schedule_at: datetime | None = None,
 ) -> dict[str, Any]:
-    profile = load_equipment(settings.equipment_path)
     create_workspace(
         connection,
         workspace_id,
@@ -137,7 +132,7 @@ def seed_workspace(
     save_profile(connection, "ws-other", profile)
     seed_targets(connection, target_count)
     baseline = seed_schedule(connection, workspace_id, profile, now=schedule_at)
-    event_fixture = settings.fixture_dir / "events.json"
+    event_fixture = fixture_dir / "events.json"
     event_fixture_status = "loaded"
     if event_fixture.is_file():
         events = ingest_fixture_events(
@@ -167,6 +162,7 @@ def seed_workspace(
             change_reason="首次年度目录（合成工作区）",
             coarse_step_s=int(survey["coarse_step_s"]),
             refine_step_s=int(survey["refine_step_s"]),
+            target_source="demo",
         )
         insert_catalog(connection, catalog)
     proposals = 0

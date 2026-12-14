@@ -11,6 +11,7 @@ from ..format import esc, fmt_num, fmt_text, fmt_utc, fmt_utc_interval, label_of
 from ..nav import page_url
 from ..planning import proposal_source
 from .schedule import proposal_agenda
+from .target_library import source_records
 
 
 def _origin(ctx: Mapping[str, Any], proposal: Mapping[str, Any], workspace: str) -> str:
@@ -28,18 +29,19 @@ def _origin(ctx: Mapping[str, Any], proposal: Mapping[str, Any], workspace: str)
 
 
 def _catalog_windows(trace: Mapping[str, Any] | None) -> str:
-    coarse = trace["coarse"] if trace is not None else None
-    coarse_field = ("目录粗筛窗口（UTC）", fmt_utc_interval(coarse["start_utc"], coarse["end_utc"]) if coarse else "未记录")
+    source = trace["source"] if trace is not None else None
+    source_period = fmt_utc_interval(source["start_utc"], source["end_utc"]) if source else "未记录"
+    source_field = ("目录来源窗口（UTC）", source_period)
     if trace is None:
-        return field_list((coarse_field,), columns=1) + '<p class="op-note">该目录方案未保存计算窗口证据。</p>'
+        return field_list((source_field,), columns=1) + '<p class="op-note">该目录方案未保存计算窗口证据。</p>'
 
     calculation = trace["refined"]
     if calculation:
         calculated = fmt_utc_interval(calculation["start_utc"], calculation["end_utc"])
     else:
-        calculated = "采用目录粗筛窗口" if coarse else "未记录"
+        calculated = "采用目录来源窗口" if source else "未记录"
     return field_list((
-        coarse_field,
+        source_field,
         ("方案计算窗口（UTC）", calculated),
     ), columns=1)
 
@@ -106,10 +108,22 @@ def _gain(proposal: Mapping[str, Any]) -> str:
     reason = components.get("g_reason") if proposal.get("g_status") != KNOWN else ""
     g_value = f'{fmt_num(proposal["g_nats"], 4)} <small>nats</small>' if proposal.get("g_status") == KNOWN else "G 不可用"
     u_value = fmt_num(proposal["u_value"], 4) if proposal.get("u_value") is not None else "U 不可用"
+    prior = mapping_value(components.get("reference_prior"))
+    prior_note = ""
+    if prior:
+        prior_note = (
+            '<p class="op-note"><strong>统一参考先验</strong>用于比较方案。'
+            f'距离标准差 {fmt_num(prior["sigma_range_m"] / 1000, 0)} km，'
+            f'距离率标准差 {fmt_num(prior["sigma_range_rate_mps"], 1)} m/s，'
+            f'相关系数 {fmt_num(prior["correlation"], 0)}。'
+            f'U 的信息增益归一化基准为 {fmt_num(prior["g_ref_nats"], 0)} nats。'
+            '目标实际轨道误差需按其定轨协方差估计。</p>'
+        )
     return (
         '<section class="op-sheet"><div class="op-section-head"><h2>信息增益与效用分解</h2></div>'
         '<p class="op-note">G 表示二维距离—距离率局部高斯信息增益。U 按本站策略综合收益、紧迫性与资源成本。</p>'
-        f'<div class="op-reading-pair"><div><span>信息增益 G</span><strong>{g_value}</strong></div>'
+        + prior_note
+        + f'<div class="op-reading-pair"><div><span>信息增益 G</span><strong>{g_value}</strong></div>'
         f'<div><span>效用 U</span><strong>{u_value}</strong></div></div>'
         + (f'<p class="op-note">{fmt_text(reason)}</p>' if reason else "")
         + '<details class="op-details"><summary>查看计算分量</summary>'
@@ -150,6 +164,9 @@ def _quality(proposal: Mapping[str, Any], distance_au: float | None) -> str:
 
 
 def _source_note(ctx: Mapping[str, Any]) -> str:
+    if "proposal_library_sources" in ctx:
+        return (f'<details class="op-details"><summary>来源快照</summary><p>{esc(ctx["proposal_library_model"])}</p>'
+                + source_records(ctx["proposal_library_sources"], ctx["workspace"]["id"]) + '</details>')
     refs = mapping_value(ctx.get("proposal_source_refs"))
     if not refs:
         return ""
@@ -292,6 +309,7 @@ def _decision(ctx: Mapping[str, Any], proposal: Mapping[str, Any], workspace: st
     status = proposal.get("status")
     outdated = status in {SUPERSEDED, PROFILE_CHANGED, RESCHEDULED, WITHDRAWN}
     time_error = ctx.get("proposal_time_error")
+    planning_error = ctx.get("proposal_planning_error")
     schedule_state, schedule_reason = ctx.get("proposal_schedule_status", ("", ""))
     if scheduled:
         help_text = "该方案已在当前日程中。"
@@ -303,6 +321,8 @@ def _decision(ctx: Mapping[str, Any], proposal: Mapping[str, Any], workspace: st
         help_text = "日程已变更，该候选已被新时段候选替代，请重新规划。"
     elif status == WITHDRAWN:
         help_text = "新日程已占满该候选的观测窗口，该候选不能继续提交。"
+    elif planning_error:
+        help_text = planning_error
     elif time_error:
         help_text = time_error
     elif schedule_state in {"blocked", "adjustment"}:
@@ -314,7 +334,8 @@ def _decision(ctx: Mapping[str, Any], proposal: Mapping[str, Any], workspace: st
     preview_form = form(
         "/actions/preview", csrf_field(ctx.get("csrf") or "")
         + hidden_fields({"workspace": workspace, "proposal_id": proposal.get("id"), **proposal_return_fields(ctx)})
-        + button("生成日程变更预览", disabled=scheduled or outdated or bool(time_error) or schedule_state == "blocked"),
+        + button("生成日程变更预览", disabled=scheduled or outdated or bool(planning_error or time_error)
+                 or schedule_state == "blocked"),
     )
     cost = mapping_value(proposal.get("cost"))
     return (

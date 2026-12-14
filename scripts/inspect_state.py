@@ -10,7 +10,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "src"))
 
 from beamplanner_status import FEASIBILITY_URGENCY, INFORMATION_NEEDED, UTILITY  # noqa: E402
-from beamplanner.config import load_settings  # noqa: E402
+from beamplanner.config import ConfigError, StartupConfig, add_env_file_option  # noqa: E402
 from beamplanner.storage import (  # noqa: E402
     StoredRecordError,
     get_workspace,
@@ -27,14 +27,18 @@ from beamplanner.storage import (  # noqa: E402
 def main() -> None:
     parser = argparse.ArgumentParser(description="查看指定工作区的数据库记录")
     parser.add_argument("--workspace")
+    add_env_file_option(parser)
     args = parser.parse_args()
     if args.workspace is None or not args.workspace.strip():
         parser.error("--workspace 需要工作区 ID")
     workspace = args.workspace.strip()
-    settings = load_settings()
-    if not settings.db_path.is_file():
-        parser.error(f"数据库不存在：{settings.db_path}")
-    with session(settings.db_path) as connection:
+    try:
+        db_path = StartupConfig(args.env_file).database_target()
+    except ConfigError as exc:
+        parser.error(str(exc))
+    if isinstance(db_path, Path) and not db_path.is_file():
+        parser.error(f"数据库不存在：{db_path}")
+    with session(db_path) as connection:
         if get_workspace(connection, workspace) is None:
             parser.error(f"工作区 {workspace!r} 不存在")
         print("stats:", json.dumps(stats(connection, workspace), ensure_ascii=False))

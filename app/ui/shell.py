@@ -37,6 +37,8 @@ def document(ctx: Mapping[str, Any], body: str, *, planning: bool = False) -> st
                     '<link rel="stylesheet" href="/static/catalog.css">' if ctx.get("planning_catalog") else "")
     planning_script = '<script src="/static/planning.js"></script>' if tab in {"catalog", "proposal"} else ""
     release = esc(getattr(ctx.get("settings"), "release_id", ""))
+    source = getattr(ctx.get("settings"), "target_source", "demo")
+    data_label = "真实目标库 · 本站模型估算" if source == "real" else "合成观测数据"
     page_script = ("catalog" if ctx.get("planning_catalog") else
                    {"catalog": "catalog", "events": "operations", "schedule": "operations"}.get(tab))
     local_scripts = (
@@ -69,7 +71,7 @@ def document(ctx: Mapping[str, Any], body: str, *, planning: bool = False) -> st
 <main class="content" id="content" tabindex="-1"><div class="content__inner">
 {message}{body}
 </div></main>
-<footer class="footer"><span>合成观测数据 · SQLite · 规则解释</span><span>{release}</span></footer>
+<footer class="footer"><span>{data_label} · SQLite · 规则解释</span><span>{release}</span></footer>
 </div>
 <script src="/static/app.js"></script>
 {planning_script}

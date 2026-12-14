@@ -19,9 +19,9 @@ from tests.http_forms import FormClient
 from app.server import BeamHandler
 from app.accounts import login_source
 from app.feedback import remember_feedback, take_feedback
-from tests.support import TempV2
+from tests.support import TempV2, write_config, write_service_config
 from beamplanner.auth import create_user
-from beamplanner.config import load_settings
+from beamplanner.config import StartupConfig
 from beamplanner.storage import session
 
 
@@ -70,10 +70,10 @@ class LoginHTTPTests(FormClient, unittest.TestCase):
     def test_help_provides_only_its_configured_contact_on_clean_and_failed_login(self) -> None:
         for admin, ops in [("", ""), ("planning+desk@example.test", ""),
                            ("", "radar-ops@example.test"), ("a&b@example.test", "radar-ops@example.test")]:
-            with self.subTest(admin=admin, ops=ops), patch.dict(os.environ, {
-                "BEAM_ACCOUNT_CONTACT": admin, "BEAM_RECOVERY_CONTACT": ops,
-            }):
-                settings = load_settings()
+            with self.subTest(admin=admin, ops=ops):
+                path = write_service_config(self.temp.directory / "contact.env",
+                                            BEAM_ACCOUNT_CONTACT=admin, BEAM_RECOVERY_CONTACT=ops)
+                settings = StartupConfig(path).settings()
                 self.server.RequestHandlerClass.settings = replace(
                     self.temp.settings, account_contact=settings.account_contact, recovery_contact=settings.recovery_contact,
                 )
@@ -92,14 +92,15 @@ class LoginHTTPTests(FormClient, unittest.TestCase):
                     if "&" in admin:
                         self.assertIn("a&amp;b@example.test</a>", body)
 
-    def test_invalid_contact_environment_is_rejected_before_startup(self) -> None:
+    def test_invalid_contact_configuration_is_rejected_before_startup(self) -> None:
         for field in ("BEAM_ACCOUNT_CONTACT", "BEAM_RECOVERY_CONTACT"):
             for bad in ("ops@example.test\r\nBcc: hostile@example.test", "ops%0aCc@example.test",
                         "ops@example.test?body=secret", "one@example.test,two@example.test",
                         "Ops <ops@example.test>", "mailto:ops@example.test", "ops@-demo.test"):
-                with self.subTest(field=field, bad=bad), patch.dict(os.environ, {field: bad}):
+                with self.subTest(field=field, bad=bad):
+                    path = write_service_config(self.temp.directory / "contact.env", **{field: f'"{bad}"'})
                     with self.assertRaisesRegex(ValueError, field):
-                        load_settings()
+                        StartupConfig(path).settings()
 
     def test_unauthenticated_home_redirects_to_login(self) -> None:
         status, location, _ = self.request("/")
@@ -247,7 +248,8 @@ class LoginHTTPTests(FormClient, unittest.TestCase):
         self.cookie = rotated
         self.assertEqual(self.request("/account")[0], 200)
         result = subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1] / "scripts/reset_password.py"),
-                                 "--db", str(self.temp.settings.db_path), "--username", self.temp.user["username"]],
+                                 "--env-file", str(write_config(self.temp.directory / "maintenance.env",
+                                                                BEAM_DB_PATH=self.temp.settings.db_path)), "--username", self.temp.user["username"]],
                                 capture_output=True, encoding="utf-8", check=True, env={**os.environ, "PYTHONIOENCODING": "utf-8"})
         temporary = result.stdout.split("临时密码：")[1].strip()
         self.assertEqual(self.request("/account")[:2], (303, "/login"))

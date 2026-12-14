@@ -6,7 +6,7 @@ import unittest
 from tests.support import ROOT  # noqa: F401
 
 from beamplanner_status import KNOWN, UNKNOWN
-from beamplanner.gain import compute_gain, covariance_from_prior
+from beamplanner.gain import REFERENCE_PRIOR, compute_gain, covariance_from_prior
 from beamplanner.utility import compute_utility, prepare_policy
 
 POLICY = {
@@ -22,6 +22,13 @@ POLICY = {
 
 
 class GainUtilityTests(unittest.TestCase):
+    def test_reference_prior_is_in_range_and_range_rate_units(self):
+        prior = covariance_from_prior(REFERENCE_PRIOR)
+        self.assertEqual(prior, [[100_000_000.0, 0.0], [0.0, 1.0]])
+        noise = [[100.0, 0.0], [0.0, 0.01]]
+        self.assertAlmostEqual(compute_gain(prior, noise).g_nats,
+                               0.5 * math.log((1 + 100_000_000 / 100) * (1 + 1 / 0.01)))
+
     def test_analytic_gain_is_ln_101(self) -> None:
         result = compute_gain([[10000.0, 0.0], [0.0, 1.0]], [[100.0, 0.0], [0.0, 0.01]])
         self.assertEqual(result.status, KNOWN)

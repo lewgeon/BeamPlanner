@@ -10,7 +10,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-import tests.support  # noqa: F401
+from tests.support import write_config
 
 from app.admin import (
     add_member_as_admin,
@@ -238,7 +238,7 @@ class AdminServiceTests(unittest.TestCase):
         def cli(name, *args):
             result = subprocess.run(
                 [sys.executable, str(Path(__file__).resolve().parents[1] / "scripts/create_admin.py"),
-                 "--db", str(self.db_path), "--username", name, *args], capture_output=True,
+                 "--env-file", str(write_config(Path(self.db_path).with_suffix(".env"), BEAM_DB_PATH=self.db_path)), "--username", name, *args], capture_output=True,
             )
             return result.returncode
 

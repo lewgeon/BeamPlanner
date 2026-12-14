@@ -154,6 +154,30 @@ class EventReassessmentTests(unittest.TestCase):
             self.assertIn("未配置测距/测速", result["assessment_note"])
             self.assertEqual(saved["assessment_window"]["start_utc"], "2027-01-29T21:10:00+00:00")
 
+    def test_legacy_snapshot_with_missing_metadata_and_license_can_be_reassessed(self):
+        event = {**self.computed_event(), "source": "fixture"}
+        with session(self.db) as con:
+            profile = latest_profile(con, self.workspace)
+            result = ingest_event(con, workspace_id=self.workspace, profile=profile, event=event)
+            self.assertEqual(result["proposals"], 3)
+            saved = get_event(con, self.workspace, result["event_id"])
+            snapshot_id = saved["payload"]["source_snapshot_id"]
+            legacy = json_dumps({"event": {key: value for key, value in event.items()
+                                            if key not in {"source", "event_type", "event_version", "license"}}})
+            con.execute("UPDATE source_snapshots SET payload=?, sha256=? WHERE id=?",
+                        (legacy, sha256_text(legacy), snapshot_id))
+            con.commit()
+
+            profile = self.edit(con, max_continuous_seconds="300")
+            updated = get_event(con, self.workspace, saved["id"])
+            self.assertEqual(updated["dedupe_key"], saved["dedupe_key"])
+            self.assertEqual((updated["payload"]["source"], updated["event_type"], updated["event_version"]),
+                             ("fixture", "new_discovery", 1))
+            self.assertEqual(updated["payload"]["profile_version"], profile["identity"]["version"])
+            self.assertEqual(len(updated["payload"]["proposal_ids"]), 1)
+            self.assertEqual(con.execute("SELECT payload FROM source_snapshots WHERE id=?", (snapshot_id,)).fetchone()[0],
+                             legacy)
+
     def test_equipment_edit_discards_calculation_when_an_event_arrives(self):
         with session(self.db) as con:
             profile = latest_profile(con, self.workspace)

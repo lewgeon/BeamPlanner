@@ -8,25 +8,26 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "src"))
 
-from beamplanner.config import load_settings
+from beamplanner.config import ConfigError, StartupConfig, add_env_file_option
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="beamplanner v2")
-    parser.add_argument("--host", default=None)
-    parser.add_argument("--port", type=int, default=None)
+    add_env_file_option(parser)
     args = parser.parse_args()
-    settings = load_settings()
+    try:
+        config = StartupConfig(args.env_file)
+        settings = config.settings()
+    except ConfigError as exc:
+        parser.error(str(exc))
 
-    from app.server import serve
+    print(f"启动配置：{config.path}")
+    from app.server import ListenError, serve
 
-    if args.host is not None and not args.host.strip():
-        parser.error("--host 需要监听地址")
-    host = settings.host if args.host is None else args.host
-    port = settings.port if args.port is None else args.port
-    if port == 0:
-        parser.error("--port 或 BEAM_PORT 需要指定固定端口，不能为 0")
-    serve(host=host, port=port, settings=settings)
+    try:
+        serve(settings=settings)
+    except ListenError as exc:
+        parser.error(f"{config.path}：{exc}")
 
 
 if __name__ == "__main__":

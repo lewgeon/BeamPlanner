@@ -13,6 +13,8 @@ from beamplanner_status import (
     UTILITY,
 )
 
+RANGE_RATE_METHOD = "range_rate"
+
 
 @dataclass
 class Window:
@@ -22,7 +24,7 @@ class Window:
     min_range_au: float
     coarse_step_s: int
     refined_step_s: int | None = None
-    method: str = "range_rate"
+    method: str = RANGE_RATE_METHOD
     quality: dict[str, Any] = field(default_factory=dict)
     min_range_at: datetime | None = None
 
@@ -65,6 +67,11 @@ def preparation_start(integration_start: datetime, setup_seconds: int) -> dateti
     return integration_start - timedelta(seconds=setup_seconds)
 
 
+def supports_observation_method(profile: dict[str, Any], method: str) -> bool:
+    methods = profile["constraints"].get("supported_methods")
+    return methods is not None and method in methods
+
+
 def target_name(name: str | None, target_id: str | None) -> str | None:
     return name if isinstance(name, str) and name.strip() and name != target_id else None
 
@@ -75,7 +82,7 @@ def target_label(name: str | None, target_id: str | None, *, fallback: str = "�
 
 
 MODE_LABELS = {
-    "range_rate": "测距/测速定轨",
+    RANGE_RATE_METHOD: "测距/测速定轨",
     "imaging": "雷达成像",
     "speckle": "散斑观测",
     "period": "自转周期测量",

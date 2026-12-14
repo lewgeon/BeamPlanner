@@ -116,9 +116,9 @@ class OnboardingHTTPTests(FormClient, unittest.TestCase):
         self.settings = None
         from dataclasses import replace
 
-        from beamplanner.config import load_settings
+        from tests.support import fixture_settings
 
-        self.settings = replace(load_settings(), db_path=self.directory / "onb.db")
+        self.settings = replace(fixture_settings(), db_path=self.directory / "onb.db")
         init_db(self.settings.db_path)
         with session(self.settings.db_path) as connection:
             self.user = create_user(connection, "newuser", "secret123")
