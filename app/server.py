@@ -1585,12 +1585,15 @@ class BeamHandler(BaseHTTPRequestHandler):
         state = explanation_for_key(
             connection, workspace_id, "proposal", proposal["id"], ai.PROMPT_VERSION, key_hash,
         )
+        history = latest_explanation(connection, workspace_id, "proposal", proposal["id"])
+        if history and ai.contains_internal_terms(history["output_json"]):
+            history = None
         return {
             "facts": facts,
             "hash": key_hash,
             "success": state["success"],
             "attempt": state["attempt"],
-            "history": latest_explanation(connection, workspace_id, "proposal", proposal["id"]),
+            "history": history,
         }
 
     def _proposal_details(self, connection: Any, workspace_id: str, proposal: dict[str, Any],

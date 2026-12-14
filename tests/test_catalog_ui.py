@@ -113,10 +113,10 @@ class CatalogViewTests(unittest.TestCase):
             {**self.windows[0], "id": "p-300", "duration_s": 300, "quality": {"status": UNKNOWN},
              "g_status": UNKNOWN, "g_nats": None, "u_value": None, "ranking_mode": FEASIBILITY_URGENCY,
              "reference_duration_s": 900},
-            {**self.windows[0], "id": "p-900", "duration_s": 900, "quality": {"status": QUALIFIED},
+            {**self.windows[0], "id": "p-900", "duration_s": 900, "quality": {"status": QUALIFIED, "snr_db": 11.3},
              "g_status": KNOWN, "g_nats": 1.25, "u_value": 0.5, "ranking_mode": UTILITY,
              "reference_duration_s": 900},
-            {**self.windows[0], "id": "p-1800", "duration_s": 1800, "quality": {"status": INSUFFICIENT},
+            {**self.windows[0], "id": "p-1800", "duration_s": 1800, "quality": {"status": INSUFFICIENT, "snr_db": 0},
              "g_status": KNOWN, "g_nats": 1.5, "u_value": 0.25, "ranking_mode": FEASIBILITY_URGENCY,
              "reference_duration_s": 900},
         ]
@@ -124,9 +124,9 @@ class CatalogViewTests(unittest.TestCase):
         result = self.results(self.page(**filters, proposals=candidates, candidate_schedule=relations))
         rows = [[td.deep_text() for td in row.children] for row in result.walk() if row.tag == "tr"][1:]
         self.assertEqual([row[1:6] for row in rows], [
-            ["300", "无重叠", "待确认", "—", "—"],
-            ["900", "已排", "达标", "1.2500", "0.5000"],
-            ["1800", "冲突", "未达标", "1.5000", "0.2500"],
+            ["300", "无重叠", "—", "—", "—"],
+            ["900", "已排", "11.30", "1.2500", "0.5000"],
+            ["1800", "冲突", "0.00", "1.5000", "0.2500"],
         ])
 
     def test_full_catalog_starts_with_target_chart_and_has_an_independent_date_query(self):
