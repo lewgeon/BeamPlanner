@@ -86,6 +86,7 @@ from beamplanner.storage import (
 )
 from beamplanner.target_library import snapshot_sources
 from beamplanner.utils import parse_iso, stable_id, utcnow
+from beamplanner.window_cache import RedisWindowCache
 
 from .admin import (
     add_member_as_admin,
@@ -341,7 +342,8 @@ def _catalog_reference_proposals(connection: Any, catalog: dict[str, Any] | None
 
 
 def _catalog_results_context(connection: Any, catalog: dict[str, Any] | None,
-                             query: dict[str, list[str]], target_source: str = "demo") -> dict[str, Any]:
+                             query: dict[str, list[str]], target_source: str = "demo",
+                             window_cache: RedisWindowCache | None = None) -> dict[str, Any]:
     filters = _catalog_filters(catalog, query)
     proposals = []
     day_windows = {}
@@ -361,10 +363,16 @@ def _catalog_results_context(connection: Any, catalog: dict[str, Any] | None,
             target = catalog_target(connection, target_id, catalog)
             if target is None or not catalog_target_is_current(catalog, target):
                 continue
-            day_windows[target_id] = [
-                {**window.as_dict(), "target_id": target_id, "target_name": info["name"], "opportunity_id": source_id}
-                for source_id, window in day_refined_windows(catalog, profile, target, filters["day"])
-            ]
+            day = filters["day"]
+
+            def build_windows():
+                return [
+                    {**window.as_dict(), "target_id": target_id, "target_name": info["name"], "opportunity_id": source_id}
+                    for source_id, window in day_refined_windows(catalog, profile, target, day)
+                ]
+
+            day_windows[target_id] = (window_cache.get_windows(catalog, profile, target, day, build_windows)
+                                      if window_cache else build_windows())
     if filters["target"] and filters["day"] in filters["catalog_targets"][filters["target"]]["dates"]:
         plans = _day_proposals(connection, catalog, filters["target"], filters["day"])
         if current_profile:
@@ -527,7 +535,7 @@ class BeamHandler(BaseHTTPRequestHandler):
         except ValueError as exc:
             self._redirect_login_error(raw_username, 422, username_error=str(exc))
             return
-        with session(self.settings.db_path) as connection:
+        with session(self.settings.database_target) as connection:
             try:
                 source = login_source(self.client_address[0], self.settings.trusted_proxy, self.headers.get("X-Real-IP", ""))
                 user = check_login(connection, source, username, password)
@@ -550,7 +558,7 @@ class BeamHandler(BaseHTTPRequestHandler):
     def _logout(self) -> None:
         token = self._session_token()
         if token:
-            with session(self.settings.db_path) as connection:
+            with session(self.settings.database_target) as connection:
                 revoke_session(connection, token)
         self.send_response(303)
         self._clear_session_cookie()
@@ -561,7 +569,7 @@ class BeamHandler(BaseHTTPRequestHandler):
     def _handle_onboarding(self, user: dict[str, Any], form: dict[str, str]) -> None:
         draft = dict(form)
         try:
-            with session(self.settings.db_path) as connection:
+            with session(self.settings.database_target) as connection:
                 self._begin_authorized_write(connection, user["id"], "member")
                 result = create_station(
                     connection,
@@ -589,7 +597,7 @@ class BeamHandler(BaseHTTPRequestHandler):
     def _handle_equipment_create(self, user: dict[str, Any], form: dict[str, str], workspace_id: str) -> None:
         draft = dict(form)
         try:
-            with session(self.settings.db_path) as connection:
+            with session(self.settings.database_target) as connection:
                 self._begin_authorized_write(connection, user["id"], "member", workspace_id)
                 create_profile(connection, workspace_id, user["id"], form)
         except PermissionError:
@@ -615,7 +623,7 @@ class BeamHandler(BaseHTTPRequestHandler):
             return
         view = "users" if action in {"admin_create_user", "admin_user_status"} else "workspaces"
         try:
-            with session(self.settings.db_path) as connection:
+            with session(self.settings.database_target) as connection:
                 self._begin_authorized_write(connection, user["id"], "admin")
                 if action == "admin_create_user":
                     created = create_user_as_admin(
@@ -682,7 +690,7 @@ class BeamHandler(BaseHTTPRequestHandler):
     def _admin_page(self, user: dict[str, Any], view: str, *, status: int = 200, **feedback: Any) -> None:
         if view not in {"users", "workspaces", "audit"}:
             view = "users"
-        with session(self.settings.db_path, read_snapshot=True) as connection:
+        with session(self.settings.database_target, read_snapshot=True) as connection:
             current = self._current_user(connection)
             if current is None or current["id"] != user["id"]:
                 self._redirect("/login")
@@ -701,7 +709,7 @@ class BeamHandler(BaseHTTPRequestHandler):
     def _change_account(self, action: str, user: dict[str, Any], form: dict[str, str]) -> None:
         cookie = self._session_token()
         try:
-            with session(self.settings.db_path) as db:
+            with session(self.settings.database_target) as db:
                 previous, rotated = update_own_account(db, cookie, action, form)
                 if previous["must_change_password"]:
                     user = {**previous, "must_change_password": False}
@@ -717,7 +725,7 @@ class BeamHandler(BaseHTTPRequestHandler):
             self._redirect("/")
             return
         except ValueError as exc:
-            with session(self.settings.db_path) as db:
+            with session(self.settings.database_target) as db:
                 back = _account_back(db, user, form.get("return_to", ""))
             self._send_html(render_account(user, _form_token(cookie), back=back, error=str(exc),
                                            section="password" if action == "account_password" else "name",
@@ -739,7 +747,7 @@ class BeamHandler(BaseHTTPRequestHandler):
                     "status": "ok",
                     "version": __version__,
                     "release_id": self.settings.release_id,
-                    "storage": "sqlite",
+                    "storage": "postgresql" if self.settings.rds_url else "sqlite",
                 }
             )
             return
@@ -747,7 +755,7 @@ class BeamHandler(BaseHTTPRequestHandler):
             current = "/" if parsed.path == "/index.html" else parsed.path
             planning_fragment = current == "/" and self.headers.get("X-Beam-Planning") == "1"
             try:
-                with session(self.settings.db_path, read_snapshot=True) as connection:
+                with session(self.settings.database_target, read_snapshot=True) as connection:
                     user = self._current_user(connection)
                     workspaces = _workspaces_for(connection, user)
                     landing = _landing(user, workspaces)
@@ -786,7 +794,7 @@ class BeamHandler(BaseHTTPRequestHandler):
                 self._send_html("<h1>页面渲染失败</h1><p>请查看服务端日志。</p>", status=500)
             return
         if parsed.path in {"/admin", "/account"}:
-            with session(self.settings.db_path) as connection:
+            with session(self.settings.database_target) as connection:
                 user = self._current_user(connection)
                 if user is None:
                     self._redirect("/login")
@@ -857,7 +865,7 @@ class BeamHandler(BaseHTTPRequestHandler):
         if action == "logout":
             self._logout()
             return
-        with session(self.settings.db_path) as connection:
+        with session(self.settings.database_target) as connection:
             user = self._current_user(connection)
         if user is None:
             self._redirect("/login")
@@ -892,7 +900,7 @@ class BeamHandler(BaseHTTPRequestHandler):
             self._handle_equipment_create(user, form, workspace_id)
             return
         try:
-            with session(self.settings.db_path) as connection:
+            with session(self.settings.database_target) as connection:
                 if action not in {"survey", "update_equipment", "inject_event"}:
                     self._begin_authorized_write(connection, user["id"], "member", workspace_id)
                 elif not _can_open_workspace(connection, user, workspace_id):
@@ -1195,7 +1203,7 @@ class BeamHandler(BaseHTTPRequestHandler):
             self._redirect("/?" + urllib.parse.urlencode(query))
             return
         try:
-            with session(self.settings.db_path, read_snapshot=True) as connection:
+            with session(self.settings.database_target, read_snapshot=True) as connection:
                 if not _can_open_workspace(connection, user, workspace_id):
                     self._send_html('<h1>操作未获授权</h1><a href="/">返回平台</a>', status=403)
                     return
@@ -1232,7 +1240,7 @@ class BeamHandler(BaseHTTPRequestHandler):
             status, output, usage, error = EXPLANATION_READY, result["output"], result["usage"], ""
             latency_ms = result["latency_ms"]
         try:
-            with session(self.settings.db_path) as connection:
+            with session(self.settings.database_target) as connection:
                 self._begin_authorized_write(connection, user["id"], "member", workspace_id)
                 row = connection.execute(
                     "SELECT record_id FROM proposals WHERE workspace_id = ? AND id = ?",
@@ -1276,7 +1284,7 @@ class BeamHandler(BaseHTTPRequestHandler):
         query = {"workspace": workspace, "tab": "catalog", "catalog": catalog_id, "recommend": "target"}
         now = utcnow()
         try:
-            with session(self.settings.db_path, read_snapshot=True) as connection:
+            with session(self.settings.database_target, read_snapshot=True) as connection:
                 if not _can_open_workspace(connection, user, workspace):
                     self._send_html("<h1>操作未获授权</h1>", status=403)
                     return
@@ -1324,7 +1332,7 @@ class BeamHandler(BaseHTTPRequestHandler):
         return "schedule"
 
     def _context(self, query: dict[str, list[str]]) -> dict[str, Any]:
-        with session(self.settings.db_path, read_snapshot=True) as connection:
+        with session(self.settings.database_target, read_snapshot=True) as connection:
             user = self._current_user(connection)
             if user is None or user["role"] != "member" or user["must_change_password"]:
                 raise PermissionError("需要业务账号")
@@ -1422,6 +1430,7 @@ class BeamHandler(BaseHTTPRequestHandler):
                                          "day": [browse_day], "view": [""]}
             ctx.update(catalog=catalog, **_catalog_results_context(
                 connection, catalog, catalog_query, self.settings.target_source,
+                getattr(getattr(self, "server", None), "window_cache", None),
             ))
             if catalog:
                 ctx.update(_catalog_schedule_context(connection, workspace_id, ctx, planning_only=planning_fragment))
@@ -1659,7 +1668,7 @@ class BeamHandler(BaseHTTPRequestHandler):
 
     def _target_snapshot(self, query: dict[str, list[str]]) -> None:
         workspace = query.get("workspace", [""])[0]
-        with session(self.settings.db_path, read_snapshot=True) as connection:
+        with session(self.settings.database_target, read_snapshot=True) as connection:
             user = self._current_user(connection)
             if user is None:
                 self._send_json({"error": "unauthorized"}, status=401)
@@ -1681,7 +1690,7 @@ class BeamHandler(BaseHTTPRequestHandler):
         if not workspace_id or not catalog_id:
             self._send_json({"error": "需要指定工作区与目录版本"}, status=400)
             return
-        with session(self.settings.db_path, read_snapshot=True) as connection:
+        with session(self.settings.database_target, read_snapshot=True) as connection:
             user = self._current_user(connection)
             if user is None:
                 self._send_json({"error": "unauthorized"}, status=401)
@@ -1693,7 +1702,8 @@ class BeamHandler(BaseHTTPRequestHandler):
             if not catalog:
                 self._send_json({"error": "目录版本不可用"}, status=404)
                 return
-            ctx = _catalog_results_context(connection, catalog, query, self.settings.target_source)
+            ctx = _catalog_results_context(connection, catalog, query, self.settings.target_source,
+                                           getattr(getattr(self, "server", None), "window_cache", None))
             ctx.update(_catalog_schedule_context(connection, workspace_id, ctx))
         view = render_browser_fragment if query.get("region", [""])[0] == "browser" else render_results
         self._send_html(view({
@@ -1708,7 +1718,7 @@ class BeamHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "需要指定工作区"}, status=400)
             return
         preference_cookie = ""
-        with session(self.settings.db_path, read_snapshot=True) as db:
+        with session(self.settings.database_target, read_snapshot=True) as db:
             user = self._current_user(db)
             if user is None:
                 self._send_json({"error": "unauthorized"}, status=401)
@@ -1766,7 +1776,7 @@ class BeamHandler(BaseHTTPRequestHandler):
             since = int(query.get("since", ["0"])[0] or 0)
         except ValueError:
             since = 0
-        with session(self.settings.db_path, read_snapshot=True) as connection:
+        with session(self.settings.database_target, read_snapshot=True) as connection:
             user = self._current_user(connection)
             if user is None:
                 self._send_json({"error": "unauthorized"}, status=401)
@@ -1817,7 +1827,7 @@ class BeamHandler(BaseHTTPRequestHandler):
 def prepare_database(settings: Settings) -> None:
     from beamplanner.storage import init_db
 
-    init_db(settings.db_path)
+    init_db(settings.database_target)
 
 
 class ListenError(ValueError):
@@ -1831,10 +1841,15 @@ def serve(*, settings: Settings) -> None:
         raise ListenError(f"BEAM_HOST={settings.host} / BEAM_PORT={settings.port} 无法监听：{exc}") from exc
     with server:
         prepare_database(settings)
+        server.window_cache = RedisWindowCache(settings.redis_url) if settings.redis_url else None
         BeamHandler.settings = settings
         print(f"beamplanner v2 运行于 http://{settings.host}:{server.server_port}")
-        print(f"数据库：{settings.db_path}")
+        database = "PostgreSQL" if settings.rds_url else settings.db_path
+        print(f"数据库：{database}，窗口缓存：{'Redis' if server.window_cache else '关闭'}")
         try:
             server.serve_forever()
         except KeyboardInterrupt:
             pass
+        finally:
+            if server.window_cache:
+                server.window_cache.close()

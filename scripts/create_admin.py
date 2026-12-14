@@ -26,7 +26,7 @@ def main() -> int:
     if args.set_status and (args.password is not None or args.display_name is not None):
         parser.error("--set-status 仅更新状态，不能同时指定密码或显示名")
     try:
-        db_path = StartupConfig(args.env_file).database()
+        db_path = StartupConfig(args.env_file).database_target()
     except ConfigError as exc:
         parser.error(str(exc))
     init_db(db_path)
@@ -53,7 +53,7 @@ def main() -> int:
     except ValueError as exc:
         print(f"操作失败：{exc}")
         return 1
-    print(f"数据库：{db_path}")
+    print(f"数据库：{db_path if isinstance(db_path, Path) else 'PostgreSQL'}")
     if args.set_status:
         state = "启用" if args.set_status == ACTIVE else "停用"
         print(f"管理员 {user['username']} 已{state}")
