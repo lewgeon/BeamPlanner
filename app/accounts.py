@@ -36,7 +36,8 @@ def check_login(db: sqlite3.Connection, source: str, username: str, password: st
     key = sha256_text(normalize_username(username))
     db.execute("DELETE FROM login_failures WHERE attempted_at <= ?", (now - 300,))
     total, same_account = db.execute(
-        "SELECT COUNT(*), COALESCE(SUM(account_key=?), 0) FROM login_failures WHERE source=?", (key, source)
+        "SELECT COUNT(*), COALESCE(SUM(CASE WHEN account_key=? THEN 1 ELSE 0 END), 0) "
+        "FROM login_failures WHERE source=?", (key, source)
     ).fetchone()
     if total >= 50 or same_account >= 10:
         raise LoginThrottled()

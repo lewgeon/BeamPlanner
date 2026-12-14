@@ -20,10 +20,10 @@ def main() -> int:
     add_env_file_option(parser)
     args = parser.parse_args()
     try:
-        path = StartupConfig(args.env_file).database()
+        path = StartupConfig(args.env_file).database_target()
     except ConfigError as exc:
         parser.error(str(exc))
-    if not path.is_file():
+    if isinstance(path, Path) and not path.is_file():
         parser.error("账号数据库不存在")
     init_db(path)
     try:

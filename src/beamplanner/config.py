@@ -97,6 +97,10 @@ class WorkspaceSettings:
     def cloud_configured(self) -> bool:
         return bool(self.rds_url and self.redis_url)
 
+    @property
+    def database_target(self) -> Path | str:
+        return self.rds_url or self.db_path
+
 
 @dataclass(frozen=True, kw_only=True)
 class Settings(WorkspaceSettings):
@@ -173,6 +177,15 @@ class StartupConfig:
     def _optional(self, field: str) -> str:
         return self._values.get(field, "")
 
+    def _service_url(self, field: str, schemes: tuple[str, ...]) -> str:
+        value = self._optional(field)
+        if value and not value.startswith(schemes):
+            raise self._error(field, "的连接地址协议无效")
+        return value
+
+    def database_target(self) -> Path | str:
+        return self._service_url("BEAM_RDS_URL", ("postgresql://", "postgres://")) or self.database()
+
     def _contact(self, field: str) -> str:
         address = self._optional(field)
         if address and not _single_mailbox(address):
@@ -223,8 +236,8 @@ class StartupConfig:
             llm_api_key=self._optional("BEAM_LLM_API_KEY"),
             llm_model=self._optional("BEAM_LLM_MODEL"),
             llm_timeout=self._positive_int("BEAM_LLM_TIMEOUT", timeout) if timeout else LLM_TIMEOUT_SECONDS,
-            rds_url=self._optional("BEAM_RDS_URL"),
-            redis_url=self._optional("BEAM_REDIS_URL"),
+            rds_url=self._service_url("BEAM_RDS_URL", ("postgresql://", "postgres://")),
+            redis_url=self._service_url("BEAM_REDIS_URL", ("redis://", "rediss://")),
             obs_bucket=self._optional("BEAM_OBS_BUCKET"),
             live_sources=self._live_sources(),
             trusted_proxy=self._proxy(),

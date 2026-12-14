@@ -33,10 +33,10 @@ def main() -> None:
         parser.error("--workspace 需要工作区 ID")
     workspace = args.workspace.strip()
     try:
-        db_path = StartupConfig(args.env_file).database()
+        db_path = StartupConfig(args.env_file).database_target()
     except ConfigError as exc:
         parser.error(str(exc))
-    if not db_path.is_file():
+    if isinstance(db_path, Path) and not db_path.is_file():
         parser.error(f"数据库不存在：{db_path}")
     with session(db_path) as connection:
         if get_workspace(connection, workspace) is None:

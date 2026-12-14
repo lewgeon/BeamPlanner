@@ -44,8 +44,11 @@ def main() -> None:
         parser.error(str(exc))
     if replay_at is not None:
         print("排程回放时刻：", replay_at.isoformat())
-    init_db(settings.db_path)
-    with session(settings.db_path) as connection:
+    database = settings.database_target
+    init_db(database)
+    with session(database) as connection:
+        if connection.execute("SELECT 1 FROM workspaces LIMIT 1").fetchone():
+            parser.error("验证需要空的独立数据库")
         owner = create_user(connection, "owner", secrets.token_urlsafe(16))
         token, _ = create_session(connection, owner["id"])
         summary = seed_workspace(
@@ -69,7 +72,7 @@ def main() -> None:
         print(tab, "page", len(page))
 
     selection = {"catalog": summary["catalog"], "target": synthetic_target(2)["id"], "day": "2027-01-01"}
-    with session(settings.db_path) as connection:
+    with session(database) as connection:
         handler._begin_authorized_write(connection, owner["id"], "member", DEMO_WORKSPACE_ID)
         handler._dispatch("generate_day_proposals", selection, connection, DEMO_WORKSPACE_ID, owner["id"],
                           now=utcnow() if replay_at is None else replay_at)
@@ -80,7 +83,8 @@ def main() -> None:
         raise AssertionError("没有收益轨方案")
     proposal = utility[0]
     print("selected proposal:", proposal["id"], "U", proposal["u_value"])
-    with session(settings.db_path) as connection:
+    confirmed = None
+    with session(database) as connection:
         profile = ctx["profile"]
         base = latest_schedule(connection, DEMO_WORKSPACE_ID)
         preview = preview_proposal(
@@ -115,6 +119,7 @@ def main() -> None:
             assert again["status"] == IDEMPOTENT
             assert again["version"]["id"] == result["version"]["id"]
             assert latest_schedule(connection, DEMO_WORKSPACE_ID)["id"] == result["version"]["id"]
+            confirmed = result["version"]["id"]
             print("confirmed:", result["version"]["id"])
         else:
             print("proposal blocked by locked schedule; preview retained")
@@ -143,6 +148,11 @@ def main() -> None:
         assert notifications
         assert get_proposal(connection, "ws-other", proposal["id"]) is None
         print("notifications:", len(notifications), "tenant isolation: ok")
+
+    if confirmed is not None:
+        with session(database, read_snapshot=True) as connection:
+            assert latest_schedule(connection, DEMO_WORKSPACE_ID)["id"] == confirmed
+        print("schedule read from a new connection:", confirmed)
 
     print("smoke passed")
 
