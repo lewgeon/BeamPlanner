@@ -8,6 +8,14 @@ from .models import GainResult
 from .utils import inverse2
 
 
+REFERENCE_PRIOR = {
+    "sigma_range_m": 10_000.0,
+    "sigma_range_rate_mps": 1.0,
+    "correlation": 0.0,
+}
+REFERENCE_GAIN_NATS = 20.0
+
+
 def _cholesky2(matrix: list[list[float]]) -> list[list[float]]:
     a, b = matrix[0]
     _, d = matrix[1]

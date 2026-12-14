@@ -2,12 +2,18 @@
 
 from typing import Any, Mapping
 
+from ..recommendation_request import RECOMMENDATION_FIELDS
 from .components import flash
 from .format import esc
 from .nav import page_url
 
 
 def proposal_source(workspace: str, origin: Mapping[str, Any], event: str | None) -> tuple[str, str] | None:
+    if origin.get("from_tab") == "recommendations":
+        return "返回观测推荐", page_url(
+            workspace, "catalog", catalog=origin.get("from_catalog"), search_recommendations="1",
+            **{key: origin[key] for key in RECOMMENDATION_FIELDS if key in origin},
+        ) + "#catalog-recommendations"
     if origin.get("from_tab") == "schedule":
         return "返回设备日程", page_url(
             workspace, "schedule", version=origin.get("from_version"), agenda_day=origin.get("from_day"),

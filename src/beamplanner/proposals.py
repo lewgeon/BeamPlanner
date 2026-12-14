@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import uuid
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -18,12 +19,12 @@ from beamplanner_status import (
     UTILITY,
 )
 from .ephemeris import visibility
-from .gain import compute_gain, covariance_from_prior
+from .gain import REFERENCE_GAIN_NATS, REFERENCE_PRIOR, compute_gain, covariance_from_prior
 from .models import Window
-from .quality import TargetPhysical, assess_radar, estimate_energy, prepare_physical
+from .quality import TargetPhysical, assess_radar, estimate_energy, prepare_physical, radar_measurement_covariance
 from .schedule import schedule_item_timing
 from .utils import iso, json_dumps, parse_iso, sha256_text, stable_id
-from .utility import UtilityPolicy, compute_utility
+from .utility import UtilityPolicy, compute_utility, prepare_policy
 
 
 def setup_plan(profile: dict[str, Any], target: dict[str, Any]) -> tuple[int, str]:
@@ -170,6 +171,60 @@ def integration_start(
     return best[1], best[2]
 
 
+def _proposal_scores(*, prior: list[list[float]] | None, noise: list[list[float]] | None,
+                     quality: dict[str, Any], cost: dict[str, Any], policy: UtilityPolicy,
+                     duration_s: int, setup_s: int, remaining_seconds: float, covariance_status: str | None = None,
+                     reference_prior: bool = False) -> dict[str, Any]:
+    if reference_prior:
+        prior = covariance_from_prior(REFERENCE_PRIOR)
+        policy = replace(policy, refs={**policy.refs, "g_ref_nats": REFERENCE_GAIN_NATS})
+    gain = compute_gain(prior, noise) if prior is not None and noise is not None else None
+    g_nats = gain.g_nats if gain else None
+    g_status = gain.status if gain else UNKNOWN
+    if gain:
+        g_reason = gain.reason
+    elif reference_prior:
+        g_reason = "测量噪声不足，无法计算参考先验下的 G"
+    elif covariance_status == NON_GAUSSIAN:
+        g_reason = "轨道不确定性不满足局部高斯近似"
+    else:
+        g_reason = "轨道协方差或测量噪声不足"
+    utility = compute_utility(g_nats=g_nats, g_status=g_status, remaining_seconds=remaining_seconds,
+                              duration_s=duration_s, setup_s=setup_s, policy=policy,
+                              energy_kwh=cost.get("energy_kwh"), money_cost=cost.get("money"))
+    feasibility = _quality_status_to_feasibility(quality["status"])
+    if utility.value is not None and feasibility == QUALIFIED:
+        ranking_mode = UTILITY
+    elif feasibility in {QUALIFIED, NOMINAL}:
+        ranking_mode = FEASIBILITY_URGENCY
+    else:
+        ranking_mode = INFORMATION_NEEDED
+    components = {"snr_db": quality.get("snr_db"), "g_nats": g_nats, "g_reason": g_reason,
+                  "utility_status": utility.status, **utility.components}
+    if reference_prior:
+        components["reference_prior"] = {**REFERENCE_PRIOR, "g_ref_nats": REFERENCE_GAIN_NATS}
+    return {"g_nats": g_nats, "g_status": g_status, "g_dim": 2, "u_value": utility.value,
+            "ranking_mode": ranking_mode, "feasibility_status": feasibility, "components": components}
+
+
+def reference_proposal_view(proposal: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
+    """Assign reference scores to a legacy real-catalog record for the current read only."""
+    if "reference_prior" in proposal["components"]:
+        return proposal
+    quality = proposal["quality"]
+    duration = proposal["duration_s"]
+    try:
+        remaining = (parse_iso(proposal.get("expires_at")) - parse_iso(proposal.get("created_at"))).total_seconds()
+    except ValueError:
+        return proposal
+    scores = _proposal_scores(
+        prior=None, noise=radar_measurement_covariance(quality.get("snr_db"), duration, profile["radar"]),
+        quality=quality, cost=proposal["cost"], policy=prepare_policy(profile["policy"]),
+        duration_s=duration, setup_s=proposal["setup_seconds"], remaining_seconds=remaining, reference_prior=True,
+    )
+    return {**proposal, **scores}
+
+
 def build_proposal(
     *,
     workspace_id: str,
@@ -185,6 +240,7 @@ def build_proposal(
     schedule_items: list[dict[str, Any]],
     nearest_first: bool = True,
     start: datetime | None = None,
+    reference_prior: bool = False,
 ) -> dict[str, Any] | None:
     """为一个目标在指定窗口内生成给定积分时长的候选观测方案。
 
@@ -246,36 +302,10 @@ def build_proposal(
     cost = estimate_energy(duration_s, setup_s, radar)
     # 5. 计算 G；协方差或噪声不足时记为未知。
     covariance_status = target.get("covariance_status")
-    prior = covariance_from_prior(target.get("covariance", {})) if covariance_status == KNOWN else None
-    if prior is None or noise is None:
-        gain = None
-        g_status = UNKNOWN
-        g_reason = ("轨道不确定性不满足局部高斯近似" if covariance_status == NON_GAUSSIAN
-                    else "轨道协方差或测量噪声不足")
-    else:
-        gain = compute_gain(prior, noise)
-        g_status = gain.status
-        g_reason = gain.reason
-    # 6. 计算 u_value；G 或成本缺失时为空。
-    remaining = (window.end - now).total_seconds()
-    utility = compute_utility(
-        g_nats=gain.g_nats if gain and gain.status == KNOWN else None,
-        g_status=g_status,
-        remaining_seconds=remaining,
-        duration_s=duration_s,
-        setup_s=setup_s,
-        policy=policy,
-        energy_kwh=cost.get("energy_kwh"),
-        money_cost=cost.get("money"),
-    )
-    # 7. 决定方案进入哪条排序轨。
-    feasibility = _quality_status_to_feasibility(quality["status"])
-    if utility.value is not None and feasibility == QUALIFIED:
-        ranking_mode = UTILITY
-    elif feasibility in {QUALIFIED, NOMINAL}:
-        ranking_mode = FEASIBILITY_URGENCY
-    else:
-        ranking_mode = INFORMATION_NEEDED
+    prior = _covariance_inputs(target) if not reference_prior else None
+    scores = _proposal_scores(prior=prior, noise=noise, quality=quality, cost=cost, policy=policy,
+                              duration_s=duration_s, setup_s=setup_s, remaining_seconds=(window.end - now).total_seconds(),
+                              covariance_status=covariance_status, reference_prior=reference_prior)
     # 8. 生成方案 ID。
     proposal_id = stable_id(
         "prop",
@@ -297,13 +327,6 @@ def build_proposal(
     if target.get("source") == "synthetic":
         assumptions.append("目标轨道与物理参数为 simulation 合成值")
     # 10. 汇总质量、G 和成本，返回方案字典。
-    components = {
-        "snr_db": quality.get("snr_db"),
-        "g_nats": gain.g_nats if gain else None,
-        "g_reason": g_reason,
-        "utility_status": utility.status,
-        **utility.components,
-    }
     return {
         "id": proposal_id,
         "workspace_id": workspace_id,
@@ -321,15 +344,9 @@ def build_proposal(
         "setup_scope": setup_scope,
         "start_utc": start.astimezone(timezone.utc).isoformat(),
         "end_utc": end.astimezone(timezone.utc).isoformat(),
-        "g_nats": gain.g_nats if gain else None,
-        "g_status": g_status,
-        "g_dim": 2,
-        "u_value": utility.value,
-        "ranking_mode": ranking_mode,
-        "feasibility_status": feasibility,
+        **scores,
         "quality": quality,
         "cost": cost,
-        "components": components,
         "assumptions": assumptions,
         "evidence": [
             {

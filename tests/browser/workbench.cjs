@@ -237,7 +237,7 @@ async function checkNarrowUnread(page) {
   }
 }
 
-async function checkDayProposals(page, day, coarseStart, completeFlow = false) {
+async function checkDayProposals(page, day, sourceStart, completeFlow = false) {
   await page.goto(base.href);
   const panel = page.getByRole("dialog");
   const result = page.locator("#catalog-results");
@@ -323,7 +323,7 @@ async function checkDayProposals(page, day, coarseStart, completeFlow = false) {
   }
   await result.locator('.cat-open a').first().click();
   const periods = page.locator(".op-window");
-  assert.ok((await periods.textContent()).includes(coarseStart));
+  assert.ok((await periods.textContent()).includes(sourceStart));
   assert.match(await periods.textContent(), /设备准备（UTC）.*积分观测（UTC）.*所需设备占用（UTC）/);
   await panel.getByText("质量、收益与成本依据", {exact: true}).click();
   assert.equal(await panel.getByText("预测质量未达标", {exact: true}).isVisible(), true);
@@ -491,7 +491,7 @@ async function checkPrototypeViews(page) {
   const firstWindow = disclosure.locator("tbody .table__mono").first();
   assert.match(await firstWindow.innerText(), /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}–/);
   assert.equal(await firstWindow.locator("small").count(), 0);
-  const tableHead = disclosure.getByRole("columnheader", {name:/粗筛窗口/});
+  const tableHead = disclosure.getByRole("columnheader", {name:/可见窗口/});
   assert.equal(await tableHead.evaluate(el => getComputedStyle(el).backgroundColor), "rgb(255, 255, 255)");
   await page.evaluate(() => { window.catalogueDocument = document; });
   const scale = page.getByRole("navigation", {name:"窗口图时间尺度"});
@@ -699,7 +699,7 @@ async function main() {
     await checkTargetPlanningReturn(page);
     await checkPlanningDuringHistory(page);
     await page.setViewportSize({width: 320, height: 780});
-    await checkDayProposals(page, "2027-01-16", "2027-01-15 23:00:00", true);
+    await checkDayProposals(page, "2027-01-16", "2027-01-15 22:55:00", true);
     await checkScheduleYear(page);
     assert.deepEqual(errors, []);
 
@@ -709,8 +709,8 @@ async function main() {
     assert.equal(await noJs.locator("#layout-toggle").isVisible(), false);
     await checkCoverageForm(noJs);
     await noJs.getByRole("link", {name:"按目标查窗口"}).click();
-    assert.match(await noJs.locator(".cat-panel th").first().textContent(), /粗筛窗口/);
-    await checkDayProposals(noJs, "2027-01-17", "2027-01-16 23:00:00");
+    assert.match(await noJs.locator(".cat-panel th").first().textContent(), /可见窗口/);
+    await checkDayProposals(noJs, "2027-01-17", "2027-01-16 22:46:00");
     await checkEventWindow(page, noJs);
     console.log("Verified catalogue, day proposal previews and event window views with and without JS.");
   } finally {

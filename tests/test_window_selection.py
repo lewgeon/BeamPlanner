@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import sys
 import unittest
@@ -230,7 +231,7 @@ class SynWindowTests(unittest.TestCase):
         segments = self._segments(self._proposals())
         expected = (
             ("2027-03-12T11:28:00Z", "2027-03-12T14:27:00Z"),
-            ("2027-03-12T14:57:00Z", "2027-03-12T21:33:00Z"),
+            ("2027-03-12T14:57:00Z", "2027-03-12T21:32:00Z"),
         )
         for start, end in expected:
             self.assertTrue(any(
@@ -301,7 +302,7 @@ class SynWindowTests(unittest.TestCase):
         self.assertTrue(any(value.startswith("11:28") for value in times))
         self.assertTrue(any(value.startswith("14:27") for value in times))
         self.assertTrue(any(value.startswith("14:57") for value in times))
-        self.assertTrue(any(value.startswith("21:33") for value in times))
+        self.assertTrue(any(value.startswith("21:32") for value in times))
 
     def test_target_chart_uses_refined_segments(self):
         from app.ui.pages.catalog import _target_browser
@@ -326,12 +327,13 @@ class SynWindowTests(unittest.TestCase):
             ctx, params, (date(2027, 1, 1), date(2027, 12, 31)),
             [date(2027, 3, 1)], self.catalog["opportunities"],
         )
-        for seconds in (41280, 52020, 53820, 77580):
-            self.assertIn(str(seconds), html)
-        self.assertNotIn("52200", html)
+        series = json.loads(re.search(r'data-series="([^"]+)"', html)[1])
+        day_index = (self.day - date(2027, 1, 1)).days
+        self.assertEqual(series[day_index], [[0, 34380], [41280, 52020], [53820, 77520]])
 
     def test_server_context_builds_refined_day_windows(self):
         from app.server import _catalog_results_context
+        from app.ui.pages.catalog import render_results
 
         with session(self.temp.settings.db_path) as connection:
             save_profile(connection, self.temp.workspace, self.profile)
@@ -345,6 +347,11 @@ class SynWindowTests(unittest.TestCase):
         starts = [window["start_utc"] for window in windows]
         self.assertTrue(any(value.startswith("2027-03-12T11:28") for value in starts))
         self.assertTrue(any(value.startswith("2027-03-12T14:57") for value in starts))
+        table = render_results({**ctx, "catalog": self.catalog, "workspace": {"id": self.temp.workspace},
+                                "view": "windows", "mode": "target"})
+        self.assertIn("11:28–14:27", table)
+        self.assertIn("14:57–21:32", table)
+        self.assertNotIn("11:28–21:32", table)
 
     def test_target_chart_keeps_adjacent_cross_midnight_segments(self):
         from app.ui.pages.catalog import _target_browser

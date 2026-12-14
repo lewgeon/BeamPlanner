@@ -8,9 +8,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from tests.support import EQUIPMENT_FIXTURE, FIXTURE_DIR, ROOT, write_config, write_service_config
+from tests.support import EQUIPMENT_FIXTURE, FIXTURE_DIR, ROOT, TempV2, write_config, write_service_config
 
 from beamplanner.config import DEMO_DB_DIR, SMOKE_DB_DIR, ConfigError, EquipmentProfileError, StartupConfig, load_equipment
+from beamplanner.storage import get_proposal, init_db, session
 
 
 class StartupConfigTests(unittest.TestCase):
@@ -20,6 +21,23 @@ class StartupConfigTests(unittest.TestCase):
     def run_script(self, script, *args, env=None):
         return subprocess.run([sys.executable, "-X", "utf8", script, *map(str, args)], cwd=ROOT,
                               capture_output=True, encoding="utf-8", env=env, timeout=10)
+
+    def test_startup_migrates_legacy_proposal_preparation_columns(self):
+        fixture = TempV2(directory=self.directory)
+        self.addCleanup(fixture.cleanup)
+        proposal = fixture.plan_demo_day()[0]
+        with session(fixture.settings.db_path) as db:
+            db.execute("ALTER TABLE proposals DROP COLUMN setup_seconds")
+            db.execute("ALTER TABLE proposals DROP COLUMN setup_scope")
+
+        init_db(fixture.settings.db_path)
+        init_db(fixture.settings.db_path)
+        with session(fixture.settings.db_path) as db:
+            migrated = get_proposal(db, fixture.workspace, proposal["id"])
+        self.assertEqual((migrated["setup_seconds"], migrated["setup_scope"]), (0, "window"))
+        self.assertEqual(migrated["start_utc"], proposal["start_utc"])
+        self.assertEqual(migrated["duration_s"], proposal["duration_s"])
+        self.assertEqual(fixture.plan_demo_day()[0]["setup_seconds"], proposal["setup_seconds"])
 
     def test_run_uses_selected_file_without_environment_overrides(self):
         from run import main

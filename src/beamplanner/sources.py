@@ -15,6 +15,9 @@ from .utils import iso, json_dumps, sha256_text, stable_id, utcnow
 
 CAD_URL = "https://ssd-api.jpl.nasa.gov/cad.api"
 SBDB_URL = "https://ssd-api.jpl.nasa.gov/sbdb.api"
+SBDB_QUERY_URL = "https://ssd-api.jpl.nasa.gov/sbdb_query.api"
+SBDB_QUERY_FIELDS = ("pdes", "spkid", "full_name", "orbit_id", "epoch", "a", "e", "i", "om", "w", "ma", "per",
+                     "diameter", "albedo")
 SCOUT_DOC_URL = "https://ssd-api.jpl.nasa.gov/doc/scout.html"
 J2000_JD = 2451545.0
 
@@ -60,6 +63,39 @@ def sbdb_url(designation: str) -> str:
         f"{SBDB_URL}?sstr={urllib.parse.quote(str(designation))}"
         "&full-prec=true&phys-par=1"
     )
+
+
+def sbdb_query_url() -> str:
+    params = {"sb-group": "neo", "sb-kind": "a", "fields": ",".join(SBDB_QUERY_FIELDS), "full-prec": "1"}
+    return SBDB_QUERY_URL + "?" + urllib.parse.urlencode(params)
+
+
+def sbdb_query_rows(payload: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    fields = payload.get("fields")
+    rows = payload.get("data")
+    if (not isinstance(fields, list) or fields != list(SBDB_QUERY_FIELDS)
+            or not isinstance(rows, list) or str(payload.get("count")) != str(len(rows))):
+        raise ValueError("SBDB Query 响应的字段或条数与请求不一致")
+    result = {}
+    for values in rows:
+        if not isinstance(values, list) or len(values) != len(fields):
+            raise ValueError("SBDB Query 响应包含列数不一致的记录")
+        row = dict(zip(fields, values))
+        designation = row["pdes"]
+        if not isinstance(designation, str) or not designation.strip() or designation.strip() in result:
+            raise ValueError("SBDB Query 响应包含无效或重复的目标编号")
+        result[designation.strip()] = row
+    return result
+
+
+def parse_sbdb_query_target(row: dict[str, Any], *, designation: str, source_url: str) -> dict[str, Any]:
+    payload = {
+        "object": {"fullname": row["full_name"], "orbit_id": row["orbit_id"]},
+        "orbit": {"epoch": row["epoch"], "elements": [
+            {"name": key, "value": row[key]} for key in ("a", "e", "i", "om", "w", "ma", "per")]},
+        "phys_par": [{"name": key, "value": row[key]} for key in ("diameter", "albedo")],
+    }
+    return parse_sbdb_target(payload, designation=designation, snapshot_id=None, source_url=source_url)
 
 
 def fetch_cad_snapshot(

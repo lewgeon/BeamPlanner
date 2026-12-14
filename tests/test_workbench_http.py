@@ -80,6 +80,83 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
             self.assertEqual(list_catalogs(db, self.workspace), original)
             self.assertEqual(list_catalogs(db, other), [])
 
+    def test_recommendations_compare_quality_margin_and_open_the_shortest_plan(self):
+        with session(self.temp.settings.db_path) as db:
+            catalog = latest_catalog(db, self.workspace)
+        ryugu = next(key for key, entry in catalog_target_coverage(catalog).items() if entry["name"] == "Ryugu")
+        fields = {
+            "workspace": self.workspace, "tab": "catalog", "catalog": catalog["id"],
+            "recommend": "target", "recommend_target": ryugu,
+            "recommend_start": "2027-01-01", "recommend_end": "2027-01-01", "search_recommendations": "1",
+        }
+        path = "/?" + urlencode(fields)
+        status, _, page = self.request(path)
+        self.assertEqual(status, 200)
+        self.assertIn("积分 29 分钟 · 占机 37 分钟", page)
+        self.assertIn("积分 23 分钟 · 占机 31 分钟", page)
+        self.assertIn("余量 +0.10 dB", page)
+        self.assertIn("打开推荐方案", page)
+        self.assertIn("打开最省机时方案", page)
+        with session(self.temp.settings.db_path) as db:
+            self.assertEqual(list_proposals(db, self.workspace, catalog["id"]), [])
+        forms = [node for node in _Doc(page).tags("form") if node.attrs.get("action") == "/actions/open_recommendation"]
+        shortest = next(node for node in forms if "最省机时" in node.deep_text())
+        payload = {node.attrs["name"]: node.attrs.get("value", "") for node in shortest.walk() if node.tag == "input"}
+        status, location, _ = self.request("/actions/open_recommendation", payload)
+        self.assertEqual(status, 303)
+        status, _, detail = self.request(location)
+        self.assertEqual(status, 200)
+        self.assertIn("返回观测推荐", detail)
+        self.assertIn("生成日程变更预览", detail)
+        with session(self.temp.settings.db_path) as db:
+            [saved] = list_proposals(db, self.workspace, catalog["id"])
+            self.assertEqual(saved["duration_s"], 1380)
+            self.assertTrue(catalog_window_trace(saved)["recommendation"])
+
+        budget_status, _, constrained = self.request(path + "&recommend_minutes=30")
+        self.assertEqual(budget_status, 200)
+        self.assertIn("当天预计达标至少需占机 31 分钟", constrained)
+        self.assertNotIn("打开推荐方案", constrained)
+        date_fields = {**fields, "recommend": "day", "recommend_target": ""}
+        date_status, _, by_date = self.request("/?" + urlencode(date_fields))
+        self.assertEqual(date_status, 200)
+        self.assertIn("Ryugu", by_date)
+        self.assertIn("Eros", by_date)
+        self.assertIn("预测未达标", by_date)
+        eros = next(key for key, entry in catalog_target_coverage(catalog).items() if entry["name"] == "Eros")
+        days = {**fields, "recommend_target": eros, "recommend_end": "2027-01-03"}
+        days_status, _, by_target = self.request("/?" + urlencode(days))
+        self.assertEqual(days_status, 200)
+        self.assertIn("已评估 3 个目录可见日", by_target)
+        self.assertIn("当前查询条件下没有预计达标方案", by_target)
+
+    def test_ai_request_runs_the_same_recommendation_query(self):
+        handler = self.server.RequestHandlerClass
+        handler.settings = replace(self.temp.settings, llm_endpoint="https://model.example/chat/completions",
+                                   llm_api_key="test-key", llm_model="test-model")
+        with session(self.temp.settings.db_path) as db:
+            catalog = latest_catalog(db, self.workspace)
+        result = {
+            "recommend": "day", "recommend_target": "", "recommend_start": "2027-01-01",
+            "recommend_end": "", "recommend_minutes": "40", "recommend_margin": "1",
+            "recommend_priority": "least_time", "method": "range_rate", "clarification": "",
+        }
+        fields = {"workspace": self.workspace, "catalog": catalog["id"], "csrf": self.csrf_at("/"),
+                  "planning_request": "2027-01-01有40分钟机时，推荐一个定轨目标"}
+        model_reply = {"choices": [{"message": {"content": json.dumps(result)}}]}
+        with patch("beamplanner.ai._post", return_value=model_reply) as model:
+            status, location, _ = self.request("/actions/interpret_planning_request", fields)
+        self.assertEqual(status, 303)
+        model.assert_called_once()
+        query = parse_qs(urlsplit(location).query)
+        self.assertEqual(query["recommend"], ["day"])
+        self.assertEqual(query["recommend_minutes"], ["40"])
+        self.assertEqual(query["recommend_priority"], ["least_time"])
+        status, _, page = self.request(location)
+        self.assertEqual(status, 200)
+        self.assertIn("打开推荐方案", page)
+        self.assertIn("Ryugu", page)
+
     def test_search_event_http_shows_station_window_and_frozen_proposal_evidence(self):
         target = {**synthetic_target(2), "id": "event-computed", "canonical_id": "SIM-COMPUTED",
                   "orbit_version": "recorded-orbit"}
@@ -226,7 +303,7 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
             if event_id == late:
                 self.assertIn("已有更新的目标轨道", assessment.deep_text())
 
-    def test_catalog_proposal_displays_its_source_and_shifted_calculation_window(self):
+    def test_catalog_proposal_displays_its_source_and_calculation_window(self):
         status, _, _ = self.request("/actions/survey", {
             "workspace": self.workspace, "csrf": self.csrf_at("/"),
         })
@@ -255,15 +332,15 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
             source = windows[proposal["opportunity_id"]]
             refined = trace["refined_window"]
             self.assertEqual((source["start_utc"], source["end_utc"]),
-                             ("2027-01-01T02:00:00+00:00", "2027-01-01T13:00:00+00:00"))
+                             ("2027-01-01T01:16:00+00:00", "2027-01-01T12:46:00+00:00"))
             self.assertEqual((refined["start_utc"], refined["end_utc"]),
-                             ("2027-01-01T01:16:00+00:00", "2027-01-01T12:47:00+00:00"))
+                             ("2027-01-01T01:16:00+00:00", "2027-01-01T12:46:00+00:00"))
         path = "/?" + urlencode({"workspace": self.workspace, "tab": "proposal", "proposal": proposal["id"]})
         status, _, page = self.request(path)
         self.assertEqual(status, 200)
         fields = {row.children[0].deep_text(): row.children[1].deep_text()
                   for row in _Doc(page).by_class("fields__row")}
-        for label, window in (("目录粗筛窗口（UTC）", source), ("方案计算窗口（UTC）", refined)):
+        for label, window in (("目录来源窗口（UTC）", source), ("方案计算窗口（UTC）", refined)):
             expected = window["start_utc"][:19].replace("T", " ") + "–" + window["end_utc"][11:19]
             self.assertEqual(fields[label], expected)
         self.assertEqual(fields["设备准备（UTC）"], "2027-01-01 01:08:00–01:16:00 · 480 s · 计算窗口前")
@@ -296,8 +373,8 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
         self.assertEqual(status, 200)
         fields = {row.children[0].deep_text(): row.children[1].deep_text()
                   for row in _Doc(page).by_class("fields__row")}
-        self.assertEqual(fields["目录粗筛窗口（UTC）"], "未记录")
-        self.assertEqual(fields["方案计算窗口（UTC）"], "2027-01-01 01:16:00–12:47:00")
+        self.assertEqual(fields["目录来源窗口（UTC）"], "未记录")
+        self.assertEqual(fields["方案计算窗口（UTC）"], "2027-01-01 01:16:00–12:46:00")
         self.assertEqual(fields["计算窗口最近距离 / AU"], f'{refined["min_range_au"]:.6f}')
         agenda = "/?" + urlencode({"tab": "schedule", "version": published["id"], "agenda_day": "2027-01-01"})
         self.assertIn("proposal=" + proposal["id"], self.request(agenda)[2])
@@ -308,7 +385,7 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
         status, _, page = self.request(path)
         self.assertEqual(status, 200)
         self.assertIn("该目录方案未保存计算窗口证据", page)
-        self.assertIn('<dt class="fields__term">目录粗筛窗口（UTC）</dt><dd class="fields__value">未记录</dd>', page)
+        self.assertIn('<dt class="fields__term">目录来源窗口（UTC）</dt><dd class="fields__value">未记录</dd>', page)
         self.assertNotIn("方案计算窗口（UTC）", page)
         self.assertIn('<dt class="fields__term">计算窗口最近距离 / AU</dt><dd class="fields__value">—</dd>', page)
 
@@ -344,7 +421,7 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
         with session(self.temp.settings.db_path) as db:
             candidate = next(p for p in list_proposals(db, self.workspace, catalog["id"], target_id=target["id"],
                                                        observing_day=date(2027, 8, 15))
-                             if p["duration_s"] == 300 and p["start_utc"] == "2027-08-15T03:43:00+00:00")
+                             if p["duration_s"] == 300 and p["start_utc"] == "2027-08-15T03:42:00+00:00")
         window = catalog_window_trace(candidate)["refined_window"]
         nearest = parse_iso(window["min_range_at_utc"])
         self.assertEqual(nearest.isoformat(), "2027-08-15T03:47:00+00:00")
@@ -358,8 +435,8 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
         status, _, page = self.request("/?" + urlencode({"tab": "proposal", "proposal": candidate["id"]}))
         self.assertEqual(status, 200)
         fields = {row.children[0].deep_text(): row.children[1].deep_text() for row in _Doc(page).by_class("fields__row")}
-        self.assertEqual(fields["积分观测（UTC）"], "2027-08-15 03:43:00–03:48:00 · 300 s")
-        self.assertEqual(fields["所需设备占用（UTC）"], "2027-08-15 03:35:00–03:48:00")
+        self.assertEqual(fields["积分观测（UTC）"], "2027-08-15 03:42:00–03:47:00 · 300 s")
+        self.assertEqual(fields["所需设备占用（UTC）"], "2027-08-15 03:34:00–03:47:00")
         self.assertEqual(fields["计算窗口最近距离 / AU"], "0.504559")
         self.assertEqual(fields["积分中点站心距离 / AU"], "0.504559")
         self.assertIn("预测信噪比按积分中点站心距离和方案积分时长估算", page)
@@ -395,7 +472,7 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
             original = list_proposals(db, self.workspace, catalog["id"])
             self.assertEqual(original, [])
             source = next(w for w in catalog["opportunities"] if w["target_id"] == target_id
-                          and w["start_utc"] == "2027-01-15T23:00:00+00:00")
+                          and w["start_utc"] == "2027-01-15T22:55:00+00:00")
         action = "/actions/generate_day_proposals"
         initial = self.request("/")[2]
         self.assertIn('data-focus-key="mode-target"', initial)
@@ -448,7 +525,7 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
             self.assertTrue(trace["refined_window"]["window_id"].startswith("ref-"))
         status, _, page = self.request(detail)
         self.assertEqual(status, 200)
-        self.assertIn("2027-01-15 23:00:00", page)
+        self.assertIn("2027-01-15 22:55:00", page)
         detail_doc = _Doc(page)
         self.assertIn("view=proposals", detail_doc.by_class("planning-back")[0].attrs["href"])
         close = parse_qs(urlsplit(detail_doc.by_class("planning-close")[0].attrs["href"]).query)
