@@ -161,6 +161,13 @@ class ModelLayerTests(unittest.TestCase):
         with self.assertRaises(ai.ModelError):
             ai.parse_output("不是 JSON")
 
+    def test_science_text_excludes_internal_terms_but_planning_fields_keep_codes(self):
+        for value in ["预测值snr_db偏低", "协方差为null", "range_rate", "utility=0.1"]:
+            with self.subTest(value=value), self.assertRaisesRegex(ai.ModelError, "内部字段名"):
+                ai.parse_output(json.dumps({**OUTPUT, "tradeoffs": value}))
+        self.assertEqual(ai.parse_output(json.dumps(OUTPUT)), OUTPUT)
+        self.assertEqual(ai.parse_output('{"method":"range_rate"}', ("method",)), {"method": "range_rate"})
+
     def test_incomplete_read_becomes_model_error(self):
         settings = replace(TempV2().settings, llm_endpoint="https://api.example.com/chat/completions",
                            llm_api_key="k", llm_model="deepseek-flash")
@@ -323,8 +330,10 @@ class ExplanationRenderTests(unittest.TestCase):
         self.assertIn("evidence 需要 JSON 列表", page)
         self.assertIn("科学解释", page)
 
-    def test_unconfigured_shows_only_configuration_text(self):
-        page = render(self.ctx(explanation_configured=False))
+    def test_unconfigured_explains_missing_data_without_code(self):
+        page = render(self.ctx(explanation_configured=False, proposal=PROPOSAL))
+        self.assertIn("缺少协方差，暂时无法估算信噪比", page)
+        self.assertNotIn("BEAM_LLM_", page)
         self.assertIn("未配置模型服务", page)
         self.assertNotIn("生成科学解释", page)
 
@@ -374,10 +383,11 @@ class ExplanationRenderTests(unittest.TestCase):
         self.assertIn("未记录计算时的目标轨道版本", page)
         self.assertNotIn("生成科学解释", page)
 
-    def test_unconfigured_wins_over_stale_target(self):
+    def test_unconfigured_avoids_interpreting_stale_data(self):
         page = render(self.ctx(explanation_configured=False, proposal_target_state="stale"))
         self.assertIn("未配置模型服务", page)
-        self.assertNotIn("目标档案已更新", page)
+        self.assertNotIn("暂时无法估算信噪比", page)
+        self.assertIn("请重新生成方案", page)
 
     def test_stale_with_existing_explanation_shows_history_without_generate(self):
         page = render(self.ctx(explanation=self.ready(), explanation_attempt=self.ready(),
@@ -455,6 +465,15 @@ class ExplanationEntryTests(unittest.TestCase):
         self.assertNotIn("frequency_mhz", json.dumps(state["facts"]))
         self.assertIsNone(state["success"])
         self.assertIsNone(state["attempt"])
+        self.assertIsNone(state["history"])
+
+    def test_history_with_internal_names_is_not_shown(self):
+        handler = self.handler()
+        old = {"output_json": {**OUTPUT, "summary": "该方案 method 为 range_rate"}}
+        with session(self.temp.settings.db_path) as db, mock.patch("app.server.latest_explanation", return_value=old):
+            proposal = get_proposal(db, self.temp.workspace, self.proposals[0]["id"])
+            target = get_target(db, proposal["target_id"])
+            state = handler._explanation_context(db, self.temp.workspace, proposal, target)
         self.assertIsNone(state["history"])
 
     def test_target_state_distinguishes_current_stale_unknown(self):

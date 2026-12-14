@@ -9,7 +9,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Mapping, Sequence
 
 from beamplanner_status import KIND_PROPOSAL, KIND_TASK, KNOWN
-from ..components import button, csrf_field, empty_state, form, hidden_fields, page_head, quality_label, table, td
+from ..components import button, csrf_field, empty_state, form, hidden_fields, page_head, table, td
 from ..format import MISSING, esc, fmt_num, fmt_text, fmt_utc, mapping_value, parse_iso_utc, target_label, utc_interval
 from ..nav import page_url
 from ..planning import panel, query_url, with_background
@@ -18,7 +18,7 @@ from .schedule import proposal_agenda
 from .target_library import render as render_target_library
 
 _PROPOSAL_HEADERS = tuple((label, "left") for label in (
-    "观测时段（UTC）", "时长 / s", "日程", "预测质量", "G / nats", "效用 U", "窗口排序依据",
+    "观测时段（UTC）", "时长 / s", "日程", "预测信噪比 / dB", "G / nats", "效用 U", "窗口排序依据",
 ))
 _PAGE_SIZE = 10
 _WINDOW_PAGE_SIZE = 40
@@ -410,7 +410,7 @@ def _year_panel(ctx: Mapping[str, Any], span: tuple[date, date] | None, months: 
 
 def _proposal_row(item: Mapping[str, Any], href: str, availability: Mapping, *,
                   day: str, name: str = "", in_panel: bool = False, real: bool = False) -> str:
-    quality = quality_label(mapping_value(item.get("quality")).get("status"), short=True)
+    snr = mapping_value(item.get("quality")).get("snr_db")
     if real:
         window_utility = item.get("window_utility")
         basis = f"窗口最高 U {fmt_num(window_utility, 4)}" if window_utility is not None else "距离、仰角"
@@ -433,7 +433,7 @@ def _proposal_row(item: Mapping[str, Any], href: str, availability: Mapping, *,
         f'{target}{period} <span aria-hidden="true">→</span></a></td>'
         + td(duration)
         + f'<td><span class="day-plan-status" data-status="{status}" title="{esc(reason)}">{esc(schedule_label)}</span></td>'
-        + td(quality) + metrics + td(basis) + '</tr>'
+        + td(fmt_num(snr, 2)) + metrics + td(basis) + '</tr>'
     )
 
 
@@ -703,7 +703,10 @@ def render_day_plan(ctx: Mapping[str, Any]) -> str:
                           ctx.get("candidate_schedule", {}), day=day.isoformat(), in_panel=True, real=real)
             for item in plans
         )
-        body = ('<p class="day-plan-scroll-note">横向滑动查看质量与排序依据。</p>'
+        threshold = mapping_value(plans[0].get("quality")).get("min_snr_db")
+        note = f'本站信噪比门限 {threshold:g} dB。' if threshold is not None else ''
+        body = (f'<p class="planning-note">{note}表中时长为积分时间，日程核对包含设备准备。</p>'
+                '<p class="day-plan-scroll-note">横向滑动查看预测信噪比与排序依据。</p>'
                 '<div class="day-plan-table" role="region" aria-label="候选方案表格" tabindex="0">'
                 + table(_PROPOSAL_HEADERS, rows, caption="当天候选方案")
                 + '</div>')
@@ -711,7 +714,8 @@ def render_day_plan(ctx: Mapping[str, Any]) -> str:
                       if real else '信息增益 G 以 nats 计。效用 U 综合收益、紧迫性和设备成本。')
         body += ('<details class="planning-table-notes"><summary>指标说明</summary>'
                  f'<p>{definition}'
-                 '日程按当前已发布任务判断。需调整的方案仍可生成预览。</p></details>')
+                 '信噪比缺少估算依据时显示「—」。与锁定预约或停机时段重叠时不能排入。'
+                 '「需调整」表示预览会列出拟移除的未锁定任务，确认发布后才会移除。</p></details>')
     elif ctx.get("msg") and ctx.get("msg_level") != "info":
         body = empty_state("没有可用候选方案", "")
     elif day in ctx["catalog_targets"][target]["dates"] and _planning_allowed(ctx, target, day):

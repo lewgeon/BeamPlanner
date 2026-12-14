@@ -83,6 +83,20 @@ def _proposal_summary(proposal: dict[str, Any]) -> str:
             f'<span>积分 {integration} 分钟 · 占机 {occupied:g} 分钟</span>')
 
 
+def _comparison(query: RecommendationQuery, preferred: dict[str, Any], shortest: dict[str, Any]) -> str:
+    extra = (preferred["occupied_seconds"] - shortest["occupied_seconds"]) / 60
+    delta = round(preferred["quality"]["snr_db"] - shortest["quality"]["snr_db"], 2)
+    time = f"多占机 {extra:g} 分钟" if extra else "占机时间相同"
+    difference = "相同" if delta == 0 else f'{"高" if delta > 0 else "低"} {abs(delta):.2f} dB'
+    threshold = preferred["quality"]["min_snr_db"]
+    text = (f"与最省机时方案相比，推荐方案{time}，预测信噪比{difference}。"
+            f"余量是预测信噪比高出本站 {threshold:g} dB 门限的部分。")
+    if shortest["quality_margin_db"] < query.margin_db <= preferred["quality_margin_db"]:
+        text += (f"若实际信噪比较预测值低 {query.margin_db:g} dB，"
+                 "推荐方案仍可达到门限，最省机时方案则会低于门限。")
+    return f'<p>{esc(text)}</p>'
+
+
 def _row(ctx: Mapping[str, Any], query: RecommendationQuery, row: Any) -> str:
     subject = row.day if query.mode == "target" else target_label(row.target_name, row.target_id)
     if row.preferred is None:
@@ -110,7 +124,8 @@ def _row(ctx: Mapping[str, Any], query: RecommendationQuery, row: Any) -> str:
         alternative = "同为最省机时"
     else:
         alternative = (f'<details><summary>最少占机 {shortest["occupied_seconds"] / 60:g} 分钟</summary>'
-                       + _proposal_summary(shortest) + f'<br>余量 {shortest["quality_margin_db"]:+.2f} dB'
+                       + _proposal_summary(shortest) + f'<br>{shortest["quality"]["snr_db"]:.2f} dB'
+                       + f' · 余量 {shortest["quality_margin_db"]:+.2f} dB'
                        + _open_form(ctx, query, row, shortest, "打开最省机时方案") + '</details>')
     return f'<tr><th scope="row">{esc(subject)}</th><td>{main}</td><td>{basis}</td><td>{alternative}</td></tr>'
 
@@ -138,7 +153,10 @@ def _results(ctx: Mapping[str, Any]) -> str:
     tail = ""
     if len(rows) > 10:
         tail = f'<details><summary>查看其余 {len(rows) - 10} 项</summary>{group(rows[10:])}</details>'
-    return f'<p role="status">{esc(summary)}</p>' + group(rows[:10]) + tail
+    comparison = ""
+    if len(rows) == 1 and count and rows[0].preferred["id"] != rows[0].shortest["id"]:
+        comparison = _comparison(query, rows[0].preferred, rows[0].shortest)
+    return f'<p role="status">{esc(summary)}</p>' + group(rows[:10]) + comparison + tail
 
 
 def render_recommendations(ctx: Mapping[str, Any]) -> str:

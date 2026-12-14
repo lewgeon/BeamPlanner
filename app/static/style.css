@@ -193,8 +193,8 @@ html:has(.planning-panel[open]) { overflow: hidden; }
 .day-plan-table :is(th, td) { padding-block: 11px; text-align: left; vertical-align: middle; }
 .day-plan-table th:nth-child(1) { width: 19%; }
 .day-plan-table th:nth-child(2) { width: 9%; }
-.day-plan-table th:nth-child(3) { width: 13%; }
-.day-plan-table th:nth-child(4) { width: 12%; }
+.day-plan-table th:nth-child(3) { width: 11%; }
+.day-plan-table th:nth-child(4) { width: 18%; }
 .day-plan-table th:nth-child(5) { width: 13%; }
 .day-plan-table th:nth-child(6) { width: 12%; }
 .day-plan-table td { font-variant-numeric: tabular-nums; }
@@ -211,6 +211,8 @@ html:has(.planning-panel[open]) { overflow: hidden; }
   .day-plan-table th:first-child { width: 18%; }
   .day-plan-table th:nth-child(2) { width: 9%; }
   .day-plan-table th:nth-child(3) { width: 11%; }
+  .day-plan-table th:nth-child(4) { width: 19%; }
+  .day-plan-table th:nth-child(5) { width: 12%; }
   .day-plan-table :is(th, td) { padding-inline: 8px; }
   .day-plan-table .cat-open a { text-decoration: underline; text-underline-offset: 3px; }
   .day-plan-table .cat-open a > span { display: none; }

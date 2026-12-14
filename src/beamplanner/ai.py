@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -18,7 +19,7 @@ from .config import Settings
 from .storage import EXPLANATION_FIELDS
 from .utils import json_dumps, sha256_text
 
-PROMPT_VERSION = "science-explanation-v2"
+PROMPT_VERSION = "science-explanation-v3"
 
 FIELD_TITLES = {
     "summary": "结论",
@@ -35,6 +36,10 @@ SYSTEM_PROMPT = """你是地基行星雷达观测方案的科学解释助手。
 如果计算分量有 reference_prior，G 和 U 是统一参考先验情景下的估算。实际轨道误差使用目标自身的定轨协方差。
 如果事实包中的 G、效用、质量或成本为空、未知或不适用，必须按未知表述，不能填成 0 或估算值。
 如果质量未达标或存在缺失参数，必须如实说明，不能写成达标或可直接执行。
+写给排班的观测员。每段一到两句，使用目标名称、时刻和带单位的数字。不要照抄字段名、编号、英文状态值、变量或公式。
+结论先说这段观测需要多少机时，预测信噪比与本站门限相差多少。区分准备时间和积分时间，未知量直接说缺什么。
+如果有同一目标的对照方案，说明节省多少机时、预测信噪比相差多少，避免把可见等同于可排期。
+说明实际回波变化会怎样影响判断。解释定轨信息时说明测距、测速能帮助缩小哪些不确定性，避免重复报分。
 输出必须是 JSON 对象，只包含 summary、fills、uncertainties、tradeoffs、boundary 五个字符串字段，使用简体中文。
 """
 
@@ -134,6 +139,8 @@ def trim_alternatives(rows: list[dict[str, Any]], current_id: str) -> list[dict[
             "id": row["id"],
             "method": row["method"],
             "duration_s": row["duration_s"],
+            "setup_seconds": row.get("setup_seconds"),
+            "predicted_snr_db": (row.get("quality") or {}).get("snr_db"),
             "start_utc": row["start_utc"],
             "end_utc": row["end_utc"],
             "u_value": row["u_value"],
@@ -207,6 +214,16 @@ def interpret_planning_request(settings: Settings, request: str, context: dict[s
     return parse_output(_message_content(_post(settings, messages)), fields)
 
 
+_INTERNAL_TERM = re.compile(
+    r"[a-z][a-z0-9]*_[a-z0-9_]+|(?<![a-z0-9])(?:null|unknown|nominal|insufficient|qualified|"
+    r"utility|covariance|albedo|tool_results|prop-[a-z0-9-]+)(?![a-z0-9])", re.I
+)
+
+
+def contains_internal_terms(output: dict[str, str]) -> bool:
+    return any(_INTERNAL_TERM.search(value) for value in output.values())
+
+
 def parse_output(content: Any, fields: tuple[str, ...] = FIELDS) -> dict[str, str]:
     """校验模型输出的字符串字段，错误信息点明缺失字段。"""
     if not isinstance(content, str):
@@ -223,7 +240,10 @@ def parse_output(content: Any, fields: tuple[str, ...] = FIELDS) -> dict[str, st
     invalid = [field for field in fields if not isinstance(payload[field], str)]
     if invalid:
         raise ModelError(f"模型输出字段需要字符串：{'、'.join(invalid)}")
-    return {field: payload[field].strip() for field in fields}
+    result = {field: payload[field].strip() for field in fields}
+    if fields == FIELDS and contains_internal_terms(result):
+        raise ModelError("解释中含有内部字段名，请重新生成。")
+    return result
 
 
 def _post(settings: Settings, messages: list[dict[str, str]]) -> dict[str, Any]:

@@ -65,9 +65,9 @@ _RANKING_TONE: dict[str, str] = {
     INFORMATION_NEEDED: "info",
 }
 
-def quality_label(value: str | None, *, short: bool = False) -> str:
+def quality_label(value: str | None) -> str:
     label = {QUALIFIED: "达标", INSUFFICIENT: "未达标"}.get(value, "待确认")
-    return label if short else "预测质量" + label
+    return "预测质量" + label
 
 
 def badge(label: str, tone: Tone = "plain") -> str:

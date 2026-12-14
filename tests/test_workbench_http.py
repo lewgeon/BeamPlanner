@@ -95,6 +95,9 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
         self.assertIn("积分 29 分钟 · 占机 37 分钟", page)
         self.assertIn("积分 23 分钟 · 占机 31 分钟", page)
         self.assertIn("余量 +0.10 dB", page)
+        self.assertIn("10.10 dB", page)
+        self.assertIn("多占机 6 分钟，预测信噪比高 1.01 dB", page)
+        self.assertIn("最省机时方案则会低于门限", page)
         self.assertIn("打开推荐方案", page)
         self.assertIn("打开最省机时方案", page)
         with session(self.temp.settings.db_path) as db:
@@ -107,6 +110,8 @@ class WorkbenchHTTPTests(FormClient, unittest.TestCase):
         status, _, detail = self.request(location)
         self.assertEqual(status, 200)
         self.assertIn("返回观测推荐", detail)
+        self.assertIn("积分 23 分钟，加上准备共占机 31 分钟", detail)
+        self.assertIn("比本站 10 dB 门限高 0.10 dB", detail)
         self.assertIn("生成日程变更预览", detail)
         with session(self.temp.settings.db_path) as db:
             [saved] = list_proposals(db, self.workspace, catalog["id"])

@@ -98,7 +98,7 @@ async function checkCatalogue(page) {
     head.getBoundingClientRect().top - head.closest("#catalog-results").getBoundingClientRect().top);
   const before = await headerOffset();
   await page.locator('[data-focus-key="view-proposals"]').click();
-  await page.waitForFunction(() => document.querySelector("#catalog-results thead").textContent.includes("预测质量"));
+  await page.waitForFunction(() => document.querySelector("#catalog-results thead").textContent.includes("预测信噪比"));
   assert.ok(Math.abs(await headerOffset() - before) <= 1);
   assert.equal(new URL(page.url()).searchParams.has("track"), false);
   await page.locator('[data-focus-key="view-windows"]').click();
@@ -301,8 +301,9 @@ async function checkDayProposals(page, day, sourceStart, completeFlow = false) {
   assert.equal(await panel.getByRole("heading", {name: "当天候选方案"}).count(), 1);
   assert.equal(await result.locator("tbody tr").count(), 6);
   assert.deepEqual(await result.getByRole("columnheader").allTextContents(), [
-    "观测时段（UTC）", "时长 / s", "日程", "预测质量", "G / nats", "效用 U", "窗口排序依据",
+    "观测时段（UTC）", "时长 / s", "日程", "预测信噪比 / dB", "G / nats", "效用 U", "窗口排序依据",
   ]);
+  assert.match(await result.locator("tbody tr").first().locator("td").nth(3).innerText(), /^-?\d+\.\d{2}$/);
   assert.equal(await panel.getByRole("navigation", {name: "方案分轨"}).count(), 0);
   if (completeFlow) {
     assert.equal(await panel.evaluate(el => el.matches(":modal")), true);
@@ -388,7 +389,7 @@ async function checkDayProposals(page, day, sourceStart, completeFlow = false) {
     assert.equal(await result.getByText("已排", {exact: true}).count(), 1);
     assert.equal(await result.getByText("冲突", {exact: true}).count(), 2);
     await result.locator("tr").filter({hasText:"冲突"}).getByRole("link").first().click();
-    await panel.getByText("设备占用与「Ryugu」重叠。", {exact: true}).waitFor();
+    await panel.getByText("设备占用与「Ryugu」重叠。已拒绝该时段，请为同一目标另选空档。", {exact: true}).waitFor();
     assert.equal(await panel.getByRole("button", {name: "生成日程变更预览"}).isDisabled(), true);
     await page.goto(new URL("/?tab=catalog&mode=target", base).href);
     const scheduledDates = page.locator(".cat-scheduled-dates");

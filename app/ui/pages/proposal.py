@@ -259,16 +259,54 @@ def _target_refresh_note(ctx: Mapping[str, Any], workspace: str) -> str:
     return f'<p class="op-note">{esc(text)}</p>' + _target_refresh_link(ctx, workspace)
 
 
+def _observation_reading(proposal: Mapping[str, Any], name: str) -> str:
+    """只解读保存的预测值，不用四舍五入后的读数重新判定质量。"""
+    quality = mapping_value(proposal.get("quality"))
+    snr, threshold = quality.get("snr_db"), quality.get("min_snr_db")
+    duration, setup = proposal.get("duration_s"), proposal.get("setup_seconds")
+    sentences = []
+    if duration is not None and setup is not None:
+        sentences.append(f"积分 {duration / 60:g} 分钟，加上准备共占机 {(duration + setup) / 60:g} 分钟。")
+    if snr is None:
+        missing = "、".join(str(reason) for reason in sequence_value(quality.get("missing"))) or "资料不足"
+        sentences.append(f"{missing}，暂时无法估算信噪比。")
+    else:
+        reading = f"预测信噪比为 {snr:.2f} dB"
+        delta = None
+        if threshold is not None:
+            delta = round(snr - threshold, 2)
+            if delta == 0:
+                reading += f"，与 {threshold:g} dB 门限接近"
+            else:
+                direction = "高" if delta > 0 else "低"
+                reading += f"，比本站 {threshold:g} dB 门限{direction} {abs(delta):.2f} dB"
+        sentences.append(reading + "。")
+        if delta is not None and delta > 0:
+            sentences.append(f"若实际信噪比较预测值下降超过 {delta:.2f} dB，这次观测就会低于门限。")
+        elif delta is not None and delta < 0:
+            sentences.append("可比较更长的积分时间，或另选目标距离本站更近的时段。")
+        sentences.append("估算假定积分期间信号相位对齐。")
+    if mapping_value(proposal.get("components")).get("reference_prior"):
+        sentences.append("各方案按相同的初始轨道误差比较，目标实际的定轨精度仍需单独评估。")
+    return f'<p>观测 {esc(name)}，{esc("".join(sentences))}</p>'
+
+
 def _explanation(ctx: Mapping[str, Any], workspace: str, *, in_panel: bool = False) -> str:
-    head = ('<section class="op-sheet"><div class="op-section-head"><h2>科学解释</h2></div>'
-            '<p class="op-note">模型生成 · 不参与计算与排序</p>')
+    head = '<section class="op-sheet"><div class="op-section-head"><h2>科学解释</h2></div>'
+    stale = ctx.get("proposal_target_state") in {"stale", "unknown"}
+    if not stale:
+        proposal = mapping_value(ctx.get("proposal"))
+        name = target_label(mapping_value(ctx.get("proposal_target")).get("name"), proposal.get("target_id"))
+        head += _observation_reading(proposal, name)
     error = ctx.get("explanation_error")
     if error:
         return head + f'<p class="op-note">{esc(error)}</p>' + "</section>"
     if not ctx.get("explanation_configured"):
-        return head + ('<p class="op-note">未配置模型服务。设置 BEAM_LLM_ENDPOINT、BEAM_LLM_API_KEY、'
-                       'BEAM_LLM_MODEL 后，可在这里生成解释。</p>') + "</section>"
-    stale = ctx.get("proposal_target_state") in {"stale", "unknown"}
+        if stale:
+            head += _target_refresh_note(ctx, workspace)
+        return head + ('<details class="op-details"><summary>解读依据</summary>'
+                       '<p>使用方案保存的设备占用、预测信噪比和门限。当前未配置模型服务。</p></details></section>')
+    head += '<p class="op-note">补充说明由模型生成 · 不参与计算与排序</p>'
     record = mapping_value(ctx.get("explanation"))
     attempt = mapping_value(ctx.get("explanation_attempt"))
     history = mapping_value(ctx.get("explanation_history"))
@@ -325,8 +363,10 @@ def _decision(ctx: Mapping[str, Any], proposal: Mapping[str, Any], workspace: st
         help_text = planning_error
     elif time_error:
         help_text = time_error
-    elif schedule_state in {"blocked", "adjustment"}:
-        help_text = schedule_reason
+    elif schedule_state == "blocked":
+        help_text = schedule_reason + "已拒绝该时段，请为同一目标另选空档。"
+    elif schedule_state == "adjustment":
+        help_text = schedule_reason + "仅在确认发布后，才会移除预览中列出的未锁定观测。"
     elif not ctx.get("proposal_schedule"):
         help_text = "当前日程为空。生成预览后，可确认发布首版日程。"
     else:
