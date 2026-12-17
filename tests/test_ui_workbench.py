@@ -403,7 +403,7 @@ class UIWorkbenchTests(unittest.TestCase):
         for tab in TABS:
             with self.subTest(tab=tab):
                 page = self._representative_page(tab)
-                self.assertIn("beamplanner", page, "C-TEXT-LOCK@1 要求每页含品牌名")
+                self.assertIn(" · BeamPlanner</title>", page, "C-TEXT-LOCK@1 要求每页含品牌名")
                 self.assertNotIn("None", page, "C-TEXT-LOCK@1 禁止输出字面量 None")
                 if tab in {"catalog", "events"}:
                     self.assertIn(
@@ -570,7 +570,7 @@ class UIWorkbenchTests(unittest.TestCase):
                 page = self._representative_page(tab)
                 self.assertIsInstance(page, str, "C-PAGE-RENDER@1 要求返回 str")
                 self.assertIn("<!doctype html>", page.lower())
-                self.assertIn("beamplanner", page)
+                self.assertIn(" · BeamPlanner</title>", page)
                 self.assertNotIn("None", page)
 
 

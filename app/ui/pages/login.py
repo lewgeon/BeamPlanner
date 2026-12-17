@@ -28,7 +28,7 @@ def render_login(csrf: str, username: str = "", *, username_error: str = "", pas
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#e9eef2">
-<title>{"登录未完成" if username_error or password_error or notice else "登录"} · beamplanner</title>
+<title>{"登录未完成" if username_error or password_error or notice else "登录"} · {BRAND_NAME}</title>
 <link rel="icon" href="/static/mark.svg" type="image/svg+xml">
 <link rel="manifest" href="/static/desktop.webmanifest">
 <link rel="stylesheet" href="/static/theme.css">
@@ -63,13 +63,13 @@ def render_login(csrf: str, username: str = "", *, username_error: str = "", pas
 <section class="login-help" id="recover-account" tabindex="-1" aria-labelledby="recover-heading">
 <h2 id="recover-heading">找回密码</h2>
 <p>联系台站运维人员并提供用户名。核实身份后，你会收到临时密码，登录时可设置新密码。</p>
-{contact_link(recovery_contact, "beamplanner 密码恢复")}
+{contact_link(recovery_contact, f"{BRAND_NAME} 密码恢复")}
 <a class="login__link" href="#recover-link">返回登录</a>
 </section>
 <section class="login-help" id="open-account" tabindex="-1" aria-labelledby="open-heading">
 <h2 id="open-heading">开通台站账号</h2>
 <p>联系平台管理员，说明需要加入的观测站。收到用户名和临时密码后，即可在此登录。</p>
-{contact_link(account_contact, "beamplanner 账号开通")}
+{contact_link(account_contact, f"{BRAND_NAME} 账号开通")}
 <a class="login__link" href="#open-link">返回登录</a>
 </section>
 <script src="/static/entry.js"></script>

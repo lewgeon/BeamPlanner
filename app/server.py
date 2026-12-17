@@ -109,7 +109,7 @@ from .render import render_page
 from .ui import render_planning_fragment
 from .ui.format import esc, parse_iso_utc
 from .ui.components import button, csrf_field, form, hidden_fields
-from .ui.nav import DEFAULT_TAB
+from .ui.nav import BRAND_NAME, DEFAULT_TAB
 from .equipment_edit import save_equipment_edit
 from .equipment_fields import EquipmentFormError
 from .target_library import (
@@ -419,7 +419,7 @@ def _event_detail_context(connection: Any, workspace_id: str, event: dict[str, A
 
 class BeamHandler(BaseHTTPRequestHandler):
     settings: Settings
-    server_version = f"Beamplanner/{__version__}"
+    server_version = f"{BRAND_NAME}/{__version__}"
 
     def log_message(self, format: str, *args: Any) -> None:
         sys.stderr.write("%s - %s\n" % (self.address_string(), format % args))
@@ -1846,7 +1846,7 @@ def serve(*, settings: Settings) -> None:
         prepare_database(settings)
         server.window_cache = RedisWindowCache(settings.redis_url) if settings.redis_url else None
         BeamHandler.settings = settings
-        print(f"beamplanner v2 运行于 http://{settings.host}:{server.server_port}")
+        print(f"{BRAND_NAME} v{__version__} 运行于 http://{settings.host}:{server.server_port}")
         database = "PostgreSQL" if settings.rds_url else settings.db_path
         print(f"数据库：{database}，窗口缓存：{'Redis' if server.window_cache else '关闭'}")
         try:

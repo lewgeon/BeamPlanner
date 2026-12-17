@@ -11,7 +11,7 @@ from ...ownership import active_owners, disable_snapshot, sole_owner_workspaces
 
 from ..components import button, csrf_field, flash, form, hidden_fields
 from ..format import MISSING, esc, parse_iso_utc
-from ..nav import account_controls, layout_toggle
+from ..nav import BRAND_NAME, account_controls, layout_toggle
 from ..tokens import DEFAULT_THEME
 
 _VIEWS = {"users": "账号", "workspaces": "工作区", "audit": "操作记录"}
@@ -339,7 +339,7 @@ def render_admin_page(ctx: Mapping[str, Any]) -> str:
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#e9eef2">
-<title>{_VIEWS[view]} · 平台管理 · beamplanner</title>
+<title>{_VIEWS[view]} · 平台管理 · {BRAND_NAME}</title>
 <link rel="icon" href="/static/mark.svg" type="image/svg+xml">
 <script src="/static/layout.js"></script>
 <link rel="stylesheet" href="/static/theme.css">
@@ -348,7 +348,7 @@ def render_admin_page(ctx: Mapping[str, Any]) -> str:
 </head>
 <body class="app admin">
 <a class="skip-link" href="#content">跳到主要内容</a>
-<header class="topbar admin-bar"><div class="brand admin-brand"><img src="/static/mark.svg" alt="" width="29" height="29"><div>beamplanner<span class="admin-area">平台管理</span></div></div>
+<header class="topbar admin-bar"><div class="brand admin-brand"><img src="/static/mark.svg" alt="" width="29" height="29"><div>{BRAND_NAME}<span class="admin-area">平台管理</span></div></div>
 <nav id="primary-nav" class="primary-nav admin-nav" aria-label="平台管理">{''.join(nav)}</nav>
 <div class="shell-tools admin-session">{layout_toggle()}{session_controls}</div></header>
 <main class="app__main" id="content" tabindex="-1"><div class="content"><div class="admin-inner">

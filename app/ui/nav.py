@@ -7,7 +7,7 @@ from urllib.parse import urlencode
 
 from .format import esc
 
-BRAND_NAME = "beamplanner"
+BRAND_NAME = "BeamPlanner"
 DEFAULT_TAB = "catalog"
 PAGE_LABELS = {
     "catalog": "年度机会目录",

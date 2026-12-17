@@ -25,7 +25,9 @@ class UITests(unittest.TestCase):
                 {"tab": [tab], "workspace": [self.temp.workspace]}
             )
             page = render_page(ctx)
-            self.assertIn("beamplanner", page)
+            self.assertIn(" · BeamPlanner</title>", page)
+            self.assertIn("<span>BeamPlanner</span>", page)
+            self.assertIn('<footer class="footer"><span>合成观测数据</span>', page)
             if tab in {"catalog", "events"}:
                 self.assertIn("csrf", page)
             self.assertNotIn("None", page)

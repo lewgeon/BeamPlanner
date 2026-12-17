@@ -1,49 +1,61 @@
 [中文](README.md)
 
-# Beamplanner radar observation workspace
+# BeamPlanner — Intelligent Observation Planning for Ground-Based Planetary Radar
 
-Beamplanner helps an observatory scheduler select annual observation opportunities, evaluate new targets and approve changes to the equipment schedule. The demo covers one synthetic ground-based radar, asteroid targets and range/range-rate observations.
+An asteroid is visible tonight, but the station has only 40 minutes free. After setup, how much integration time would it take to meet the signal-to-noise threshold? How much would a few extra minutes improve the predicted signal-to-noise ratio (SNR)?
 
-## Run and install
+We built BeamPlanner to compare orbital data, station capabilities and existing bookings together. Researchers can plan from an annual catalogue or reassess the schedule when a new target appears. BeamPlanner shows candidate windows, expected gains and affected tasks. The researcher decides whether to publish a new schedule.
 
-The local server requires Python 3.11 or newer and uses the standard library. Before first use, create a platform administrator on the host. Sign in and set a personal password to provision observer accounts and assign workspaces.
-Copy `.env.example` to `.env` in the project root and fill in the target source, database path and listener settings. Use `--env-file <path>` to select a different configuration file.
+## Run the local demo
 
-```powershell
-python scripts/create_admin.py --username admin
-python run.py
-```
-
-Open the [local workspace](http://127.0.0.1:8000/). For a separate desktop window, open the workspace in Microsoft Edge on Windows and use the app installation entry in the address bar or browser menu. The installed app connects to the original service address and needs a running server.
-
-## Plan an observation
-
-The four workspace sections appear across the top by default. On desktop, use the navigation layout button at the upper right to move the same sections to the left. The browser remembers the preference and uses top navigation in narrow windows. Catalogue search and pagination within a selected scope, event selection and schedule month changes update in place and support browser history.
-
-1. **Set equipment capability.** Open the equipment editor to enter synthetic station coordinates, radar parameters and operating constraints. Save and generate a catalogue for the new profile. Published schedules retain their versions.
-2. **Browse the annual catalogue.** The window chart marks dates with scheduled observations. Expand the published agenda in the date view to check equipment occupancy. Choose a target and UTC date, then select the plan action to generate or load candidates and compare time slots, durations, predicted quality, and schedule status. The bundled example covers 2027.
-3. **Review a proposal.** In the panel, check preparation, integration, and required equipment time. Expand the published schedule to see tasks and overlaps on the relevant UTC dates. The calculation window, quality, benefit, and cost evidence can also be expanded.
-4. **Preview and publish.** Review proposed additions, removals, and equipment conflicts in the panel. Rejecting the preview returns to the proposal and preserves the schedule. Confirming opens the observation date in the newly published schedule, creating the first version in an empty workspace.
-5. **Respond to a discovery.** Review the station's computed window and assessment in the event inbox before choosing a proposal. Load synthetic examples from the demo section. The foreground app polls the platform every 30 seconds. Notifications link to their events, and users can enable desktop notifications in a supported browser.
-
-## Data and services
-
-We use Huawei Cloud RDS for PostgreSQL to store application data and Huawei Cloud Redis to cache observation windows in the annual catalogue. The local demo runs on SQLite and requires neither service.
-
-Open **All targets** in the annual catalogue to inspect target records and station assessments. In real mode, `scripts/init_targets.py` stores a JPL CAD snapshot and SBDB details for a fixed sample. Workspaces then generate catalogues for their own equipment. See `scripts/init_targets.py` for the initialization entry and data conventions.
-
-The demo uses synthetic two-body ephemerides and a synthetic schedule. A coarse scan finds catalogue windows, and local refinement sets their boundaries to minute resolution. The date view and daily planning share a rescan for continuous visible segments. Event windows are calculated from the event's orbital snapshot and the current station configuration. Equipment edits trigger a new assessment, and the inbox reports missing orbital data or a search with no visible windows. G represents local Gaussian range/range-rate information gain. Energy and monetary estimates rely on the demo equipment power assumptions. Model-generated scientific explanations are wired into the proposal page; configure `BEAM_LLM_ENDPOINT / BEAM_LLM_API_KEY / BEAM_LLM_MODEL` to enable them, otherwise the page shows configuration guidance only.
-
-## Development
+Use Python 3.11 or later and run these commands from the project root. The demo uses SQLite and the Python standard library. It runs offline without a language model.
 
 ```powershell
 python scripts/demo_scenario.py full --targets 8
 python run.py --env-file configs/demo.env
-python -m unittest discover -s tests -v
 ```
 
-`demo_scenario.py empty` prepares an empty workspace. `demo_scenario.py full` prepares a database with synthetic targets and a schedule. Both print the demo credentials on first run. To replay the demo separately, copy `configs/demo.env` to `tmp/replay.env` and set `BEAM_DB_PATH=tmp/demo/replay.db` there. Pass `--env-file tmp/replay.env` to setup, injection and startup. The [user manual](docs/用户使用手册.md) covers account names, workspace handovers, deactivation and host-assisted password recovery.
+Open the [demo workspace](http://127.0.0.1:8010/). Sign in as `owner` with the temporary password printed when the first command creates the account. The demo includes eight synthetic targets, a 2027 catalogue and a sample schedule.
 
-See the [architecture](docs/架构与对象.md) and [data assumptions](docs/数据与假设.md).
+**To restart the demo, run only the second command.** Running `full` or `empty` again resets targets and related planning data in the demo database. Existing passwords stay unchanged. The [user manual](docs/用户使用手册.md) explains how to start with an empty workspace or a separate demo database.
 
-Code is available under the [MIT licence](LICENSE).
+## Plan an observation
+
+1. **Check the station constraints.** Review the site, minimum elevation, setup time and SNR threshold under 设备能力. Regenerate the annual catalogue after changing the equipment settings.
+2. **Find a time slot.** Under 年度机会目录 → 观测推荐, look up dates for a target or targets for a date. For example, enter 40 under 总机时上限（分钟） and select 查询观测推荐. Compare the predicted SNR and equipment time of the recommended plan with those of the shortest qualifying plan. Equipment time includes setup and integration.
+3. **Review the proposal.** Check the observing window, predicted SNR margin, information gain and cost. Open 查看设备日程 to inspect bookings for the same period.
+4. **Preview and publish.** Review additions, removals and conflicts. Locked bookings and maintenance block conflicting proposals. Confirmation publishes a new schedule version. Rejection leaves the schedule unchanged.
+
+To try a short-notice observation, open 演示事件 in 新目标中心 and load a sample discovery or orbit update. Review the station's visibility windows and the resulting schedule changes.
+
+## Use real orbital data
+
+Real mode requires network access to JPL. For a first local setup, copy `.env.example` to `.env`. Keep `BEAM_TARGET_SOURCE=real` and a separate SQLite database path. If you already have a configuration file, edit it in place. All three commands read the same file.
+
+```powershell
+python scripts/create_admin.py --username admin
+python scripts/init_targets.py
+python run.py
+```
+
+With the example settings, open the [local platform](http://127.0.0.1:8000/), sign in with the administrator's temporary password and set a personal password. Create a user account and assign a workspace under 平台管理. Sign in as that user to configure the equipment and generate the catalogue.
+
+The importer saves a snapshot of JPL CAD Earth close approaches and requests SBDB records for up to ten targets by default. Run `python scripts/init_targets.py --backfill-orbits` to retrieve missing orbits for the remaining targets. See `python scripts/init_targets.py --help` for query and resume options.
+
+## Interpret the results
+
+Station visibility and SNR are model estimates even when the input orbits come from JPL. Information gain G estimates how much range and range-rate measurements could reduce orbital uncertainty. Utility U weighs gain, urgency and costs according to the equipment policy. The real-target catalogue uses a common reference prior to compare proposals. The scores cannot establish the actual orbit accuracy for an individual asteroid.
+
+The proposal page explains the local calculations. Set `BEAM_LLM_ENDPOINT`, `BEAM_LLM_API_KEY` and `BEAM_LLM_MODEL` in the startup configuration to query recommendations in natural language and request additional explanations. Local algorithms compute the windows, scores and rankings.
+
+We use Huawei Cloud RDS for PostgreSQL to store application data and Huawei Cloud Redis to cache observation windows in the annual catalogue. To use PostgreSQL or Redis, install the clients with `python -m pip install -r requirements.txt`.
+
+## Development and documentation
+
+Run `python -m unittest discover -s tests -v` from the project root to run the Python tests.
+
+- [User manual](docs/用户使用手册.md) (Chinese)
+- [Architecture, data model and equations](docs/架构与对象.md) (Chinese)
+- [Data, licences and assumptions](docs/数据与假设.md) (Chinese)
+
+The code is available under the [MIT licence](LICENSE).

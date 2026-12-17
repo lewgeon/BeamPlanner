@@ -71,7 +71,7 @@ def document(ctx: Mapping[str, Any], body: str, *, planning: bool = False) -> st
 <main class="content" id="content" tabindex="-1"><div class="content__inner">
 {message}{body}
 </div></main>
-<footer class="footer"><span>{data_label} · SQLite · 规则解释</span><span>{release}</span></footer>
+<footer class="footer"><span>{data_label}</span><span>{release}</span></footer>
 </div>
 <script src="/static/app.js"></script>
 {planning_script}

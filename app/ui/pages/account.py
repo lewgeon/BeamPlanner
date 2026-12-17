@@ -82,7 +82,7 @@ def render_account(
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#e9eef2">
-<title>{title} · beamplanner</title>
+<title>{title} · {BRAND_NAME}</title>
 <link rel="icon" href="/static/mark.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/static/theme.css"><link rel="stylesheet" href="/static/style.css">
 <link rel="stylesheet" href="/static/account.css">

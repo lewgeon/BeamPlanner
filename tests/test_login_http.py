@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import threading
 import unittest
 import os
@@ -64,7 +65,12 @@ class LoginHTTPTests(FormClient, unittest.TestCase):
     def test_login_page_is_public(self) -> None:
         status, _, body = self.request("/login")
         self.assertEqual(status, 200)
-        self.assertIn("登录", body)
+        self.assertIn("<title>登录 · BeamPlanner</title>", body)
+        status, _, manifest = self.request("/static/desktop.webmanifest")
+        self.assertEqual(status, 200)
+        app = json.loads(manifest)
+        self.assertEqual(app["name"], "BeamPlanner：地基行星雷达观测智能规划平台")
+        self.assertEqual(app["short_name"], "BeamPlanner")
         self.assertIn('action="/actions/login"', body)
 
     def test_help_provides_only_its_configured_contact_on_clean_and_failed_login(self) -> None:
@@ -80,8 +86,8 @@ class LoginHTTPTests(FormClient, unittest.TestCase):
                 for expected_status, response in [(200, self.request("/login")), (422, self.sign_in("sample", ""))]:
                     status, _, body = response
                     self.assertEqual(status, expected_status)
-                    for panel, expected, subject in [("open-account", admin, "beamplanner 账号开通"),
-                                                     ("recover-account", ops, "beamplanner 密码恢复")]:
+                    for panel, expected, subject in [("open-account", admin, "BeamPlanner 账号开通"),
+                                                     ("recover-account", ops, "BeamPlanner 密码恢复")]:
                         content = body.split(f'id="{panel}" tabindex', 1)[1].split("</section>", 1)[0]
                         links = re.findall(r'href="(mailto:[^"]+)"', content)
                         self.assertEqual(len(links), int(bool(expected)))

@@ -68,7 +68,7 @@ def main() -> None:
     for tab in ("equipment", "catalog", "events", "proposal", "schedule"):
         ctx = handler._context({"tab": [tab], "workspace": [DEMO_WORKSPACE_ID]})
         page = render_page(ctx)
-        assert "beamplanner" in page
+        assert " · BeamPlanner</title>" in page
         print(tab, "page", len(page))
 
     selection = {"catalog": summary["catalog"], "target": synthetic_target(2)["id"], "day": "2027-01-01"}

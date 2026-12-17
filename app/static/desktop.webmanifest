@@ -1,7 +1,7 @@
 {
   "id": "/",
-  "name": "Beamplanner 行星雷达观测规划",
-  "short_name": "Beamplanner",
+  "name": "BeamPlanner：地基行星雷达观测智能规划平台",
+  "short_name": "BeamPlanner",
   "lang": "zh-CN",
   "start_url": "/",
   "scope": "/",
